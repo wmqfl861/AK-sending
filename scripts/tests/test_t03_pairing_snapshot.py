@@ -9,6 +9,7 @@ from pathlib import Path
 import sqlite3
 import tempfile
 import unittest
+import unittest.mock
 
 script = Path(__file__).resolve().parents[1] / "t03_pairing_snapshot.py"
 spec = importlib.util.spec_from_file_location("t03_pairing_snapshot", script)
@@ -323,6 +324,216 @@ class SnapshotTests(unittest.TestCase):
                 self.assertTrue(out["ok"], out)
                 self.assertEqual(out["invite_codes"]["active_unexpired"], 1)
                 self.assertEqual(out["pairing_transactions"]["rows"], 2)
+
+    def _insert(self, *rows):
+        """Add `(pairing_id, state, age_ms)` transactions, created that long before NOW."""
+        conn = sqlite3.connect(str(self.db))
+        for pairing_id, state, age_ms in rows:
+            conn.execute(
+                "INSERT INTO pairing_transactions (pairing_id, state, created_unix_ms,"
+                " updated_unix_ms, deadline_unix_ms, code_revision) VALUES (?,?,?,?,?,?)",
+                (pairing_id, state, NOW - age_ms, NOW - age_ms, NOW + 6_000, 1),
+            )
+        conn.commit()
+        conn.close()
+
+    def _main(self, *argv):
+        """`main`'s exit status and what it printed for the database of the test."""
+        stdout = io.StringIO()
+        with contextlib.redirect_stdout(stdout):
+            code = snapshot.main(["t03_pairing_snapshot.py", str(self.db), *argv])
+        return code, stdout.getvalue()
+
+    def test_the_only_row_with_a_prefix_is_a_candidate_not_proof_of_the_target(self):
+        """`matches == 1` names the only transaction in the database whose
+        pairing id starts with the bytes looked up: a prefix candidate, not
+        necessarily the transaction the lookup is about. The target's full id
+        is not stored here, and the output carries no id, so the script cannot
+        tell the two apart; a caller confirms the row with its own decision
+        line, role and flow."""
+        self._create(with_rows=False)
+        # Another transaction, created 1,234 ms ago. The target shares its first four bytes only.
+        self._insert((bytes.fromhex("a1b2c3d4") + b"\x77" * 12, "aborted", 1_234))
+        target = bytes.fromhex("a1b2c3d4") + b"\x33" * 12
+        conn = sqlite3.connect(str(self.db))
+        stored = conn.execute(
+            "SELECT COUNT(*) FROM pairing_transactions WHERE pairing_id = ?", (target,)
+        ).fetchone()[0]
+        conn.close()
+        self.assertEqual(stored, 0)
+        out = snapshot.read_snapshot(str(self.db), NOW, about=[("attempt", bytes.fromhex("a1b2c3d4"))])
+        self.assertTrue(out["ok"])
+        # Not `matches: 0`: what is printed under the alias is the other transaction, by its state and age.
+        self.assertEqual(out["about"], [{"alias": "attempt", "matches": 1, "row": {
+            "state": "aborted", "age_ms": 1_234, "updated_age_ms": 1_234, "deadline_in_ms": 6_000,
+            "code_revision": 1, **{name: False for name in snapshot.TRANSACTION_FLAGS},
+        }}])
+
+    def test_no_transaction_with_the_prefix_is_matches_zero_and_a_json_null_row(self):
+        self._create()
+        code, text = self._main("--about", "nobody=ffffffff")
+        self.assertEqual(code, 0)
+        out = json.loads(text)
+        self.assertTrue(out["ok"])
+        # Looked up, and nothing starts with these bytes: neither the unique nor the ambiguous outcome.
+        self.assertEqual(out["about"], [{"alias": "nobody", "matches": 0, "row": None}])
+        # `row` is a key holding JSON null: not a string, not an empty object, not left out.
+        self.assertIn('{"alias": "nobody", "matches": 0, "row": null}', text)
+        self.assertNotIn('"null"', text)
+
+    def test_an_ambiguous_prefix_reports_how_many_rows_share_it_and_prints_none(self):
+        self._create()
+        self._insert(  # three more transactions, told apart by their state and age
+            (bytes.fromhex("1e1e1e1e") + b"\x21" * 12, "pending", 3_000),
+            (bytes.fromhex("1e1e1e1e") + b"\x22" * 12, "ready", 2_000),
+            (bytes.fromhex("1e1e1e1e") + b"\x23" * 12, "applied", 1_000),
+        )
+        code, text = self._main("--about", "attempt=1e1e1e1e")
+        self.assertEqual(code, 0)
+        # Ambiguous: how many share the bytes is said, and no row is printed, neither the oldest nor the newest.
+        self.assertEqual(json.loads(text)["about"], [{"alias": "attempt", "matches": 3, "row": None}])
+        self.assertIn('{"alias": "attempt", "matches": 3, "row": null}', text)
+
+    def test_an_ambiguous_prefix_beyond_the_detail_rows_is_still_ambiguous(self):
+        limit = snapshot.MAX_ROWS
+        self._create()
+        # `limit + 6` rows newer than the fixture's two: the detail shows the first `limit - 2`
+        # of them, after the fixture's, and leaves out the last six.
+        first_cut = limit - 2
+        both_cut = bytes([0xD1, 0, 0, 0xEE])  # shared by two rows the detail leaves out
+        one_cut = bytes([0xD2, 0, 0, 0xEE])  # shared by a row shown and a row left out
+        straddling = bytes([0xD3, 0, 0, 0xEE])  # shared by three rows shown and two left out
+        prefixes = [bytes([0xD0, 0, index, 0xEE]) for index in range(limit + 6)]  # each its own, unless shared below
+        for index, prefix in {
+            first_cut: both_cut, limit + 5: both_cut,
+            0: one_cut, first_cut + 1: one_cut,
+            first_cut - 3: straddling, first_cut - 2: straddling, first_cut - 1: straddling,
+            first_cut + 2: straddling, first_cut + 3: straddling,
+        }.items():
+            prefixes[index] = prefix
+        self._insert(*[
+            (prefixes[index] + bytes([index]) + b"\x0e" * 11, "ready", 500 - index)
+            for index in range(limit + 6)
+        ])
+        out = snapshot.read_snapshot(str(self.db), NOW, about=[
+            ("both-cut", both_cut), ("one-cut", one_cut), ("straddling", straddling), ("absent", b"\xff\xff\xff\xff"),
+        ])
+        transactions = out["pairing_transactions"]
+        self.assertTrue(transactions["truncated"])
+        self.assertEqual(transactions["rows"], limit)
+        # Which of them the detail shows: the first `first_cut`, known by their age.
+        ages = {500 - index for index in range(limit + 6)}
+        self.assertEqual({row["age_ms"] for row in transactions["row_detail"]} & ages,
+                         {500 - index for index in range(first_cut)})
+        # The lookup covers the whole table: a row the detail leaves out still makes the prefix ambiguous.
+        self.assertEqual(out["about"], [
+            {"alias": "both-cut", "matches": 2, "row": None},
+            {"alias": "one-cut", "matches": 2, "row": None},
+            {"alias": "straddling", "matches": 5, "row": None},
+            {"alias": "absent", "matches": 0, "row": None},
+        ])
+
+    def test_a_lookup_where_the_transaction_table_is_missing_is_not_a_zero_row(self):
+        self._create()
+        code, text = self._main("--about", "attempt=ffffffff")
+        # Where the table exists, the alias is answered: looked up, none found.
+        self.assertEqual(json.loads(text)["about"], [{"alias": "attempt", "matches": 0, "row": None}])
+        empty = Path(self._tmp.name) / "empty.db"
+        sqlite3.connect(str(empty)).close()  # the file is there; the registry has not created its tables
+        partial = Path(self._tmp.name) / "partial.db"
+        conn = sqlite3.connect(str(partial))
+        conn.executescript(DDL)
+        conn.execute("DROP TABLE pairing_transactions")
+        conn.commit()
+        conn.close()
+        garbage = Path(self._tmp.name) / "garbage.db"
+        garbage.write_bytes(b"not a database " * 64)
+        for name, db, read in (("no tables", empty, True), ("no transaction table", partial, True),
+                               ("not a database", garbage, False)):
+            self.db = db
+            with self.subTest(database=name):
+                code, text = self._main("--about", "attempt=ffffffff")
+                self.assertEqual(code, 0)
+                out = json.loads(text)
+                # No alias is answered, so nothing here reads as `matches: 0`.
+                self.assertNotIn("about", out)
+                self.assertNotIn("matches", text)
+                if read:
+                    # `ok` stays true; the table itself says it is not there: the lookup could not run.
+                    self.assertTrue(out["ok"])
+                    self.assertEqual(out["pairing_transactions"], {"present": False})
+                else:
+                    self.assertFalse(out["ok"])
+                    self.assertTrue(out["error_kind"])
+
+    def test_about_is_empty_without_about_and_holds_only_the_aliases_asked_for(self):
+        self._create()
+        code, text = self._main()
+        self.assertEqual(code, 0)
+        # Nothing was asked for: `about` is there and empty, so no reader finds an alias in it.
+        self.assertEqual(json.loads(text)["about"], [])
+        self.assertIn('"about": []', text)
+        # The aliases asked for are answered in the order given, and no other is.
+        code, text = self._main("--about", "first=07070707", "--about", "second=ffffffff")
+        out = json.loads(text)
+        self.assertEqual([item["alias"] for item in out["about"]], ["first", "second"])
+        self.assertEqual((out["about"][0]["matches"], out["about"][0]["row"]["state"]), (1, "committed"))
+        # `second` was looked up and none was found; `third` is missing from `about`: not the same thing.
+        self.assertEqual(out["about"][1], {"alias": "second", "matches": 0, "row": None})
+        self.assertNotIn("third", text)
+
+    def test_a_prefix_must_be_exactly_eight_hex_digits(self):
+        self._create()
+        self._insert((bytes.fromhex("abcdef01") + b"\x77" * 12, "pending", 2_000))
+        # Upper and lower case are both taken, and find the same transaction.
+        code, text = self._main("--about", "upper=ABCDEF01", "--about", "lower=abcdef01", "--about", "mixed=AbCdEf01")
+        self.assertEqual([item["matches"] for item in json.loads(text)["about"]], [1, 1, 1])
+        self.assertEqual(snapshot._parse_about(["db", "--about", "Attempt=ABCDEF01"]),
+                         ("db", [("Attempt", b"\xab\xcd\xef\x01")]))
+        # Six, seven, nine or ten digits; a character that is not hexadecimal; full-width digits;
+        # whitespace that `bytes.fromhex` skips, also when it pads to eight characters. The whole
+        # call is a usage error, also when another lookup of the same call is valid: no `about`,
+        # no snapshot, and still the exit status 0.
+        for bad in ("a=abcdef", "a=abcdef0", "a=abcdef012", "a=abcdef0123",
+                    "a=abcdef0g", "a=abcdeZ01",
+                    "a=abcd ef12", "a=abcd\tef12", "a= abcdef ", "a=０５０５０５０５"):
+            with self.subTest(bad=bad):
+                code, text = self._main("--about", "ok=abcdef01", "--about", bad)
+                self.assertEqual(code, 0)
+                self.assertEqual(text, '{"error_kind": "usage", "ok": false}\n')
+
+    def test_zero_unique_and_ambiguous_aliases_are_answered_in_one_read_transaction(self):
+        self._create()
+        self._insert((bytes.fromhex("05050505") + b"\x21" * 12, "pending", 1_000))  # now two share `many`
+        statements = []
+        connect = snapshot.sqlite3.connect
+
+        def traced(*args, **kwargs):
+            conn = connect(*args, **kwargs)
+            conn.set_trace_callback(statements.append)
+            return conn
+
+        with unittest.mock.patch.object(snapshot.sqlite3, "connect", traced):
+            code, text = self._main("--about", "none=ffffffff", "--about", "one=07070707", "--about", "many=05050505")
+        self.assertEqual(code, 0)
+        self.assertEqual(text.count("\n"), 1)  # one JSON object, on one line
+        out = json.loads(text)
+        self.assertTrue(out["ok"])
+        none, one, many = out["about"]
+        self.assertEqual(none, {"alias": "none", "matches": 0, "row": None})
+        self.assertEqual((one["alias"], one["matches"], one["row"]["state"]), ("one", 1, "committed"))
+        self.assertEqual(set(one["row"]), TRANSACTION_DETAIL_KEYS)
+        self.assertEqual(many, {"alias": "many", "matches": 2, "row": None})
+        # One deferred transaction: every read, the detail and the three lookups alike, lies
+        # between its BEGIN and its COMMIT. A traced statement has its parameters filled in
+        # or left as `?`, by the Python version, so a lookup is told by the part before the value.
+        self.assertEqual(statements.count("BEGIN DEFERRED"), 1)
+        self.assertEqual(statements.count("COMMIT"), 1)
+        begin, end = statements.index("BEGIN DEFERRED"), statements.index("COMMIT")
+        lookups = [at for at, statement in enumerate(statements) if "substr(pairing_id, 1, 4) = " in statement]
+        self.assertEqual(len(lookups), 3)
+        self.assertTrue(all(begin < at < end for at, statement in enumerate(statements)
+                            if statement.startswith("SELECT")))
 
 
 if __name__ == "__main__":

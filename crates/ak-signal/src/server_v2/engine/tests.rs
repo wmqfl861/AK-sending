@@ -2420,33 +2420,121 @@ async fn two_pending_redeems_racing_commit_yield_exactly_one() {
 // registry now logs one decision line per exit (DEBUG, target
 // `ak_signal::server_v2`); in these tests the same lines land in a sink, so
 // each test drives one exit over the real engine and checks that the line
-// for its own pairing names that exit and no other. Every assertion
-// filters by the test's own pairing or device prefix: the sink is
-// process-wide and the tests run in parallel.
+// for its own pairing names that exit and no other. The sink is each
+// engine's own (`Shared::decisions`, review 23): a case reads the server it
+// drives, and the lines of another server in the same test process — the
+// cases run in parallel — never count for its own. Within one engine the
+// assertions still filter by the case's own pairing or device prefix.
 
-/// Every decision line the handlers produced, in the order they were
-/// written — which, for lines written outside the engine lock, is not the
-/// order of what they describe (the notices carry numbers for that; see
-/// `NOTICES`).
-pub(super) static DECISIONS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+/// One decision line as a case reads it back: the engine that wrote it, and
+/// the line. The records of one engine are in the order the lines were
+/// written, which for lines written outside the engine lock is not the order
+/// of what they describe (the notices carry numbers for that; see
+/// `NOTICES`) — so nothing is compared by position.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DecisionRecord {
+    /// The engine that wrote it, by its registry id.
+    instance: RegistryId,
+    line: String,
+}
 
-fn sink_len() -> usize {
-    DECISIONS
+/// How many decision lines `shared`'s engine has written: the mark a case
+/// takes before its own steps.
+fn sink_len(shared: &Shared) -> usize {
+    shared
+        .decisions
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .len()
 }
 
-/// The decision lines written since `since` that mention `about`.
-fn decisions_since(since: usize, about: &str) -> Vec<String> {
-    DECISIONS
+/// Every decision line `shared`'s engine wrote since `since`, each stamped
+/// with the engine.
+fn decisions_since(shared: &Shared, since: usize) -> Vec<DecisionRecord> {
+    shared
+        .decisions
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .iter()
         .skip(since)
-        .filter(|line| line.contains(about))
-        .cloned()
+        .map(|line| DecisionRecord {
+            instance: shared.registry_id,
+            line: line.clone(),
+        })
         .collect()
+}
+
+/// The lines among `records` that `instance`'s engine wrote and that mention
+/// `about`. What another engine wrote is not among them, whatever it says.
+fn lines_about(records: &[DecisionRecord], instance: RegistryId, about: &str) -> Vec<String> {
+    records
+        .iter()
+        .filter(|record| record.instance == instance && record.line.contains(about))
+        .map(|record| record.line.clone())
+        .collect()
+}
+
+/// The decision lines `shared`'s engine wrote since `since` that mention
+/// `about`.
+fn decisions_about(shared: &Shared, since: usize, about: &str) -> Vec<String> {
+    lines_about(&decisions_since(shared, since), shared.registry_id, about)
+}
+
+/// What a case expects of an engine's decisions about one thing: `times`
+/// lines that mention `about` state `what`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Stated {
+    about: String,
+    what: String,
+    times: usize,
+}
+
+impl Stated {
+    /// `times` lines that mention `bytes` by their prefix state `what`.
+    fn about(bytes: &[u8], what: impl Into<String>, times: usize) -> Self {
+        Stated {
+            about: prefix(bytes),
+            what: what.into(),
+            times,
+        }
+    }
+
+    /// `times` lines of the engine state `what`, whatever they are about.
+    fn anywhere(what: impl Into<String>, times: usize) -> Self {
+        Stated {
+            about: String::new(),
+            what: what.into(),
+            times,
+        }
+    }
+}
+
+/// `records` against what the case expects of `instance`'s engine: every
+/// expectation met, by counting — wherever in the list the lines arrived.
+/// `Err` says which expectations are not met, and with which lines.
+fn expect_stating(
+    records: &[DecisionRecord],
+    instance: RegistryId,
+    expected: &[Stated],
+) -> Result<(), String> {
+    let unmet: Vec<String> = expected
+        .iter()
+        .filter_map(|want| {
+            let found = lines_about(records, instance, &want.about);
+            let times = stating(&found, &want.what);
+            (times != want.times).then(|| {
+                format!(
+                    "{} lines mentioning {:?} state {:?}, expected {}: {found:?}",
+                    times, want.about, want.what, want.times
+                )
+            })
+        })
+        .collect();
+    if unmet.is_empty() {
+        Ok(())
+    } else {
+        Err(unmet.join("; "))
+    }
 }
 
 fn prefix(bytes: &[u8]) -> String {
@@ -2604,54 +2692,82 @@ async fn sleep_until_after(deadline: u64) {
     }
 }
 
-/// A redeem for a code the registry does not have is a ghost: the joiner's
-/// `unavailable` comes at the deadline and is named as a ghost expiry —
-/// not as a sweep, and not as an abort. Review 21: two ghosts share their
-/// deadline to the millisecond, and each expiry line is matched by the
-/// pairing its own pending answer named, so the neighbour's line — the
-/// same up to the pairing — does not pass for it.
-#[tokio::test]
-async fn diagnostics_name_a_ghost_redeem_expiring_at_its_deadline() {
-    let server = spawn_server().await;
-    let registry_id = server.registry_id();
-    let mut joiner =
-        TestClient::connect(server.addr, &registry_id, DeviceKeyPair::generate(), "j").await;
-    let since = sink_len();
-    let deadline = now_ms() + 600;
-    let lookup: Digest32 = [0x9E; 32];
-    let mine = signed_redeem(&joiner.key, &registry_id, lookup, random_id16(), deadline);
-    let neighbour = signed_redeem(&joiner.key, &registry_id, lookup, random_id16(), deadline);
-    for redeem in [&mine, &neighbour] {
-        joiner
-            .send(&CtrlMessage::InviteRedeem(redeem.clone()))
-            .await;
+/// Two request ids, fixed before anything is sent and different from each
+/// other: everything that comes back is compared with these (review 23).
+fn two_request_ids() -> [RequestId; 2] {
+    loop {
+        let first = random_id16();
+        let second = random_id16();
+        if first != second {
+            return [first, second];
+        }
     }
-    // Each request's pending answer is real: it names the request, the
-    // deadline it was signed with, and the pairing the registry minted.
+}
+
+/// `found` is exactly the requests `sent` — each once, in whatever order
+/// they came — and `sent` names no request twice.
+fn is_each_request_once(found: &[RequestId], sent: &[RequestId]) -> bool {
+    let mut found = found.to_vec();
+    let mut sent = sent.to_vec();
+    found.sort_unstable();
+    sent.sort_unstable();
+    found == sent && sent.windows(2).all(|pair| pair[0] != pair[1])
+}
+
+/// The ids by their prefix, for a failure message.
+fn prefixed(ids: &[RequestId]) -> Vec<String> {
+    ids.iter().map(|id| prefix(id)).collect()
+}
+
+/// A joiner's pending answers to the ghost redeems it sent, `sent` request
+/// ids: they name those requests — each once, in whatever order — under the
+/// one `deadline` the case gave, and as many different pairings. What comes
+/// back is each request with the pairing the registry minted for it.
+async fn expect_ghost_pendings(
+    client: &mut TestClient,
+    sent: &[RequestId],
+    deadline: u64,
+) -> Vec<(RequestId, PairingId)> {
     let mut pairings = Vec::new();
-    for _ in 0..2 {
-        match joiner.recv().await {
+    for _ in 0..sent.len() {
+        match client.recv().await {
             CtrlMessage::InviteRedeemPending {
                 request_id,
                 pairing_id,
                 deadline_ms,
             } => {
                 assert_eq!(deadline_ms, deadline, "the pending answer's deadline");
-                let redeem = [&mine, &neighbour]
-                    .into_iter()
-                    .find(|redeem| redeem.request_id == request_id)
-                    .expect("the pending answer names one of the two requests");
-                pairings.push((redeem.request_id, pairing_id));
+                pairings.push((request_id, pairing_id));
             }
             other => panic!("expected the ghost's pending shape, got {other:?}"),
         }
     }
-    assert_ne!(pairings[0].1, pairings[1].1, "two requests, two pairings");
-    // Both unified answers — pairing scope, the all-zero object id — each
-    // carrying the id of the request it answers.
+    let answered: Vec<RequestId> = pairings.iter().map(|(request, _)| *request).collect();
+    assert!(
+        is_each_request_once(&answered, sent),
+        "the pending answers name the requests {:?}, the case sent {:?}",
+        prefixed(&answered),
+        prefixed(sent)
+    );
+    let mut minted: Vec<PairingId> = pairings.iter().map(|(_, pairing_id)| *pairing_id).collect();
+    minted.sort_unstable();
+    minted.dedup();
+    assert_eq!(
+        minted.len(),
+        sent.len(),
+        "{:?}: one pairing per request",
+        prefixed(&minted)
+    );
+    pairings
+}
+
+/// A joiner's unified answers to the same requests: one `unavailable` for
+/// each of them — pairing-scoped, naming no pairing (the all-zero object
+/// id) — each carrying the id of the request it answers.
+async fn expect_ghost_unavailables(client: &mut TestClient, sent: &[RequestId]) {
     let mut answered = Vec::new();
-    for _ in 0..2 {
-        match joiner.recv().await {
+    for _ in 0..sent.len() {
+        match client.recv().await {
             CtrlMessage::PairError {
                 request_id,
                 scope: crate::protocol_v2::ErrorScope::Pairing,
@@ -2665,77 +2781,205 @@ async fn diagnostics_name_a_ghost_redeem_expiring_at_its_deadline() {
             other => panic!("expected a ghost's `unavailable`, got {other:?}"),
         }
     }
-    answered.sort();
-    let mut wanted: Vec<RequestId> = pairings.iter().map(|(request, _)| *request).collect();
-    wanted.sort();
-    assert_eq!(answered, wanted, "one `unavailable` per request, by its id");
+    assert!(
+        is_each_request_once(&answered, sent),
+        "the `unavailable`s answer the requests {:?}, the case sent {:?}",
+        prefixed(&answered),
+        prefixed(sent)
+    );
+}
 
-    // What the registry recorded about each pairing, once both expiries
-    // are in (one sweep tick takes both).
-    let until = tokio::time::Instant::now() + OBSERVE;
-    let per_pairing = settle(until, "the two ghost expiry decisions", || {
-        let per_pairing: Vec<(PairingId, Vec<String>)> = pairings
-            .iter()
-            .map(|(_, pairing_id)| (*pairing_id, decisions_since(since, &prefix(pairing_id))))
-            .collect();
-        if per_pairing
-            .iter()
-            .all(|(_, about)| stating(about, "ghost redeem expired") == 1)
-        {
-            Ok(per_pairing)
-        } else {
-            Err(format!("{per_pairing:?}"))
-        }
+/// What the engine must have decided about the ghosts `pairings` names (each
+/// with its request), and nothing else (review 23). Each was recorded as a
+/// ghost and never as a redeem under a live code, and expired exactly once —
+/// by its own pairing, at the `deadline` the case gave — with nothing
+/// sweeping or aborting it. And the engine has no other expiry on record,
+/// whichever pairing it names, and nothing else claiming that deadline: a
+/// line missing, one twice, or a third that belongs to neither ghost each
+/// fail.
+fn ghost_decisions(pairings: &[(RequestId, PairingId)], deadline: u64) -> Vec<Stated> {
+    pairings
+        .iter()
+        .flat_map(|(_, pairing_id)| {
+            [
+                Stated::about(pairing_id, "recorded as a ghost", 1),
+                Stated::about(pairing_id, "self-redeem: false", 1),
+                Stated::about(pairing_id, "begun under code revision", 0),
+                Stated::about(
+                    pairing_id,
+                    format!(
+                        "ghost redeem expired at its {deadline} ms deadline (pairing {})",
+                        prefix(pairing_id)
+                    ),
+                    1,
+                ),
+                Stated::about(pairing_id, SWEEP_ENDED, 0),
+                Stated::about(pairing_id, ABORT_ENDED, 0),
+            ]
+        })
+        .chain([
+            Stated::anywhere("ghost redeem expired", pairings.len()),
+            Stated::anywhere(format!("at its {deadline} ms deadline"), pairings.len()),
+        ])
+        .collect()
+}
+
+/// Wait, until `until`, for `shared`'s engine to have decided everything
+/// [`ghost_decisions`] expects of the case's ghosts; at the deadline fail
+/// with what the engine had against it last. Then every expiry line names
+/// one of the ghosts — its own — and no other.
+async fn settle_ghost_decisions(
+    shared: &Shared,
+    since: usize,
+    pairings: &[(RequestId, PairingId)],
+    deadline: u64,
+    until: tokio::time::Instant,
+    what: &str,
+) {
+    let expected = ghost_decisions(pairings, deadline);
+    let instance = shared.registry_id;
+    settle(until, what, || {
+        expect_stating(&decisions_since(shared, since), instance, &expected)
     })
     .await;
-    for (index, (pairing_id, about)) in per_pairing.iter().enumerate() {
-        let (_, (_, other)) = pairings
+    for line in lines_about(
+        &decisions_since(shared, since),
+        instance,
+        "ghost redeem expired",
+    ) {
+        let named = pairings
             .iter()
-            .enumerate()
-            .find(|(at, _)| *at != index)
-            .expect("the other ghost");
-        // Recorded as a ghost, never as a redeem under a live code.
-        assert!(
-            stating(about, "recorded as a ghost") == 1 && stating(about, "self-redeem: false") == 1,
-            "{about:?}"
-        );
-        assert_eq!(stating(about, "begun under code revision"), 0, "{about:?}");
-        // Its expiry, exactly once, by its own pairing — the neighbour
-        // expires at the same millisecond and its line differs in nothing
-        // else.
-        let expired = about
-            .iter()
-            .find(|line| line.contains("ghost redeem expired"))
-            .expect("counted above");
-        assert!(
-            expired.contains(&format!("at its {deadline} ms deadline"))
-                && expired.ends_with(&format!("(pairing {})", prefix(pairing_id))),
-            "{about:?}"
-        );
-        assert!(
-            !expired.contains(&prefix(other)),
-            "the expiry line names the neighbour's pairing: {about:?}"
-        );
-        // A ghost is no transaction: nothing swept or aborted it.
-        assert!(
-            stating(about, SWEEP_ENDED) == 0 && stating(about, ABORT_ENDED) == 0,
-            "{about:?}"
+            .filter(|(_, pairing_id)| line.contains(&format!("(pairing {})", prefix(pairing_id))))
+            .count();
+        assert_eq!(
+            named, 1,
+            "an expiry line naming {named} of the case's pairings: {line:?}"
         );
     }
-    // Nothing else claims this deadline either: a second line per ghost in
-    // another shape would not be seen by matching pairings (the test-only
-    // string this round removed named none).
-    let of_this_deadline = decisions_since(since, &format!("at its {deadline} ms deadline"));
-    for line in &of_this_deadline {
-        assert!(
-            pairings
-                .iter()
-                .any(|(_, pairing_id)| line.ends_with(&format!("(pairing {})", prefix(pairing_id)))),
-            "an expiry line of this deadline that names neither ghost: {line:?}"
-        );
+}
+
+/// A redeem for a code the registry does not have is a ghost: the joiner's
+/// `unavailable` comes at the deadline and is named as a ghost expiry —
+/// not as a sweep, and not as an abort. Review 21: two ghosts share their
+/// deadline to the millisecond, and each expiry line is matched by the
+/// pairing its own pending answer named, so the neighbour's line — the
+/// same up to the pairing — does not pass for it. Review 23: the two
+/// request ids are fixed before anything is sent, and the pending answers
+/// and the `unavailable`s are each compared with those two — each request
+/// answered once by each kind. The expected ids used to be taken from the
+/// pending answers themselves, so both answers to the second request passed
+/// under the first request's id.
+#[tokio::test]
+async fn diagnostics_name_a_ghost_redeem_expiring_at_its_deadline() {
+    let server = spawn_server().await;
+    let shared = engine_of(&server).await;
+    let registry_id = server.registry_id();
+    let mut joiner =
+        TestClient::connect(server.addr, &registry_id, DeviceKeyPair::generate(), "j").await;
+    let since = sink_len(&shared);
+    let deadline = now_ms() + 600;
+    let lookup: Digest32 = [0x9E; 32];
+    let sent = two_request_ids();
+    let mine = signed_redeem(&joiner.key, &registry_id, lookup, sent[0], deadline);
+    let neighbour = signed_redeem(&joiner.key, &registry_id, lookup, sent[1], deadline);
+    for redeem in [&mine, &neighbour] {
+        joiner
+            .send(&CtrlMessage::InviteRedeem(redeem.clone()))
+            .await;
     }
-    assert_eq!(of_this_deadline.len(), 2, "{of_this_deadline:?}");
+    // Each request's pending answer is real: it names the request, the
+    // deadline it was signed with, and the pairing the registry minted.
+    let pairings = expect_ghost_pendings(&mut joiner, &sent, deadline).await;
+    // Both unified answers, each carrying the id of the request it answers.
+    expect_ghost_unavailables(&mut joiner, &sent).await;
+
+    // What the registry decided about each pairing, once both expiries are
+    // in (one sweep tick takes both).
+    let until = tokio::time::Instant::now() + OBSERVE;
+    settle_ghost_decisions(
+        &shared,
+        since,
+        &pairings,
+        deadline,
+        until,
+        "the two ghost expiry decisions",
+    )
+    .await;
     server.stop().await;
+}
+
+/// Two servers in this one test process, with ghosts expiring at the same
+/// millisecond (review 23). The decision sink was process-wide, and the
+/// ghost case ended by counting the expiry lines of its deadline: a second
+/// server with a ghost of that deadline made a correct registry fail it.
+/// Each engine has its own sink: A's two expiries are its own two lines,
+/// B's is B's, and neither server's line counts for the other. Both sweepers
+/// are held and run by hand, B's first, and B's decision is read back before
+/// A is swept — it is on record while A's window is open, where one sink for
+/// the whole process would have counted it with A's.
+#[tokio::test]
+async fn diagnostics_name_each_servers_own_ghost_expiries_when_two_share_a_deadline() {
+    let a = spawn_server().await;
+    let b = spawn_server().await;
+    let engine_a = hold_the_sweeper(&a).await;
+    let engine_b = hold_the_sweeper(&b).await;
+    let registry_a = a.registry_id();
+    let registry_b = b.registry_id();
+    let mut joiner_a =
+        TestClient::connect(a.addr, &registry_a, DeviceKeyPair::generate(), "j").await;
+    let mut joiner_b =
+        TestClient::connect(b.addr, &registry_b, DeviceKeyPair::generate(), "k").await;
+    // Both connections are up: the marks, and then the one deadline.
+    let from_a = sink_len(&engine_a);
+    let from_b = sink_len(&engine_b);
+    let deadline = now_ms() + 800;
+    let lookup: Digest32 = [0x9E; 32];
+    let sent_a = two_request_ids();
+    let sent_b = [random_id16()];
+    let mine = signed_redeem(&joiner_a.key, &registry_a, lookup, sent_a[0], deadline);
+    let neighbour = signed_redeem(&joiner_a.key, &registry_a, lookup, sent_a[1], deadline);
+    let other = signed_redeem(&joiner_b.key, &registry_b, lookup, sent_b[0], deadline);
+    for redeem in [&mine, &neighbour] {
+        joiner_a
+            .send(&CtrlMessage::InviteRedeem(redeem.clone()))
+            .await;
+    }
+    joiner_b
+        .send(&CtrlMessage::InviteRedeem(other.clone()))
+        .await;
+    let pairings_a = expect_ghost_pendings(&mut joiner_a, &sent_a, deadline).await;
+    let pairings_b = expect_ghost_pendings(&mut joiner_b, &sent_b, deadline).await;
+    sleep_until_after(deadline).await;
+    let until = tokio::time::Instant::now() + OBSERVE;
+
+    // B's expiry first, by hand. Its joiner's frame proves the sweep took
+    // the ghost: the decision line is written before the frame is queued.
+    sweep_now(&engine_b);
+    expect_ghost_unavailables(&mut joiner_b, &sent_b).await;
+    settle_ghost_decisions(
+        &engine_b,
+        from_b,
+        &pairings_b,
+        deadline,
+        until,
+        "B's ghost expiry decision",
+    )
+    .await;
+
+    // Then A's, with B's line of the same deadline on record.
+    sweep_now(&engine_a);
+    expect_ghost_unavailables(&mut joiner_a, &sent_a).await;
+    settle_ghost_decisions(
+        &engine_a,
+        from_a,
+        &pairings_a,
+        deadline,
+        until,
+        "A's two ghost expiry decisions",
+    )
+    .await;
+    a.stop().await;
+    b.stop().await;
 }
 
 /// A begun pairing nobody completes is swept at its deadline, and both
@@ -2743,7 +2987,8 @@ async fn diagnostics_name_a_ghost_redeem_expiring_at_its_deadline() {
 #[tokio::test]
 async fn diagnostics_name_a_pending_pairing_swept_past_its_deadline() {
     let server = spawn_server().await;
-    let since = sink_len();
+    let shared = engine_of(&server).await;
+    let since = sink_len(&shared);
     let pending = pending_redeem(&server, || now_ms() + 300).await;
     let PendingRedeem {
         mut owner,
@@ -2756,7 +3001,7 @@ async fn diagnostics_name_a_pending_pairing_swept_past_its_deadline() {
     } = pending;
     expect_unavailable(&mut joiner, pairing_id).await;
     expect_unavailable(&mut owner, pairing_id).await;
-    let about = decisions_since(since, &prefix(&pairing_id));
+    let about = decisions_about(&shared, since, &prefix(&pairing_id));
     assert!(
         about
             .iter()
@@ -2778,7 +3023,8 @@ async fn diagnostics_name_a_pending_pairing_swept_past_its_deadline() {
 #[tokio::test]
 async fn diagnostics_name_an_owner_aborting_before_the_deadline() {
     let server = spawn_server().await;
-    let since = sink_len();
+    let shared = engine_of(&server).await;
+    let since = sink_len(&shared);
     let pending = pending_redeem(&server, || now_ms() + 8_000).await;
     let PendingRedeem {
         mut owner,
@@ -2797,7 +3043,7 @@ async fn diagnostics_name_an_owner_aborting_before_the_deadline() {
         })
         .await;
     expect_unavailable(&mut joiner, pairing_id).await;
-    let about = decisions_since(since, &prefix(&pairing_id));
+    let about = decisions_about(&shared, since, &prefix(&pairing_id));
     assert!(
         about
             .iter()
@@ -2827,7 +3073,8 @@ async fn diagnostics_name_an_owner_aborting_before_the_deadline() {
 async fn diagnostics_name_a_prepared_arriving_after_the_deadline() {
     let server = spawn_server().await;
     let registry_id = server.registry_id();
-    let since = sink_len();
+    let shared = engine_of(&server).await;
+    let since = sink_len(&shared);
     let from = notices_len();
     let pending = pending_redeem(&server, || now_ms() + 700).await;
     let PendingRedeem {
@@ -2854,7 +3101,6 @@ async fn diagnostics_name_a_prepared_arriving_after_the_deadline() {
     sleep_until_after(deadline).await;
     let until = tokio::time::Instant::now() + OBSERVE;
     send_prepared(&mut owner, pairing_id, digest).await;
-    let shared = engine_of(&server).await;
     let to_owner = NoticeKey::current(&shared, "owner", pairing_id, &owner.key.public_key());
     let to_redeemer = NoticeKey::current(&shared, "redeemer", pairing_id, &joiner.key.public_key());
 
@@ -2889,7 +3135,7 @@ async fn diagnostics_name_a_prepared_arriving_after_the_deadline() {
         until,
         "the late Prepared's and the sweep's decisions and notices",
         || {
-            let about = decisions_since(since, &prefix(&pairing_id));
+            let about = decisions_about(&shared, since, &prefix(&pairing_id));
             let records = notices_since(from);
             let late = stating(&about, LATE_PREPARED_ANSWERED);
             let swept = stating(&about, SWEEP_ENDED);
@@ -3403,9 +3649,9 @@ fn described(notices: &Result<Vec<&NoticeRecord>, String>) -> String {
 }
 
 /// Both decisions about a pairing that a late Prepared and a sweep both
-/// answered are on record, once each.
-fn expect_both_decisions(since: usize, pairing_id: &PairingId) {
-    let about = decisions_since(since, &prefix(pairing_id));
+/// answered are on `shared`'s engine, once each.
+fn expect_both_decisions(shared: &Shared, since: usize, pairing_id: &PairingId) {
+    let about = decisions_about(shared, since, &prefix(pairing_id));
     assert_eq!(stating(&about, LATE_PREPARED_ANSWERED), 1, "{about:?}");
     assert_eq!(stating(&about, SWEEP_ENDED), 1, "{about:?}");
 }
@@ -3419,7 +3665,7 @@ fn expect_both_decisions(since: usize, pairing_id: &PairingId) {
 #[tokio::test]
 async fn diagnostics_order_a_sweep_before_a_late_prepared() {
     let server = spawn_server().await;
-    let since = sink_len();
+    let since = sink_len(engine_of(&server).await.as_ref());
     let from = notices_len();
     let HeldPairing {
         shared,
@@ -3452,7 +3698,7 @@ async fn diagnostics_order_a_sweep_before_a_late_prepared() {
         "between the late Prepared and its Pong comes its answer, and nothing else"
     );
 
-    expect_both_decisions(since, &pairing_id);
+    expect_both_decisions(&shared, since, &pairing_id);
     let records = notices_since(from);
     let to_redeemer = NoticeKey::current(&shared, "redeemer", pairing_id, &joiner.key.public_key());
     let to_owner = NoticeKey::current(&shared, "owner", pairing_id, &owner.key.public_key());
@@ -3481,7 +3727,7 @@ async fn diagnostics_order_a_sweep_before_a_late_prepared() {
 #[tokio::test]
 async fn diagnostics_order_a_late_prepared_before_the_sweep() {
     let server = spawn_server().await;
-    let since = sink_len();
+    let since = sink_len(engine_of(&server).await.as_ref());
     let from = notices_len();
     let HeldPairing {
         shared,
@@ -3514,7 +3760,7 @@ async fn diagnostics_order_a_late_prepared_before_the_sweep() {
     )
     .await;
 
-    expect_both_decisions(since, &pairing_id);
+    expect_both_decisions(&shared, since, &pairing_id);
     let records = notices_since(from);
     let to_redeemer = NoticeKey::current(&shared, "redeemer", pairing_id, &joiner.key.public_key());
     let to_owner = NoticeKey::current(&shared, "owner", pairing_id, &owner.key.public_key());
@@ -3541,7 +3787,7 @@ async fn diagnostics_order_a_late_prepared_before_the_sweep() {
 #[tokio::test]
 async fn diagnostics_name_a_notice_dropped_for_an_offline_participant() {
     let server = spawn_server().await;
-    let since = sink_len();
+    let since = sink_len(engine_of(&server).await.as_ref());
     let from = notices_len();
     let HeldPairing {
         shared,
@@ -3581,7 +3827,7 @@ async fn diagnostics_name_a_notice_dropped_for_an_offline_participant() {
         (None, None),
         "an offline notice is numbered on no connection"
     );
-    let to_redeemer_line = decisions_since(since, &prefix(&pairing_id))
+    let to_redeemer_line = decisions_about(&shared, since, &prefix(&pairing_id))
         .into_iter()
         .find(|line| line.contains(&format!("to the redeemer {}", prefix(&redeemer_id))))
         .expect("the redeemer's line");
@@ -3612,7 +3858,7 @@ enum First {
 async fn late_abort_against_the_sweep(first: First) -> &'static str {
     let server = spawn_server().await;
     let shared = hold_the_sweeper(&server).await;
-    let since = sink_len();
+    let since = sink_len(&shared);
     let from = notices_len();
     let PendingRedeem {
         mut owner,
@@ -3684,7 +3930,7 @@ async fn late_abort_against_the_sweep(first: First) -> &'static str {
     // Exactly one of the two exits claims to have ended the pairing: none
     // leaves the redeemer's `unavailable` unexplained, two is a defect
     // whichever is read off the lines.
-    let about = decisions_since(since, &prefix(&pairing_id));
+    let about = decisions_about(&shared, since, &prefix(&pairing_id));
     let sweeps = stating(&about, SWEEP_ENDED);
     let aborts = stating(&about, ABORT_ENDED);
     assert_eq!(
@@ -3875,4 +4121,167 @@ fn notice_records_are_compared_by_number_and_checked_for_defects() {
     offline.number = None;
     offline.outcome = NoticeOutcome::Offline;
     assert_eq!(expect_notices(&[offline], &key, &[]), Ok(()));
+}
+
+/// The decision records are read per engine and counted wherever they
+/// arrived, and refuse what would let a case's expectation pass unearned: a
+/// line twice, a line of another engine, a line missing, or one more than
+/// the case's own (review 23).
+#[test]
+fn decision_records_are_read_per_engine_and_counted_wherever_they_arrived() {
+    let engine: RegistryId = [0xA1; 32];
+    let other_engine: RegistryId = [0xA2; 32];
+    let pairings: [(RequestId, PairingId); 2] =
+        [([0x11; 16], [0xC1; 16]), ([0x22; 16], [0xC2; 16])];
+    let deadline = 9_000u64;
+    let expiry_line = |pairing_id: &PairingId, at: u64| {
+        format!(
+            "ghost redeem expired at its {at} ms deadline (pairing {})",
+            prefix(pairing_id)
+        )
+    };
+    let record = |instance: RegistryId, line: String| DecisionRecord { instance, line };
+    let recorded = |instance: RegistryId, pairing_id: PairingId| {
+        record(
+            instance,
+            format!(
+                "redeem from dddd recorded as a ghost, 500 ms before its deadline \
+                 (self-redeem: false) (pairing {})",
+                prefix(&pairing_id)
+            ),
+        )
+    };
+    let expired = |instance: RegistryId, pairing_id: PairingId, at: u64| {
+        record(instance, expiry_line(&pairing_id, at))
+    };
+    let both = ghost_decisions(&pairings, deadline);
+
+    // Both ghosts of one engine, in no useful order: the first's expiry
+    // written before its own "recorded" line, the second's after its.
+    let scattered = [
+        expired(engine, pairings[0].1, deadline),
+        recorded(engine, pairings[1].1),
+        expired(engine, pairings[1].1, deadline),
+        recorded(engine, pairings[0].1),
+    ];
+    assert_eq!(expect_stating(&scattered, engine, &both), Ok(()));
+    // In reverse as well.
+    let mut reversed = scattered.to_vec();
+    reversed.reverse();
+    assert_eq!(expect_stating(&reversed, engine, &both), Ok(()));
+    // Another engine's lines in between — of the same deadline, even naming
+    // this engine's own pairing — are not this engine's decisions; on their
+    // own engine they are found.
+    let mut interleaved = scattered.to_vec();
+    interleaved.insert(1, expired(other_engine, [0xC3; 16], deadline));
+    interleaved.insert(4, expired(other_engine, pairings[0].1, deadline));
+    assert_eq!(expect_stating(&interleaved, engine, &both), Ok(()));
+    assert_eq!(
+        lines_about(&interleaved, other_engine, ""),
+        [
+            expiry_line(&[0xC3; 16], deadline),
+            expiry_line(&pairings[0].1, deadline)
+        ]
+    );
+
+    // The first ghost's expiry twice: that pairing has two, the engine
+    // three, and three claim the deadline.
+    let mut twice = scattered.to_vec();
+    twice.push(expired(engine, pairings[0].1, deadline));
+    let found = expect_stating(&twice, engine, &both).unwrap_err();
+    assert!(
+        found.contains(&format!("2 lines mentioning {:?}", prefix(&pairings[0].1)))
+            && found.contains("3 lines mentioning \"\" state \"ghost redeem expired\", expected 2")
+            && found
+                .contains("3 lines mentioning \"\" state \"at its 9000 ms deadline\", expected 2"),
+        "{found}"
+    );
+    // A line missing: the second ghost never expired as far as the engine
+    // says, and the engine has but one expiry.
+    let missing_one = [
+        scattered[0].clone(),
+        scattered[1].clone(),
+        scattered[3].clone(),
+    ];
+    let found = expect_stating(&missing_one, engine, &both).unwrap_err();
+    assert!(
+        found.contains(&format!("0 lines mentioning {:?}", prefix(&pairings[1].1)))
+            && found.contains("1 lines mentioning \"\" state \"ghost redeem expired\", expected 2"),
+        "{found}"
+    );
+    // Another engine's line in place of the engine's own: it says the same,
+    // and still the engine's own decision is missing.
+    let borrowed = [
+        recorded(engine, pairings[0].1),
+        expired(engine, pairings[0].1, deadline),
+        recorded(engine, pairings[1].1),
+        expired(other_engine, pairings[1].1, deadline),
+    ];
+    let found = expect_stating(&borrowed, engine, &both).unwrap_err();
+    assert!(
+        found.contains(&format!(
+            "0 lines mentioning {:?} state {:?}, expected 1",
+            prefix(&pairings[1].1),
+            expiry_line(&pairings[1].1, deadline)
+        )),
+        "{found}"
+    );
+    // A third expiry on the engine that belongs to neither ghost: another
+    // pairing at the same deadline, or one of its own at another.
+    let mut with_a_third = scattered.to_vec();
+    with_a_third.push(record(engine, expiry_line(&[0xEE; 16], deadline)));
+    let found = expect_stating(&with_a_third, engine, &both).unwrap_err();
+    assert!(
+        found.contains("3 lines mentioning \"\" state \"ghost redeem expired\", expected 2")
+            && found
+                .contains("3 lines mentioning \"\" state \"at its 9000 ms deadline\", expected 2"),
+        "{found}"
+    );
+    let mut at_another_deadline = scattered.to_vec();
+    at_another_deadline.push(expired(engine, pairings[0].1, deadline + 1));
+    let found = expect_stating(&at_another_deadline, engine, &both).unwrap_err();
+    assert!(
+        found.contains("3 lines mentioning \"\" state \"ghost redeem expired\", expected 2")
+            && !found.contains("3 lines mentioning \"\" state \"at its 9000 ms deadline\""),
+        "{found}"
+    );
+    // The engine's own count is exact, not a least: a table of one ghost
+    // does not cover an engine that expired two.
+    assert!(expect_stating(
+        &scattered,
+        engine,
+        &ghost_decisions(&pairings[..1], deadline)
+    )
+    .is_err());
+}
+
+/// What came back is compared with the requests sent, as multisets (review
+/// 23): either order passes. The first request's id twice — both answers to
+/// the second request under it — does not, nor does one missing, one more,
+/// a request never sent, or a case that sent the same id twice.
+#[test]
+fn ghost_answers_are_compared_with_the_requests_sent_as_multisets() {
+    let (first, second, third): (RequestId, RequestId, RequestId) =
+        ([0x11; 16], [0x22; 16], [0x33; 16]);
+    let sent = [first, second];
+    assert!(is_each_request_once(&[first, second], &sent));
+    assert!(
+        is_each_request_once(&[second, first], &sent),
+        "either order"
+    );
+    assert!(!is_each_request_once(&[first, first], &sent));
+    assert!(!is_each_request_once(&[second, second], &sent));
+    assert!(!is_each_request_once(&[first], &sent), "one missing");
+    assert!(
+        !is_each_request_once(&[first, second, third], &sent),
+        "one extra"
+    );
+    assert!(
+        !is_each_request_once(&[first, third], &sent),
+        "a request never sent"
+    );
+    assert!(
+        !is_each_request_once(&[first, first], &[first, first]),
+        "the case's own request ids differ"
+    );
 }

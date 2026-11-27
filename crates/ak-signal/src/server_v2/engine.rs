@@ -65,19 +65,14 @@ use crate::server_v2::{hello2, CAPABILITIES};
 use crate::util;
 
 /// One decision line of the pairing engine (Q-N3): a DEBUG log in every
-/// build and, in this crate's own tests, a line in the tests' sink, so a
-/// test can check that the diagnostics name the branch it drove.
-pub(super) fn decision(args: std::fmt::Arguments<'_>) {
-    log::debug!("{args}");
-    #[cfg(test)]
-    tests::DECISIONS
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .push(args.to_string());
-}
+/// build and, in this crate's own tests, a line in the engine's own sink, so
+/// a test can check that the diagnostics name the branch it drove. The
+/// engine that decided is passed in: in the tests it is the one whose sink
+/// the line lands in, so servers sharing a test process never count each
+/// other's decisions (review 23).
 macro_rules! decision {
-    ($($arg:tt)*) => {
-        decision(format_args!($($arg)*))
+    ($shared:expr, $($arg:tt)*) => {
+        $shared.decision(format_args!($($arg)*))
     };
 }
 
@@ -264,6 +259,8 @@ pub async fn serve_v2_with_revision(
         reject_count: AtomicUsize::new(0),
         #[cfg(test)]
         sweep_held: std::sync::atomic::AtomicBool::new(false),
+        #[cfg(test)]
+        decisions: Mutex::new(Vec::new()),
     });
     #[cfg(test)]
     tests::register_shared(&shared);
@@ -524,6 +521,7 @@ fn sweep(shared: &Shared) {
     }
     for (pairing_id, ghost) in expired_ghosts {
         decision!(
+            shared,
             "ghost redeem expired at its {} ms deadline (pairing {})",
             ghost.deadline_ms,
             util::hex_prefix(&pairing_id, 4)
@@ -553,6 +551,7 @@ fn sweep(shared: &Shared) {
     // it was queued at all.
     for aborted in report.aborted {
         decision!(
+            shared,
             "sweep: pairing {} is past its deadline and is aborted; notifying its owner and its redeemer",
             util::hex_prefix(&aborted.pairing_id, 4)
         );

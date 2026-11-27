@@ -166,6 +166,7 @@ pub(super) fn handle_redeem(
                     // Q-N3 recurrence (2026-11-27): which branch took a
                     // redeem, and how much of its window was left.
                     decision!(
+                        shared,
                         "redeem from {} begun under code revision {}, {} ms before its deadline (pairing {})",
                         util::hex_prefix(&me, 4),
                         code.revision,
@@ -247,6 +248,7 @@ pub(super) fn handle_redeem(
             // (or the owner is the redeemer); the unified answer follows at
             // the deadline (see `sweep`).
             decision!(
+                shared,
                 "redeem from {} recorded as a ghost, {} ms before its deadline (self-redeem: {}) (pairing {})",
                 util::hex_prefix(&me, 4),
                 redeem.deadline_ms.saturating_sub(now),
@@ -539,6 +541,7 @@ pub(super) fn handle_prepared(
         Ok(Some(snapshot)) => snapshot,
         Ok(None) => {
             decision!(
+                shared,
                 "prepared from {} answered unavailable: no transaction to prepare (pairing {})",
                 util::hex_prefix(&me, 4),
                 util::hex_prefix(&pairing_id, 4)
@@ -555,6 +558,7 @@ pub(super) fn handle_prepared(
         }
         Err(error) => {
             decision!(
+                shared,
                 "prepared from {} answered unavailable: the transaction lookup failed ({error}) (pairing {})",
                 util::hex_prefix(&me, 4)
             , util::hex_prefix(&pairing_id, 4));
@@ -574,7 +578,7 @@ pub(super) fn handle_prepared(
     let digest_differs = snapshot.transcript_digest != Some(transcript_digest);
     let past_deadline = now > snapshot.deadline_ms;
     if outsider || digest_differs || past_deadline {
-        decision!("prepared from {} answered unavailable: not a participant: {}, transcript digest differs: {}, {} ms from the deadline (pairing {})",
+        decision!(shared, "prepared from {} answered unavailable: not a participant: {}, transcript digest differs: {}, {} ms from the deadline (pairing {})",
             util::hex_prefix(&me, 4),
             outsider,
             digest_differs,
@@ -622,6 +626,7 @@ pub(super) fn handle_prepared(
     );
     // Q-N3 recurrence (2026-11-27): how this Prepared landed.
     decision!(
+        shared,
         "prepared from {} at {} ms from the deadline: {} (pairing {})",
         util::hex_prefix(&me, 4),
         now as i64 - snapshot.deadline_ms as i64,
@@ -739,7 +744,7 @@ pub(super) fn handle_applied(
     let snapshot = match shared.store.pairing_snapshot(&pairing_id) {
         Ok(Some(snapshot)) => snapshot,
         Ok(None) | Err(_) => {
-            decision!("applied from {} answered unavailable: no transaction to apply, or the lookup failed (pairing {})",
+            decision!(shared, "applied from {} answered unavailable: no transaction to apply, or the lookup failed (pairing {})",
                 util::hex_prefix(&me, 4)
             , util::hex_prefix(&pairing_id, 4));
             shared.answer_noted(
@@ -761,7 +766,7 @@ pub(super) fn handle_applied(
             PairingState::Committed | PairingState::Applied | PairingState::Ready
         )
     {
-        decision!("applied from {} answered unavailable: not a participant: {}, transcript digest differs: {}, state not committed/applied/ready: {} (pairing {})",
+        decision!(shared, "applied from {} answered unavailable: not a participant: {}, transcript digest differs: {}, state not committed/applied/ready: {} (pairing {})",
             util::hex_prefix(&me, 4),
             snapshot.owner != me && snapshot.redeemer != me,
             snapshot.transcript_digest != Some(transcript_digest),
@@ -826,6 +831,7 @@ pub(super) fn handle_applied(
         }
         Ok(AppliedDecision::NotFound) => {
             decision!(
+                shared,
                 "applied from {} answered unavailable: the store no longer has the transaction (pairing {})",
                 util::hex_prefix(&me, 4)
             , util::hex_prefix(&pairing_id, 4));
@@ -953,6 +959,7 @@ pub(super) fn handle_abort(
             // This line is the decision; the notification below carries a
             // numbered line of its own (review 20).
             decision!(
+                shared,
                 "pairing {} aborted by an explicit request from {}",
                 util::hex_prefix(&pairing_id, 4),
                 util::hex_prefix(&me, 4)

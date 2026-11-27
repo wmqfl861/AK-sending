@@ -557,6 +557,12 @@ pub(super) struct Shared {
     /// can run the sweep itself and choose its order against a handler.
     #[cfg(test)]
     pub(super) sweep_held: std::sync::atomic::AtomicBool,
+    /// Test-only (Q-N3): every decision line this engine wrote, in the order
+    /// it wrote them. One list per engine — a case reads the server it
+    /// drives, and another server's lines in the same test process are never
+    /// taken for its own (review 23).
+    #[cfg(test)]
+    pub(super) decisions: Mutex<Vec<String>>,
 }
 
 /// Which admission counter a [`ConnSlotGuard`] releases on drop.
@@ -1168,10 +1174,22 @@ impl Shared {
         self.note(notice);
     }
 
+    /// One decision line of this engine (Q-N3): a DEBUG log in every build
+    /// and, in this crate's own tests, a line in this engine's own sink. The
+    /// callers are the engine's decision exits, through `decision!`.
+    pub(super) fn decision(&self, args: std::fmt::Arguments<'_>) {
+        log::debug!("{args}");
+        #[cfg(test)]
+        self.decisions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(args.to_string());
+    }
+
     /// Write a notice's line: the DEBUG log of every build and, in this
     /// crate's tests, the record the controlled cases compare by number.
     fn note(&self, notice: Notice) {
-        decision!("{notice}");
+        decision!(self, "{notice}");
         #[cfg(test)]
         tests::record_notice(self.registry_id, &notice);
     }

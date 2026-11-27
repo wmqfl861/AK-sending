@@ -442,6 +442,133 @@ fn redaction_covers_the_word_shapes_review_21_found() {
     assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
 }
 
+/// Plan of 2026-11-28 (after review 22), section A: the exits the redaction
+/// still had — a code behind a path's comma or a closing quote, a name in
+/// a Debug string, a daemon's event line, a path with a file name in a
+/// middle part. One table; every input is redacted on its own.
+#[test]
+fn redaction_covers_the_exits_review_22_found() {
+    let (code, ungrouped) = synthetic_code();
+    let long_hex = "f".repeat(32);
+    let fingerprint = "9f".repeat(32);
+    let peer = "e9".repeat(16);
+    let listening = "{\"type\":\"listening\",\"addr\":\"0.0.0.0:41661\",\"port\":41661,\
+                     \"fingerprint\":\"PRIVATE-FP\",\"name\":\"Private Name\",\"mdns\":true,\
+                     \"candidates\":[\"100.64.164.2:41661\",\"127.0.0.1:41661\",\
+                     \"[2001:db8::7]:41661\",\"::ffff:127.0.0.1\",\"::ffff:100.64.164.2\",\
+                     \"[::1]:41661\"]}"
+        .replace("PRIVATE-FP", &fingerprint);
+    let listening_shown = "{\"type\":\"listening\",\"addr\":\"0.0.0.0:41661\",\"port\":41661,\
+                           \"fingerprint\":\"<hex>\",\"name\":\"<name>\",\"mdns\":true,\
+                           \"candidates\":[\"<addr>:41661\",\"127.0.0.1:41661\",\"<addr>:41661\",\
+                           \"::ffff:127.0.0.1\",\"<addr>\",\"[::1]:41661\"]}";
+    let cases: Vec<(String, String)> = vec![
+        // A legal code right behind a path's comma.
+        (format!("in /lab/x,{code}"), "in <path>,AKI1-<code>".into()),
+        (format!("in /lab/x,{ungrouped}"), "in <path>,AKI1-<code>".into()),
+        (
+            format!("in /lab/x,{}", code.to_ascii_lowercase()),
+            "in <path>,AKI1-<code>".into(),
+        ),
+        (
+            format!("in /lab/x,{long_hex}{code}"),
+            "in <path>,<hex>AKI1-<code>".into(),
+        ),
+        // A code and a path behind a closing quote and a comma (a quoted
+        // word after `open` is a name, as before).
+        (
+            format!("open \"a\",\"{code}\""),
+            "open \"<name>\",\"AKI1-<code>\"".into(),
+        ),
+        (
+            "open \"a\",\"C:\\\\Private Dir\\\\leaf\"".to_string(),
+            "open \"<name>\",\"<path>\"".to_string(),
+        ),
+        (
+            "open \"a\",C:\\x y\\id".to_string(),
+            "open \"<name>\",<path>".to_string(),
+        ),
+        // A name in a Debug string (`under {root:?}`): starting like an
+        // address, with an escaped quote, a path, never closed.
+        (
+            "under \"192.0.2.7 Tailword\"".to_string(),
+            "under \"<name>\"".to_string(),
+        ),
+        ("under \"a b\\\"c d\"".into(), "under \"<name>\"".into()),
+        (
+            "under \"C:\\\\Private Dir\\\\leaf\"".to_string(),
+            "under \"<path>\"".to_string(),
+        ),
+        (
+            "under \"never closed".to_string(),
+            "under \"<unterminated>".to_string(),
+        ),
+        // A daemon's event line: the type, ports, loopback and unspecified
+        // addresses stay; other addresses, the fingerprint and the name go.
+        (listening.clone(), listening_shown.to_string()),
+        (
+            format!("out: {listening}"),
+            format!("out: {listening_shown}"),
+        ),
+        (
+            format!(
+                "{{\"type\":\"job_done\",\"id\":\"{peer}\",\"files\":1,\"bytes\":4194304,\
+                 \"duration_ms\":182,\"resumed\":0,\"peer\":\"{peer}\"}}"
+            ),
+            "{\"type\":\"job_done\",\"id\":\"<hex>\",\"files\":1,\"bytes\":4194304,\
+             \"duration_ms\":182,\"resumed\":0,\"peer\":\"<hex>\"}"
+                .to_string(),
+        ),
+        (
+            "{\"type\":\"job_started\",\"peer\":null,\"id\":null}".to_string(),
+            "{\"type\":\"job_started\",\"peer\":null,\"id\":null}".to_string(),
+        ),
+        // An address inside a message, and a path inside an escaped one
+        // (the word before the colon goes with the path: a free word
+        // behind a path with spaces cannot be told from a part of it).
+        (
+            "{\"type\":\"error\",\"message\":\"no candidate accepted the connection (10.1.0.43:41: permission denied)\"}".to_string(),
+            "{\"type\":\"error\",\"message\":\"no candidate accepted the connection (<addr>:41: permission denied)\"}".to_string(),
+        ),
+        (
+            "{\"type\":\"error\",\"message\":\"invite redeem C:\\\\Private Dir\\\\a b failed: the peer went away\"}".to_string(),
+            "{\"type\":\"error\",\"message\":\"invite redeem <path>: the peer went away\"}".to_string(),
+        ),
+        (
+            "{\"type\":\"listening\",\"name\":\"a\\\"b\"}".to_string(),
+            "{\"type\":\"listening\",\"name\":\"<name>\"}".to_string(),
+        ),
+        // Cut off: what parsed is shown, the rest is one placeholder.
+        (
+            "{\"type\":\"listening\",\"addr\":\"10.1.0.43:41661\",\"por".to_string(),
+            "{\"type\":\"listening\",\"addr\":\"<addr>:41661\",<unparsed>".to_string(),
+        ),
+        // A path with spaces can have a file name in a middle part.
+        (
+            "in /lab/cache.zip Private Tail/leaf permission denied (os error 13)".to_string(),
+            "in <path> permission denied (os error 13)".to_string(),
+        ),
+        (
+            "in /lab/cache.zip Private Tail/leaf something went wrong".to_string(),
+            "in <path>".to_string(),
+        ),
+        // The control: a path that ends in a file name is complete.
+        (
+            "wrote the journal to src/main.rs and continued".to_string(),
+            "wrote the journal to <path> and continued".to_string(),
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (input, expected) in &cases {
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| redact(input))) {
+            Ok(actual) if actual == *expected => {}
+            Ok(actual) => wrong.push(format!("{input:?}: expected {expected:?}, got {actual:?}")),
+            Err(_) => wrong.push(format!("{input:?}: panicked")),
+        }
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+}
+
 /// Plan of 2026-11-28, section A: a failing assertion on an external
 /// address shows the reason and nothing raw — neither the address nor the
 /// `left` / `right` an `assert_eq!` adds by itself.
@@ -563,6 +690,205 @@ fn the_udp_failure_report_hides_secrets_and_keeps_the_cause() {
     for heading in ["--- receiver (", "--- sender (", "--- registry ("] {
         assert_eq!(text.matches(heading).count(), 1, "{heading} in:\n{text}");
     }
+}
+
+/// What must not reach a report through the exits below, by category: the
+/// secrets review 22 found in the retained reports.
+fn review_22_secrets() -> Vec<(&'static str, String)> {
+    let (code, ungrouped) = synthetic_code();
+    vec![
+        ("the task code", code.to_string()),
+        ("the ungrouped task code", ungrouped.to_string()),
+        ("the daemon's name", "Private Name".to_string()),
+        ("an external address", "100.64.164.2".to_string()),
+        ("a private path's middle part", "Private Tail".to_string()),
+        ("a name's tail word", "Tailword".to_string()),
+        ("an escaped name's tail", "ce dee".to_string()),
+        ("a private directory", "Private Dir".to_string()),
+        ("a fingerprint", "9f".repeat(32)),
+    ]
+}
+
+/// The categories of `secrets` that `text` shows.
+fn shown_categories(text: &str, secrets: &[(&'static str, String)]) -> Vec<&'static str> {
+    let mut categories: Vec<&str> = Vec::new();
+    for (category, secret) in secrets {
+        if text.contains(secret.as_str()) && !categories.contains(category) {
+            categories.push(category);
+        }
+    }
+    categories
+}
+
+/// A chain whose logs carry the secrets review 22 found: a daemon's event
+/// line, a Debug name with an escaped quote, a path with a file name in a
+/// middle part, codes behind a path and a comma.
+fn review_22_chain() -> (LineLog, LineLog, LineLog) {
+    let (code, ungrouped) = synthetic_code();
+    let listening = format!(
+        "{{\"type\":\"listening\",\"addr\":\"0.0.0.0:41661\",\"port\":41661,\
+         \"fingerprint\":\"{}\",\"name\":\"Private Name\",\"mdns\":true,\
+         \"candidates\":[\"100.64.164.2:41661\",\"127.0.0.1:41661\"]}}",
+        "9f".repeat(32)
+    );
+    let receiver = LineLog::synthetic(
+        "receiver",
+        &[
+            listening,
+            "[task] the peer wants to send 1 file(s) (1 KiB under \"a b\\\"ce dee\") \
+             into C:\\Private Dir\\leaf"
+                .to_string(),
+            "under \"192.0.2.7 Tailword\"".to_string(),
+            "in /lab/cache.zip Private Tail/leaf permission denied (os error 13)".to_string(),
+            format!("in /lab/x,{ungrouped}"),
+            format!("[send] trying {code} at 192.0.2.7:41"),
+        ],
+        &[
+            format!("Error: invite redeem C:\\Private Dir\\{ungrouped}"),
+            "under \"never closed".to_string(),
+        ],
+        true,
+        Watched::Exited(exit_status(1)),
+    );
+    let sender = LineLog::synthetic(
+        "sender",
+        &["[task] joining the task code at the registry...".to_string()],
+        &[],
+        false,
+        Watched::Running,
+    );
+    let registry = LineLog::synthetic(
+        "registry",
+        &[],
+        &["v2 registry server listening on tls 0.0.0.0:41661".to_string()],
+        false,
+        Watched::Running,
+    );
+    (receiver, sender, registry)
+}
+
+/// Plan of 2026-11-28 (after review 22), section A: the secrets review 22
+/// found, through the real exits — a wait that gives up because the
+/// process ended with an error, and test 1's punch assertion — with the
+/// whole panic read. What must not be there is looked for by category, and
+/// a failure names the categories only, never the text.
+#[test]
+fn the_wait_and_punch_exits_show_none_of_the_review_22_secrets() {
+    let (receiver, sender, registry) = review_22_chain();
+    let chain = [
+        ("receiver", &receiver),
+        ("sender", &sender),
+        ("registry", &registry),
+    ];
+    let waited = panic_text(|| {
+        receiver.wait_for_stream(
+            Stream::Stdout,
+            "never on stdout",
+            std::time::Duration::ZERO,
+            &chain[1..],
+        );
+    });
+    let punched = panic_text(|| {
+        assert_punch_arrived(
+            &PunchWatch::default(),
+            41,
+            0,
+            since_origin_ms() + 30_000,
+            None,
+            41,
+            "receiver",
+            &chain,
+        )
+    });
+    let secrets = review_22_secrets();
+    for (exit, text) in [
+        ("the wait's report", &waited),
+        ("the punch report", &punched),
+    ] {
+        let shown = shown_categories(text, &secrets);
+        assert!(shown.is_empty(), "{exit} shows: {shown:?}");
+        for kept in [
+            "(os error 13)",
+            "127.0.0.1:41661",
+            "<addr>:41661",
+            "\"port\":41661",
+            "Error: invite redeem <path>",
+            "under \"<name>\"",
+            "AKI1-<code>",
+        ] {
+            assert!(text.contains(kept), "{exit} lost {kept:?}");
+        }
+        for heading in ["--- receiver (", "--- sender (", "--- registry ("] {
+            assert_eq!(
+                text.matches(heading).count(),
+                1,
+                "{heading} twice in {exit}"
+            );
+        }
+    }
+    assert!(
+        waited.contains("stopped early: receiver had already ended without success"),
+        "the wait's reason"
+    );
+}
+
+/// Plan of 2026-11-28 (after review 22), section A: the same exits failing
+/// in a child copy of this test program, so that what is scanned is the
+/// real stderr and stdout — the default hook's panic and the harness's own
+/// listing of the failure — not only the panic payload.
+#[test]
+fn a_failing_child_process_prints_none_of_the_review_22_secrets() {
+    const CHILD: &str = "AK_T03_REPORT_LEAK_CHILD";
+    const TEST: &str = "a_failing_child_process_prints_none_of_the_review_22_secrets";
+    let (receiver, sender, registry) = review_22_chain();
+    let chain = [
+        ("receiver", &receiver),
+        ("sender", &sender),
+        ("registry", &registry),
+    ];
+    let others = &chain[1..];
+    if std::env::var_os(CHILD).is_some() {
+        // The child: the punch report is written out as a hook would, then
+        // the wait fails for real.
+        eprintln!(
+            "{}",
+            panic_text(|| {
+                assert_punch_arrived(
+                    &PunchWatch::default(),
+                    41,
+                    0,
+                    since_origin_ms() + 30_000,
+                    None,
+                    41,
+                    "receiver",
+                    &chain,
+                )
+            })
+        );
+        receiver.wait_for_stream(
+            Stream::Stdout,
+            "never on stdout",
+            std::time::Duration::ZERO,
+            others,
+        );
+        return;
+    }
+    let mut command = std::process::Command::new(std::env::current_exe().expect("this program"));
+    command.args(["--exact", TEST, "--nocapture", "--test-threads=1"]);
+    command.env(CHILD, "1");
+    let output = command.output().expect("start the child test process");
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stderr),
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert!(!output.status.success(), "the child must fail");
+    assert!(
+        text.contains("test result: FAILED. 0 passed; 1 failed"),
+        "the child must have run this one test"
+    );
+    let shown = shown_categories(&text, &review_22_secrets());
+    assert!(shown.is_empty(), "the child's output shows: {shown:?}");
 }
 
 /// One end-to-end task-code chain: a `task code-recv` process (optionally

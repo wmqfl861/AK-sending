@@ -1,5 +1,5 @@
 //! What a failure report may show of text captured from a child process
-//! (Q-N3 recurrence, 2026-11-27; reviews 19 to 21).
+//! (Q-N3 recurrence, 2026-11-27; reviews 19 to 22).
 //!
 //! [`redact`] is for what a failure prints. The callers that parse a line
 //! (the code, the bound port, the candidates) keep the raw text. Hidden:
@@ -16,7 +16,20 @@
 //! delimiter (a clause closer, an `=`, a flag or an opening bracket, a
 //! trailing colon) — or, when there is no punctuation at all, until a known
 //! system error phrase that reaches the end of the line, so that the cause
-//! after such a path is kept.
+//! after such a path is kept. A path with spaces can have a file name in a
+//! middle part (`/lab/cache.zip Private Tail/leaf`): behind a part that is
+//! a file name it goes on only when a later word before the next delimiter
+//! carries a separator. A free word behind a path with spaces cannot be
+//! told from a part of it, and goes with it.
+//!
+//! A word is scanned unit by unit. What follows a path, a closing quote, an
+//! address or a boundary inside a word (a clause closer, an `=`) is scanned
+//! on from there, so a code, a path or an address behind them is hidden as
+//! well. A name in a Debug string (`under {root:?}`) is read with its
+//! escapes, and the whole name is hidden. A JSON value — a daemon's event
+//! line — is rebuilt field by field: its type, numbers, loopback and
+//! unspecified addresses stay; names, fingerprints and other addresses go;
+//! any other string is scanned like any other text.
 
 use std::io::{BufRead, BufReader, Read, Write as IoWrite};
 use std::net::SocketAddr;
@@ -333,13 +346,18 @@ fn show_whole(whole: Whole, text: &str) -> String {
     }
 }
 
-/// Whether an unquoted path `stem` (shown with `after` and `tail` behind
-/// it) may have more words after it: one whose last part is not a file
-/// name may (`C:\Users\John Doe`); one that ends in a file name, or is
-/// followed by punctuation, does not.
-fn path_runs_on(whole: Whole, stem: &str, after: &str, tail: &str) -> bool {
-    let last = stem.rsplit(['\\', '/']).next().unwrap_or(stem);
-    matches!(whole, Whole::Path) && after.is_empty() && tail.is_empty() && !is_bare_file_name(last)
+/// Whether the words after an unquoted path belong to it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RunOn {
+    /// No path is open.
+    No,
+    /// An unquoted path is open and takes the words that follow.
+    Yes,
+    /// An unquoted path whose last part is a file name. It takes more only
+    /// when a later word before the next delimiter carries a separator: a
+    /// path with spaces can have a file name in a middle part
+    /// (`/lab/cache.zip Private Tail/leaf`, review 22).
+    Maybe,
 }
 
 /// `(stem, tail)`: the text without the punctuation that trails it.
@@ -355,10 +373,17 @@ fn clause_end(text: &str) -> Option<usize> {
         .map(|(at, _)| at)
 }
 
+/// Where the first clause closer or `=` is in `text`.
+fn boundary_end(text: &str) -> Option<usize> {
+    text.char_indices()
+        .find(|(_, c)| is_clause_closer(*c) || *c == '=')
+        .map(|(at, _)| at)
+}
+
 /// What becomes of a word that an unquoted path ran on to.
 enum RunEnd {
-    /// Still the path: absorbed.
-    Path,
+    /// Still the path: absorbed, and the path is in this state afterwards.
+    Path(RunOn),
     /// The path up to this byte of the word; from there the word is other
     /// text.
     Until(usize),
@@ -366,18 +391,70 @@ enum RunEnd {
     Other,
 }
 
+/// The state of an unquoted path that just took `text`: open, or open
+/// only conditionally when its last part is a file name.
+fn run_on_after(text: &str) -> RunOn {
+    let last = text.rsplit(['\\', '/']).next().unwrap_or(text);
+    if is_bare_file_name(last) {
+        RunOn::Maybe
+    } else {
+        RunOn::Yes
+    }
+}
+
+/// Whether a word before the next delimiter carries a path separator: a
+/// path with spaces goes on there. A flag, a bracket, a quote, a clause
+/// closer, a trailing colon or a known system error phrase ends the look.
+fn path_goes_on_later(line: &str, from: usize) -> bool {
+    let mut at = from;
+    while at < line.len() {
+        let start = match line[at..].find(|c: char| !c.is_whitespace()) {
+            Some(offset) => at + offset,
+            None => return false,
+        };
+        let end = line[start..]
+            .find(char::is_whitespace)
+            .map_or(line.len(), |offset| start + offset);
+        let word = &line[start..end];
+        if is_system_error_to_end(&line[start..]) {
+            return false;
+        }
+        if starts_something_else(word) {
+            return false;
+        }
+        if word.contains(['\\', '/']) {
+            return true;
+        }
+        if clause_end(word).is_some() || word.ends_with(':') {
+            return false;
+        }
+        at = end;
+    }
+    false
+}
+
+/// Whether a word opens something of its own: a flag, a bracket, a quote.
+fn starts_something_else(word: &str) -> bool {
+    matches!(
+        word.chars().next(),
+        Some('-' | '(' | '[' | '{' | '<' | '"' | '“' | '（')
+    )
+}
+
 /// An unquoted path runs on to the word at `word_at` in `line` until a
 /// word that starts a flag or an opening bracket, holds a clause closer,
 /// ends with a colon, or starts a known system error phrase that reaches
 /// the end of the line. A bracket or closer inside a word that still
-/// carries a path separator (`(x86)\Common`) does not end it.
-fn run_on_end(word: &str, line: &str, word_at: usize) -> RunEnd {
+/// carries a path separator (`(x86)\Common`) does not end it. A path in
+/// the `Maybe` state ends before a word of plain text when no later word
+/// before the next delimiter carries a separator.
+fn run_on_end(word: &str, line: &str, word_at: usize, word_end: usize, run_on: RunOn) -> RunEnd {
     if is_system_error_to_end(&line[word_at..]) {
         return RunEnd::Other;
     }
-    if let Some('-' | '(' | '[' | '{' | '<' | '"' | '“' | '（') = word.chars().next() {
+    if starts_something_else(word) {
         return if word.contains(['\\', '/']) {
-            RunEnd::Path
+            RunEnd::Path(run_on_after(word))
         } else {
             RunEnd::Other
         };
@@ -389,184 +466,672 @@ fn run_on_end(word: &str, line: &str, word_at: usize) -> RunEnd {
                 .next()
                 .map_or(0, |closer| closer.len_utf8());
             if word[at + after..].contains(['\\', '/']) {
-                RunEnd::Path
+                RunEnd::Path(run_on_after(word))
             } else {
                 RunEnd::Until(at)
             }
         }
         None if word.ends_with(':') => RunEnd::Until(word.len() - 1),
-        None => RunEnd::Path,
+        None if word.contains(['\\', '/']) => RunEnd::Path(run_on_after(word)),
+        None if run_on == RunOn::Maybe && !path_goes_on_later(line, word_end) => RunEnd::Other,
+        None => RunEnd::Path(run_on),
     }
 }
 
 /// What one word of a line becomes.
 struct Shown {
     text: String,
-    /// The word took the line up to here (a quoted name that spans words):
-    /// the next word starts there at the earliest.
+    /// The word took the line up to here (a quoted text that spans
+    /// words): the next word starts there at the earliest.
     until: Option<usize>,
-    /// An unquoted path without an end yet: the words that follow belong
-    /// to it.
-    runs_on: bool,
+    /// Whether the words after this one belong to an unquoted path in it.
+    run_on: RunOn,
 }
 
-impl Shown {
-    fn text(text: String) -> Shown {
-        Shown {
+/// What one unit of a word becomes: the text up to its first boundary —
+/// the closer of a quote, a clause closer, an `=` — or one secret. What
+/// follows a boundary is scanned on its own, so a code or an address
+/// behind a path, a closing quote or an address is hidden as well
+/// (review 22).
+struct Unit {
+    text: String,
+    /// How many bytes of the word the unit takes.
+    len: usize,
+    until: Option<usize>,
+    run_on: RunOn,
+    /// What the next unit of the same word takes as the word before it.
+    previous: String,
+}
+
+impl Unit {
+    /// A unit that hid something: nothing of it introduces a name.
+    fn hidden(text: String, len: usize) -> Unit {
+        Unit {
             text,
+            len,
             until: None,
-            runs_on: false,
+            run_on: RunOn::No,
+            previous: String::new(),
+        }
+    }
+
+    /// A unit shown as it is, scanned for codes and long identifiers.
+    fn plain(text: String, len: usize) -> Unit {
+        let previous = the_previous(&text);
+        Unit {
+            text,
+            len,
+            until: None,
+            run_on: RunOn::No,
+            previous,
         }
     }
 }
 
-/// What the word at `word_at..word_end` of `line` becomes; `previous` is
-/// the word shown before it.
-fn show_word(word: &str, line: &str, word_at: usize, word_end: usize, previous: &str) -> Shown {
-    let lead_end = word
-        .char_indices()
-        .find(|(at, c)| !is_opener(*c, &line[word_at + at + c.len_utf8()..]))
-        .map_or(word.len(), |(at, _)| at);
-    let (lead, body) = word.split_at(lead_end);
-    // An address, first with its own bracket.
-    if let Some(address) = address_prefix(word) {
-        return Shown::text(format!(
-            "{}{}",
-            show_whole(Whole::Address, word),
-            redact_plain(&word[address.len..])
-        ));
+/// What a following unit takes as the word before it: nothing once
+/// something was hidden, else the word's letters and digits.
+fn the_previous(shown: &str) -> String {
+    if shown.contains('<') {
+        String::new()
+    } else {
+        shown
+            .trim_matches(|c: char| !c.is_alphanumeric())
+            .to_ascii_lowercase()
     }
-    if !lead.is_empty() {
-        if let Some(address) = address_prefix(body) {
-            return Shown::text(format!(
-                "{lead}{}{}",
-                show_whole(Whole::Address, body),
-                redact_plain(&body[address.len..])
-            ));
+}
+
+/// Where `closer` first appears in `text` without a backslash escaping
+/// it, as the quotes inside a Debug string are escaped.
+fn unescaped(text: &str, closer: char) -> Option<usize> {
+    let mut chars = text.char_indices();
+    while let Some((at, c)) = chars.next() {
+        if c == '\\' {
+            chars.next();
+        } else if c == closer {
+            return Some(at);
         }
     }
+    None
+}
+
+/// The content of a Debug string with `\"` and `\\` as the characters they
+/// stand for. Any other backslash pair is kept as it stands.
+fn debug_unescape(text: &str) -> String {
+    if !text.contains('\\') {
+        return text.to_string();
+    }
+    let mut said = String::with_capacity(text.len());
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            said.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('"') => said.push('"'),
+            Some('\\') => said.push('\\'),
+            Some(other) => {
+                said.push('\\');
+                said.push(other);
+            }
+            None => said.push('\\'),
+        }
+    }
+    said
+}
+
+/// What the unit at the start of `rest` becomes. `rest` is the part of the
+/// word that starts at `at` in `line`; `word_end` is where the word ends,
+/// so a quote may close in a later word; `previous` is the word (or the
+/// unit) shown before it; `first` says whether the unit starts the word.
+fn show_unit(
+    rest: &str,
+    line: &str,
+    at: usize,
+    word_end: usize,
+    previous: &str,
+    first: bool,
+) -> Unit {
+    let lead_end = rest
+        .char_indices()
+        .find(|(i, c)| !is_opener(*c, &line[at + i + c.len_utf8()..]))
+        .map_or(rest.len(), |(i, _)| i);
+    let (lead, body) = rest.split_at(lead_end);
+
+    // An address that is the word's start, with its own bracket.
+    if let Some(address) = address_prefix(rest) {
+        return Unit::hidden(show_whole(Whole::Address, rest), address.len);
+    }
+
     // An opening quote: the quoted text is one, up to its closing quote,
-    // which may be in a later word. Commas and spaces inside are part of it.
+    // which may be in a later word. Commas and spaces inside are part of
+    // it. A quote comes before an address behind it (`under "192.0.2.7
+    // Tailword"` is a name, not an address and a word).
     if let Some(open) = lead
         .chars()
         .next_back()
         .filter(|open| closing_quote(*open).is_some())
     {
         let closer = closing_quote(open).expect("an opening quote has a closing one");
-        let after_word = &line[word_end..];
-        let quoted = match body.find(closer) {
-            Some(at) => Some((&body[..at], &body[at + closer.len_utf8()..], word_end)),
-            None => after_word.find(closer).map(|at| {
-                let close_at = word_end + at;
-                let after = close_at + closer.len_utf8();
-                let stop = line[after..]
-                    .find(char::is_whitespace)
-                    .map_or(line.len(), |offset| after + offset);
-                (
-                    &line[word_at + lead_end..close_at],
-                    &line[after..stop],
-                    stop,
-                )
-            }),
-        };
-        return match quoted {
-            Some((content, after, until)) => {
-                let content = content.trim();
-                let whole = whole_secret(content, true, previous)
-                    .or_else(|| INTRODUCES_A_NAME.contains(&previous).then_some(Whole::Name));
-                let middle = match whole {
-                    Some(whole) => show_whole(whole, content),
-                    None => redact_plain(content),
-                };
-                Shown {
-                    text: format!("{lead}{middle}{closer}{}", redact_plain(after)),
-                    until: (until > word_end).then_some(until),
-                    runs_on: false,
-                }
+        // A name in a Debug string (`under {root:?}`) escapes its quotes
+        // and backslashes: its closing quote is the first one not escaped.
+        let escaped = open == '"' && INTRODUCES_A_NAME.contains(&previous);
+        let behind = &line[at + lead.len()..];
+        if !first && lead == closer.to_string() && !behind.contains(closer) {
+            // A closing quote behind other text of the same word: nothing
+            // opened here.
+            return Unit::plain(closer.to_string(), lead.len());
+        }
+        let find = |text: &str| {
+            if escaped {
+                unescaped(text, closer)
+            } else {
+                text.find(closer)
             }
-            // Never closed: hidden to the end of the line, which starts over.
-            None => Shown {
-                text: format!("{lead}<unterminated>"),
-                until: Some(line.len()),
-                runs_on: false,
+        };
+        let (content, after, len, until) = match find(body) {
+            // The rest of the word behind the closer is scanned on from
+            // here, where the line is still behind it.
+            Some(i) => (&body[..i], "", lead.len() + i + closer.len_utf8(), None),
+            None => match find(&line[word_end..]) {
+                Some(i) => {
+                    let close_at = word_end + i;
+                    let from = close_at + closer.len_utf8();
+                    let stop = line[from..]
+                        .find(char::is_whitespace)
+                        .map_or(line.len(), |offset| from + offset);
+                    (
+                        &line[at + lead.len()..close_at],
+                        &line[from..stop],
+                        rest.len(),
+                        Some(stop),
+                    )
+                }
+                // Never closed: hidden to the end of the line, which starts
+                // over.
+                None => {
+                    return Unit {
+                        text: format!("{lead}<unterminated>"),
+                        len: rest.len(),
+                        until: Some(line.len()),
+                        run_on: RunOn::No,
+                        previous: String::new(),
+                    };
+                }
             },
         };
+        let content = content.trim();
+        // What a Debug string shows as `\"` and `\\` is one character of
+        // the name: the name is classified by what it says.
+        let said = if escaped {
+            debug_unescape(content)
+        } else {
+            content.to_string()
+        };
+        let whole = whole_secret(&said, true, previous)
+            .or_else(|| INTRODUCES_A_NAME.contains(&previous).then_some(Whole::Name));
+        let middle = match whole {
+            Some(whole) => show_whole(whole, &said),
+            None => redact_plain(content),
+        };
+        let after = show_piece(after, "").text;
+        return Unit {
+            text: format!("{lead}{middle}{closer}{after}"),
+            len,
+            until: until.filter(|end| *end > word_end),
+            run_on: RunOn::No,
+            previous: String::new(),
+        };
     }
-    // `key=value` and `--flag=value`: the value is where a secret can be.
-    if let Some((key, value)) = body.split_once('=') {
-        let (stem, tail) = strip_trailing(value);
-        if let Some(whole) = whole_secret(stem, false, "") {
-            return Shown {
-                text: format!(
-                    "{lead}{key}={}{}",
-                    show_whole(whole, stem),
-                    redact_plain(tail)
-                ),
-                until: None,
-                runs_on: path_runs_on(whole, stem, "", tail),
-            };
+
+    // An address behind punctuation that opens the word (`(192.0.2.7:41:`).
+    if !lead.is_empty() {
+        if let Some(address) = address_prefix(body) {
+            return Unit::hidden(
+                format!("{lead}{}", show_whole(Whole::Address, body)),
+                lead.len() + address.len,
+            );
         }
     }
-    let (stem, tail) = strip_trailing(body);
-    let (stem, after) = match clause_end(stem) {
-        Some(at) => (&stem[..at], &stem[at..]),
-        None => (stem, ""),
-    };
+
+    // A token up to a clause closer or an `=`; what follows is scanned on
+    // its own (`key=value`: the value is a unit of its own, introduced by
+    // nothing).
+    let end = boundary_end(body).unwrap_or(body.len());
+    let (stem, tail) = strip_trailing(&body[..end]);
+    if stem.is_empty() {
+        // Punctuation only: one character, so that every step takes input.
+        let c = body.chars().next().expect("a character");
+        return Unit::plain(format!("{lead}{c}"), lead.len() + c.len_utf8());
+    }
     match whole_secret(stem, false, previous) {
-        Some(whole) => Shown {
-            text: format!("{lead}{}{after}{tail}", show_whole(whole, stem)),
-            until: None,
-            runs_on: path_runs_on(whole, stem, after, tail),
-        },
-        None => Shown::text(format!("{lead}{}", redact_plain(body))),
+        Some(whole) => {
+            // An unquoted path takes the words after it only when it ends
+            // the word.
+            let run_on = if matches!(whole, Whole::Path) && end == body.len() && tail.is_empty() {
+                run_on_after(stem)
+            } else {
+                RunOn::No
+            };
+            let mut unit = Unit::hidden(
+                format!("{lead}{}", show_whole(whole, stem)),
+                lead.len() + stem.len(),
+            );
+            unit.run_on = run_on;
+            unit
+        }
+        None => Unit::plain(
+            format!("{lead}{}", redact_plain(stem)),
+            lead.len() + stem.len(),
+        ),
     }
 }
 
-fn redact_line(line: &str) -> String {
+/// A piece of text scanned unit by unit; a quote in it may close in the
+/// rest of `line` after `word_end`.
+fn show_units(word: &str, line: &str, word_at: usize, word_end: usize, previous: &str) -> Shown {
+    let mut shown = String::new();
+    let mut taken = 0;
+    let mut until = None;
+    let mut run_on = RunOn::No;
+    let mut previous = previous.to_string();
+    while taken < word.len() {
+        let unit = show_unit(
+            &word[taken..],
+            line,
+            word_at + taken,
+            word_end,
+            &previous,
+            taken == 0,
+        );
+        if unit.len == 0 {
+            // Cannot happen with the rules above; a character is taken so
+            // that the loop ends.
+            let c = word[taken..].chars().next().expect("a character");
+            shown.push(c);
+            taken += c.len_utf8();
+            continue;
+        }
+        shown.push_str(&unit.text);
+        taken += unit.len;
+        if let Some(end) = unit.until {
+            until = Some(end);
+            break;
+        }
+        run_on = unit.run_on;
+        previous = unit.previous;
+    }
+    Shown {
+        text: shown,
+        until,
+        run_on,
+    }
+}
+
+/// What the word at `word_at..word_end` of `line` becomes; `previous` is
+/// the word shown before it.
+fn show_word(word: &str, line: &str, word_at: usize, word_end: usize, previous: &str) -> Shown {
+    show_units(word, line, word_at, word_end, previous)
+}
+
+/// A piece of a word on its own: a quote in it that is not closed inside
+/// it hides it to its end.
+fn show_piece(piece: &str, previous: &str) -> Shown {
+    show_units(piece, piece, 0, piece.len(), previous)
+}
+
+/// Where the JSON value that starts at `start` of `text` ends: the byte
+/// after its last one, or `None` when it is cut off. A string is followed
+/// through its escapes.
+fn json_end(text: &str, start: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    for (at, &byte) in text.as_bytes().iter().enumerate().skip(start) {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if byte == b'\\' {
+                escaped = true;
+            } else if byte == b'"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match byte {
+            b'"' => in_string = true,
+            b'{' | b'[' => depth += 1,
+            b'}' | b']' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(at + 1);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// A JSON value as a report may show it (a daemon's event line): the event
+/// type, numbers and booleans as they are; names, fingerprints and device
+/// ids as placeholders; any other string scanned like any other text, so
+/// an address that is not loopback, a code or a path in it is hidden. What
+/// does not parse is `<unparsed>` from where the parsing stops.
+fn show_json(text: &str) -> String {
+    let mut shown = String::with_capacity(text.len());
+    let mut at = 0;
+    json_value(text, &mut at, "", &mut shown);
+    if at < text.len() {
+        shown.push_str("<unparsed>");
+    }
+    shown
+}
+
+fn skip_json_space(text: &str, at: &mut usize) {
+    while text
+        .as_bytes()
+        .get(*at)
+        .is_some_and(u8::is_ascii_whitespace)
+    {
+        *at += 1;
+    }
+}
+
+/// The content of the JSON string whose opening quote is at `*at`, still
+/// escaped; `*at` then points past the closing quote. `None`, with `*at`
+/// at the end of the text, when the string is not closed.
+fn json_string<'a>(text: &'a str, at: &mut usize) -> Option<&'a str> {
+    let bytes = text.as_bytes();
+    let mut i = *at + 1;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => i += 2,
+            b'"' => {
+                let content = text.get(*at + 1..i)?;
+                *at = i + 1;
+                return Some(content);
+            }
+            _ => i += 1,
+        }
+    }
+    *at = bytes.len();
+    None
+}
+
+/// A literal that is not a string: a number, `true`, `false` or `null`.
+fn json_literal<'a>(text: &'a str, at: &mut usize) -> &'a str {
+    let start = *at;
+    while text
+        .as_bytes()
+        .get(*at)
+        .is_some_and(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'+'))
+    {
+        *at += 1;
+    }
+    &text[start..*at]
+}
+
+/// One JSON value from `*at` in `text`, a string under `key`, appended to
+/// `shown`. Where it cannot go on it stops, and `*at` says where.
+fn json_value(text: &str, at: &mut usize, key: &str, shown: &mut String) {
+    skip_json_space(text, at);
+    let Some(&first) = text.as_bytes().get(*at) else {
+        return;
+    };
+    match first {
+        b'"' => match json_string(text, at) {
+            Some(raw) => {
+                shown.push('"');
+                shown.push_str(&json_string_shown(raw, key));
+                shown.push('"');
+            }
+            None => shown.push_str("<unparsed>"),
+        },
+        b'{' => {
+            *at += 1;
+            shown.push('{');
+            let mut first = true;
+            loop {
+                skip_json_space(text, at);
+                match text.as_bytes().get(*at) {
+                    Some(b'"') => {
+                        if !first {
+                            shown.push(',');
+                        }
+                        first = false;
+                        let Some(name) = json_string(text, at) else {
+                            shown.push_str("<unparsed>");
+                            return;
+                        };
+                        shown.push('"');
+                        shown.push_str(&json_string_shown(name, "key"));
+                        shown.push('"');
+                        skip_json_space(text, at);
+                        if text.as_bytes().get(*at) != Some(&b':') {
+                            return;
+                        }
+                        *at += 1;
+                        shown.push(':');
+                        json_value(text, at, name, shown);
+                        skip_json_space(text, at);
+                        match text.as_bytes().get(*at) {
+                            Some(b',') => *at += 1,
+                            Some(b'}') => {
+                                *at += 1;
+                                shown.push('}');
+                                return;
+                            }
+                            _ => return,
+                        }
+                    }
+                    Some(b'}') => {
+                        *at += 1;
+                        shown.push('}');
+                        return;
+                    }
+                    _ => return,
+                }
+            }
+        }
+        b'[' => {
+            *at += 1;
+            shown.push('[');
+            let mut first = true;
+            loop {
+                skip_json_space(text, at);
+                match text.as_bytes().get(*at) {
+                    Some(b']') => {
+                        *at += 1;
+                        shown.push(']');
+                        return;
+                    }
+                    Some(_) if first || text.as_bytes()[*at] == b',' => {
+                        if !first {
+                            *at += 1;
+                            shown.push(',');
+                        }
+                        first = false;
+                        let before = *at;
+                        json_value(text, at, "", shown);
+                        if *at == before {
+                            return;
+                        }
+                    }
+                    _ => return,
+                }
+            }
+        }
+        _ => shown.push_str(json_literal(text, at)),
+    }
+}
+
+/// Whether `text` is a plain identifier: what an event type, a phase, a
+/// reason or a key is made of.
+fn is_identifier(text: &str) -> bool {
+    !text.is_empty()
+        && text
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+}
+
+/// What a report shows of a JSON string's content (between its quotes,
+/// still escaped) that sits under `key`.
+fn json_string_shown(raw: &str, key: &str) -> String {
+    match key {
+        "name" => return "<name>".to_string(),
+        "fingerprint" => return "<hex>".to_string(),
+        "type" | "phase" | "reason" | "key" if is_identifier(raw) => return raw.to_string(),
+        _ => {}
+    }
+    let (text, had_escapes) = json_unescape(raw);
+    let shown = scan(&text, true);
+    if shown == text {
+        return raw.to_string();
+    }
+    if had_escapes {
+        json_escape(&shown)
+    } else {
+        shown
+    }
+}
+
+/// A JSON string's content with its escapes resolved, and whether it had
+/// any. An escape that is not one of JSON's is kept as it stands.
+fn json_unescape(raw: &str) -> (String, bool) {
+    if !raw.contains('\\') {
+        return (raw.to_string(), false);
+    }
+    let mut text = String::with_capacity(raw.len());
+    let mut chars = raw.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            text.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('"') => text.push('"'),
+            Some('\\') => text.push('\\'),
+            Some('/') => text.push('/'),
+            Some('b') => text.push('\u{8}'),
+            Some('f') => text.push('\u{c}'),
+            Some('n') => text.push('\n'),
+            Some('r') => text.push('\r'),
+            Some('t') => text.push('\t'),
+            Some('u') => {
+                let hex: String = chars.by_ref().take(4).collect();
+                match u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32) {
+                    Some(c) => text.push(c),
+                    None => {
+                        text.push_str("\\u");
+                        text.push_str(&hex);
+                    }
+                }
+            }
+            Some(other) => {
+                text.push('\\');
+                text.push(other);
+            }
+            None => text.push('\\'),
+        }
+    }
+    (text, true)
+}
+
+/// `text` as the content of a JSON string: quotes, backslashes and
+/// control characters escaped.
+fn json_escape(text: &str) -> String {
+    let mut shown = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '"' => shown.push_str("\\\""),
+            '\\' => shown.push_str("\\\\"),
+            '\n' => shown.push_str("\\n"),
+            '\r' => shown.push_str("\\r"),
+            '\t' => shown.push_str("\\t"),
+            c if (c as u32) < 0x20 => shown.push_str(&format!("\\u{:04x}", c as u32)),
+            c => shown.push(c),
+        }
+    }
+    shown
+}
+
+/// One line, scanned word by word. A word is scanned unit by unit, and
+/// what follows a path, a closing quote, an address or a boundary inside
+/// a word is scanned on from there. A JSON value (a daemon's event) is
+/// rebuilt field by field. With `keep_space` the whitespace is copied as
+/// it is (inside a JSON string); otherwise words are joined by one space.
+fn scan(line: &str, keep_space: bool) -> String {
     let mut shown = String::with_capacity(line.len());
     let mut previous = String::new();
-    // Whether an unquoted path is running on over the words.
-    let mut runs_on = false;
+    // Whether an unquoted path is running on over the words, and how.
+    let mut run_on = RunOn::No;
     let mut at = 0;
     while at < line.len() {
         let word_at = match line[at..].find(|c: char| !c.is_whitespace()) {
             Some(offset) => at + offset,
-            None => break,
+            None => {
+                if keep_space {
+                    shown.push_str(&line[at..]);
+                }
+                break;
+            }
         };
+        // The whitespace before the word. With `keep_space` it is copied as
+        // it is, and only when the word is shown: a word a path takes goes
+        // with its space.
+        let space = &line[at..word_at];
         let word_end = line[word_at..]
             .find(char::is_whitespace)
             .map_or(line.len(), |offset| word_at + offset);
         at = word_end;
-        let word = &line[word_at..word_end];
-        let (shown_word, from_the_path) = if runs_on {
-            match run_on_end(word, line, word_at) {
-                RunEnd::Path => continue,
-                RunEnd::Until(end) => (Shown::text(redact_plain(&word[end..])), true),
-                RunEnd::Other => (show_word(word, line, word_at, word_end, &previous), false),
+        // A JSON value: rebuilt field by field, to the end of the value.
+        if line[word_at..].starts_with("{\"") {
+            let end = json_end(line, word_at).unwrap_or(line.len());
+            if keep_space {
+                shown.push_str(space);
+            } else if !shown.is_empty() {
+                shown.push(' ');
             }
-        } else {
-            (show_word(word, line, word_at, word_end, &previous), false)
+            shown.push_str(&show_json(&line[word_at..end]));
+            previous = String::new();
+            run_on = RunOn::No;
+            at = end;
+            continue;
+        }
+        let word = &line[word_at..word_end];
+        let (shown_word, from_the_path) = match run_on {
+            RunOn::No => (show_word(word, line, word_at, word_end, &previous), false),
+            RunOn::Yes | RunOn::Maybe => match run_on_end(word, line, word_at, word_end, run_on) {
+                RunEnd::Path(state) => {
+                    run_on = state;
+                    continue;
+                }
+                RunEnd::Until(end) => (show_piece(&word[end..], ""), true),
+                RunEnd::Other => (show_word(word, line, word_at, word_end, &previous), false),
+            },
         };
         at = shown_word.until.unwrap_or(word_end);
-        runs_on = shown_word.runs_on;
+        run_on = shown_word.run_on;
         // A space before the word, unless it is what a path's last word
         // left behind, or it follows the last one without one (the
         // punctuation after a closing quote).
-        let attached = from_the_path || !line[..word_at].ends_with(char::is_whitespace);
-        if !shown.is_empty() && !attached {
+        let attached = from_the_path || space.is_empty();
+        if keep_space {
+            if !from_the_path {
+                shown.push_str(space);
+            }
+        } else if !shown.is_empty() && !attached {
             shown.push(' ');
         }
         shown.push_str(&shown_word.text);
-        previous = if shown_word.text.contains('<') {
-            String::new()
-        } else {
-            shown_word
-                .text
-                .trim_matches(|c: char| !c.is_alphanumeric())
-                .to_ascii_lowercase()
-        };
+        previous = the_previous(&shown_word.text);
     }
     shown
+}
+
+fn redact_line(line: &str) -> String {
+    scan(line, false)
 }
 
 /// The subcommand words a spawn failure may name.

@@ -2727,6 +2727,390 @@ fn punch_loop_record(receiver_err: &str, watched_port: u16) -> PunchRecord {
     }
 }
 
+/// Plan of 2026-11-28 (after review 22), section B: an error record is a
+/// line's shape — the CLI's `Error:` at the start of a line, a Rust panic's
+/// header — not the same words inside a file name or a message. A process
+/// that ended well with such words does not stop a wait on another process.
+#[test]
+fn an_error_record_is_a_line_shape_not_a_word_inside_a_name() {
+    let clean = LineLog::synthetic(
+        "clean",
+        &[
+            "created Error: test\\device.key and went on".to_string(),
+            "the hook never panicked at all; all good".to_string(),
+        ],
+        &["saved to C:\\lab\\Error: x\\out".to_string()],
+        true,
+        Watched::Exited(exit_status(0)),
+    );
+    assert!(
+        !clean.has_error_line(),
+        "words inside a name and a message are not error records"
+    );
+    assert!(!clean.ended_with_error());
+    for record in [
+        "Error: invite redeem C:\\x",
+        "thread 'main' panicked at src/main.rs:1:2:",
+        "  Error: indented",
+    ] {
+        let failed = LineLog::synthetic(
+            "failed",
+            &[],
+            &[record.to_string()],
+            true,
+            Watched::Exited(exit_status(0)),
+        );
+        assert!(failed.has_error_line(), "{record:?}");
+        assert!(failed.ended_with_error(), "{record:?}");
+    }
+    // The wait on another process runs its full time: the clean one is no
+    // reason to stop.
+    let waited = LineLog::synthetic("waited", &[], &[], false, Watched::Running);
+    let text = panic_text(|| {
+        waited.wait_for_stream(
+            Stream::Stdout,
+            "never comes",
+            std::time::Duration::from_millis(120),
+            &[("clean", &clean)],
+        );
+    });
+    assert!(text.contains("waited the full"), "{text}");
+}
+
+/// Plan of 2026-11-28 (after review 22), section B: a pairing's first four
+/// bytes are read where the registry's decision lines print them — behind
+/// the word `pairing`, in brackets or not — and only as exactly eight hex
+/// digits. Seven or nine digits, a longer identifier or other bytes are
+/// no prefix, and none of them makes the reader panic.
+#[test]
+fn prefixes_follow_the_registry_s_grammar_and_take_only_eight_hex_digits() {
+    use common::report::pairing_prefixes_in;
+    let hex =
+        |bytes: [u8; 4]| -> String { bytes.iter().map(|byte| format!("{byte:02x}")).collect() };
+    let real = [
+        "prepared from 1a2b3c4d answered unavailable: no transaction to prepare (pairing a5a5a5a5)",
+        "pairing a5a5a5a5 notice 1 to the requester 1a2b3c4d: prepared answered unavailable: no transaction on record; enqueued (connection 1)",
+        "pairing 0badf00d aborted by an explicit request from 1a2b3c4d",
+        "sweep: pairing 0badf00d is past its deadline and is aborted; notifying its owner and its redeemer",
+        "pairing 0badf00d notice to the owner 1a2b3c4d: sweep: past its deadline; dropped: the device is offline",
+        "redeem from 1a2b3c4d begun under code revision 1, 89999 ms before its deadline (pairing cafebabe)",
+        "ghost redeem expired at its 90000 ms deadline (pairing A5A5A5A5)",
+    ];
+    let found: Vec<String> = pairing_prefixes_in(real)
+        .iter()
+        .map(|bytes| hex(*bytes))
+        .collect();
+    assert_eq!(
+        found,
+        [
+            hex([0xa5; 4]),
+            hex([0x0b, 0xad, 0xf0, 0x0d]),
+            hex([0xca, 0xfe, 0xba, 0xbe])
+        ]
+    );
+    for line in [
+        "pairing 1234567 x",
+        "pairing 123456789 x",
+        "pairing 0badf00d0badf00d x",
+        "pairing 甲乙ab x",
+        "pairing cafebab x",
+        "pairingdeadbeef x",
+        "thepairing 0badf00d x",
+        "pairing ",
+    ] {
+        let found = std::panic::catch_unwind(|| pairing_prefixes_in([line]));
+        assert!(
+            matches!(found, Ok(ref found) if found.is_empty()),
+            "{line:?} is no prefix"
+        );
+    }
+}
+
+/// Plan of 2026-11-28 (after review 22), section B: a line counts for a
+/// wait only when it was read strictly before its deadline. The report
+/// prints whole milliseconds and cannot tell the positions apart; the
+/// decision can.
+#[test]
+fn a_line_counts_only_when_it_was_read_strictly_before_the_deadline() {
+    use std::time::Duration;
+    let deadline = std::time::Instant::now() + Duration::from_secs(1);
+    let before = TimedLine::read_at(deadline - Duration::from_nanos(1), "x".to_string());
+    let at = TimedLine::read_at(deadline, "x".to_string());
+    let after = TimedLine::read_at(deadline + Duration::from_micros(1), "x".to_string());
+    assert!(before.was_read_before(deadline));
+    assert!(!at.was_read_before(deadline));
+    assert!(!after.was_read_before(deadline));
+    // Through the wait: a line read after its zero deadline, within the
+    // same millisecond, does not count — it is in the report only.
+    let log = LineLog::synthetic(
+        "p",
+        &["the target line".to_string()],
+        &[],
+        false,
+        Watched::Running,
+    );
+    {
+        let mut state = log.state.lock().unwrap();
+        state.lines[0].at = std::time::Instant::now() + Duration::from_micros(500);
+    }
+    let text = panic_text(|| {
+        log.wait_for_stream(Stream::Stdout, "the target line", Duration::ZERO, &[]);
+    });
+    assert!(text.contains("waited the full"), "{text}");
+    assert!(text.contains("the target line"), "{text}");
+    // One read before its deadline does.
+    let log = LineLog::synthetic("p", &["in time".to_string()], &[], false, Watched::Running);
+    let found = log.wait_for_stream(Stream::Stdout, "in time", Duration::ZERO, &[]);
+    assert_eq!(found, "in time");
+}
+
+/// Plan of 2026-11-28 (after review 22), section B: a wait for a child's
+/// exit that fails freezes the whole chain once — one settle, one freeze —
+/// so the child's last line, read in during the settle, and the other
+/// processes of the chain are in the report.
+#[test]
+fn a_failed_exit_wait_freezes_the_whole_chain_once() {
+    use common::report::{counts, exit_failed, hold};
+    let exited = LineLog::synthetic(
+        "exited",
+        &["the work was done".to_string()],
+        &[],
+        false,
+        Watched::Exited(exit_status(1)),
+    );
+    // The last line is still in the pipe: it arrives 150 ms after the
+    // exit, with the pipe's end.
+    let stderr = Arc::clone(exited.stderr.as_ref().unwrap());
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        let mut state = stderr.lock().unwrap();
+        state
+            .lines
+            .push(TimedLine::now("Error: the last word".to_string()));
+        state.end = Some((since_origin_ms(), None));
+    });
+    let running = LineLog::synthetic(
+        "running",
+        &["still at work".to_string()],
+        &[],
+        false,
+        Watched::Running,
+    );
+    hold(&exited);
+    hold(&running);
+    let before = counts();
+    let text = panic_text(|| exit_failed("cli child exited with a status"));
+    let after = counts();
+    assert_eq!(
+        (after.0 - before.0, after.1 - before.1),
+        (1, 1),
+        "one settle, one freeze"
+    );
+    assert!(
+        text.starts_with("cli child exited with a status;"),
+        "{text}"
+    );
+    for heading in ["--- exited (", "--- running ("] {
+        assert_eq!(text.matches(heading).count(), 1, "{heading} in:\n{text}");
+    }
+    assert!(text.contains("Error: the last word"), "{text}");
+    assert!(text.contains("still at work"), "{text}");
+}
+
+/// Plan of 2026-11-28 (after review 22), section B: a report reads the
+/// registry once. Its decisions are cut from the frozen stderr; the
+/// lookups and the global snapshot come out of the one run of the snapshot
+/// script, whatever the number of pairings; rendering reads nothing, so a
+/// line that arrives after the cut and a second rendering change nothing.
+#[test]
+fn a_report_reads_the_registry_once() {
+    use common::report::{counts, register_registry, set_decision_cursor};
+    // A registry database with one transaction, aborted, whose pairing id
+    // starts with a5a5a5a5; the other tables a registry has are absent.
+    const MAKE_DB: &str = "import sqlite3, sys\n\
+c = sqlite3.connect(sys.argv[1])\n\
+c.execute('CREATE TABLE pairing_transactions (pairing_id BLOB, state TEXT, created_unix_ms INTEGER, \
+updated_unix_ms INTEGER, deadline_unix_ms INTEGER, code_revision INTEGER, owner_proof_mac BLOB, \
+redeemer_proof_mac BLOB, owner_prepared_signature BLOB, redeemer_prepared_signature BLOB, \
+commit_revision INTEGER, owner_applied_signature BLOB, redeemer_applied_signature BLOB, \
+owner_endpoint BLOB, redeemer_endpoint BLOB)')\n\
+c.execute('INSERT INTO pairing_transactions (pairing_id, state, created_unix_ms, updated_unix_ms, \
+deadline_unix_ms, code_revision, redeemer_proof_mac) VALUES (?, ?, 1000, 2000, 90000, 1, ?)', \
+(bytes.fromhex('a5a5a5a5' + '11' * 12), 'aborted', b'\\x00'))\n\
+c.commit()\n";
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let db = dir.path().join("registry.db");
+    let status = common::report::run_python(&["-c", MAKE_DB, &db.to_string_lossy()])
+        .expect("the snapshot's interpreter");
+    assert!(
+        status.success(),
+        "the interpreter could not make the database"
+    );
+    let registry = LineLog::synthetic(
+        "registry",
+        &["v2 pairing registry on tls 127.0.0.1:41661 (db <path>)".to_string()],
+        &[
+            "v2 registry server listening on tls 127.0.0.1:41661 (registry 9f9f9f9f)".to_string(),
+            "redeem from 1a2b3c4d begun under code revision 1, 89999 ms before its deadline (pairing a5a5a5a5)".to_string(),
+            "pairing a5a5a5a5 aborted by an explicit request from 1a2b3c4d".to_string(),
+            "pairing 0badf00d notice 1 to the redeemer 1a2b3c4d: explicit abort by the other participant; enqueued (connection 4)".to_string(),
+        ],
+        false,
+        Watched::Running,
+    );
+    let redeemer = LineLog::synthetic(
+        "redeemer",
+        &["starting".to_string()],
+        &[],
+        false,
+        Watched::Running,
+    );
+    register_registry(&registry, db);
+    set_decision_cursor(&registry, 1);
+    let chain = [("redeemer", &redeemer), ("registry", &registry)];
+    let before = counts();
+    let frozen = freeze(&chain);
+    let after = counts();
+    assert_eq!(
+        (after.0 - before.0, after.1 - before.1, after.2 - before.2),
+        (1, 1, 1),
+        "one settle, one freeze, one run of the script"
+    );
+    let first = frozen.render();
+    assert_eq!(frozen.render(), first, "rendering reads nothing");
+    // A line the registry writes after the cut is in no rendering.
+    registry.state.lock().unwrap().lines.push(TimedLine::now(
+        "pairing cafebabe aborted by an explicit request from 1a2b3c4d".to_string(),
+    ));
+    assert_eq!(frozen.render(), first);
+    // The decisions since the cursor: the line before it is not among them.
+    let section = first
+        .split("registry decisions and notices from its stderr line 1 on")
+        .nth(1)
+        .expect("the decisions since the cursor");
+    assert!(section.contains("pairing a5a5a5a5 aborted"), "{section}");
+    assert!(
+        !section.contains("v2 registry server listening"),
+        "{section}"
+    );
+    // Two pairings are named since the cursor: both lookups come out of
+    // the one read, under their aliases.
+    let lookups = first
+        .split("the database's only candidate")
+        .nth(1)
+        .expect("the lookups");
+    assert!(
+        lookups.contains("\"alias\": \"pairing-attempt-1\", \"matches\": 1, \"row\": {"),
+        "{lookups}"
+    );
+    assert!(lookups.contains("\"state\": \"aborted\""), "{lookups}");
+    assert!(
+        lookups.contains("\"alias\": \"pairing-attempt-2\", \"matches\": 0, \"row\": null"),
+        "{lookups}"
+    );
+    assert!(lookups.contains("read from +"), "{lookups}");
+    // The global snapshot is the rest of the same output: the lookups are
+    // not in it a second time, and the tables that are not there say so.
+    let snapshot = first
+        .split("read-only snapshot")
+        .nth(1)
+        .expect("the snapshot");
+    assert!(!snapshot.contains("\"about\""), "{snapshot}");
+    assert!(
+        snapshot.contains("\"invite_codes\": {\"present\": false}"),
+        "{snapshot}"
+    );
+    assert!(snapshot.contains("\"pairing_transactions\""), "{snapshot}");
+}
+
+/// Plan of 2026-11-28 (after review 22), section B: with no cursor a
+/// registry's decisions are marked where they stand and not listed twice;
+/// with one they are listed from it; a cursor belongs to its registry; a
+/// database that cannot be read says so and is never a zero row.
+#[test]
+fn a_registry_s_decisions_are_marked_or_listed_and_a_cursor_belongs_to_its_registry() {
+    use common::report::{
+        register_registry, registry_snapshot_about_until, set_decision_cursor, SnapshotFailure,
+        SNAPSHOT_BUDGET,
+    };
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let missing = dir.path().join("missing.db");
+    let registry = LineLog::synthetic(
+        "registry",
+        &[],
+        &[
+            "v2 registry server listening on tls 127.0.0.1:41661 (registry 9f9f9f9f)".to_string(),
+            "pairing a5a5a5a5 aborted by an explicit request from 1a2b3c4d".to_string(),
+        ],
+        false,
+        Watched::Running,
+    );
+    register_registry(&registry, missing.clone());
+    // No cursor: the decision is marked where it stands, not listed again.
+    let text = freeze(&[("registry", &registry)]).render();
+    assert!(
+        text.contains("err: [decision] pairing a5a5a5a5 aborted"),
+        "{text}"
+    );
+    assert!(!text.contains("[decision] v2 registry server"), "{text}");
+    assert_eq!(
+        text.matches("pairing a5a5a5a5 aborted").count(),
+        1,
+        "{text}"
+    );
+    assert!(
+        text.contains("not taken: the database could not be read"),
+        "{text}"
+    );
+    assert!(!text.contains("matches"), "{text}");
+    // The cursor: from it on, listed; nothing marked.
+    set_decision_cursor(&registry, 1);
+    let text = freeze(&[("registry", &registry)]).render();
+    assert!(!text.contains("[decision]"), "{text}");
+    assert!(text.contains("from its stderr line 1 on"), "{text}");
+    // Another registry under the same name: no cursor of the old one, and
+    // none of its decisions.
+    let other = LineLog::synthetic(
+        "registry",
+        &[],
+        &[
+            "redeem from 1a2b3c4d begun under code revision 1, 89999 ms before its deadline (pairing 0badf00d)".to_string(),
+        ],
+        false,
+        Watched::Running,
+    );
+    register_registry(&other, missing.clone());
+    let text = freeze(&[("registry", &other)]).render();
+    assert!(!text.contains("a5a5a5a5"), "{text}");
+    assert!(
+        text.contains("err: [decision] redeem from 1a2b3c4d begun"),
+        "{text}"
+    );
+    // A cursor set on another registry's log does not reach this one.
+    set_decision_cursor(&registry, 1);
+    assert!(
+        freeze(&[("registry", &other)])
+            .render()
+            .contains("[decision]"),
+        "the cursor of another registry reached this one"
+    );
+    // The failures, each its own.
+    let failure = registry_snapshot_about_until(
+        &missing,
+        &[("a", [0; 4])],
+        std::time::Instant::now() + SNAPSHOT_BUDGET,
+    );
+    assert!(
+        matches!(failure, Err(SnapshotFailure::Unavailable(_))),
+        "{failure:?}"
+    );
+    let failure = registry_snapshot_about_until(&missing, &[], std::time::Instant::now());
+    assert!(
+        matches!(failure, Err(SnapshotFailure::TimedOut { .. })),
+        "{failure:?}"
+    );
+}
+
 /// An exit status as a real child produced it, for synthetic logs.
 fn exit_status(code: i32) -> std::process::ExitStatus {
     let mut command = std::process::Command::new(if cfg!(windows) { "cmd" } else { "sh" });
@@ -2755,10 +3139,7 @@ fn ending_with_error_does_not_depend_on_which_thread_reports_first() {
         .lock()
         .unwrap()
         .lines
-        .push(TimedLine {
-            at_ms: since_origin_ms(),
-            text: ERROR.to_string(),
-        });
+        .push(TimedLine::now(ERROR.to_string()));
     // One pipe still open while the status says 0: not enough.
     assert!(!a.ended_with_error());
     a.stderr.as_ref().unwrap().lock().unwrap().end = Some((since_origin_ms(), None));
@@ -2850,7 +3231,12 @@ fn a_wait_on_one_stream_reports_each_process_once() {
         false,
         Watched::Running,
     );
-    late.state.lock().unwrap().lines[0].at_ms = since_origin_ms() + 60_000;
+    // Read a minute from now, in the report's milliseconds too.
+    {
+        let mut state = late.state.lock().unwrap();
+        state.lines[0].at = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        state.lines[0].at_ms = since_origin_ms() + 60_000;
+    }
     let text = panic_text(|| {
         late.wait_for_stream(
             Stream::Stdout,
@@ -2888,10 +3274,7 @@ fn a_report_reads_the_last_lines_of_an_exited_process_once() {
     std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_millis(150));
         let mut state = stderr.lock().unwrap();
-        state.lines.push(TimedLine {
-            at_ms: since_origin_ms(),
-            text: END_LINE.to_string(),
-        });
+        state.lines.push(TimedLine::now(END_LINE.to_string()));
         state.end = Some((since_origin_ms(), None));
     });
     let sender = LineLog::synthetic("sender", &[], &[], true, Watched::Exited(exit_status(1)));
@@ -2920,10 +3303,7 @@ fn a_report_reads_the_last_lines_of_an_exited_process_once() {
         .lock()
         .unwrap()
         .lines
-        .push(TimedLine {
-            at_ms: since_origin_ms(),
-            text: "written after the copy".to_string(),
-        });
+        .push(TimedLine::now("written after the copy".to_string()));
     assert!(!frozen.render().contains("written after the copy"));
     assert!(!before.contains("written after the copy"));
 }

@@ -49,8 +49,7 @@ mod common;
 // section F): both pipes and the exit status of every process, frozen
 // once for a report, and the registry database sampled next to it.
 use common::report::{
-    argv_summary, live_report, mark_decision_cursor, redact, registry_snapshot_about, Proc,
-    RegistryProc, Stream,
+    argv_summary, live_report, redact, registry_snapshot_about, Proc, RegistryProc, Stream,
 };
 
 // ---- CLI binary location / build -------------------------------------------
@@ -993,7 +992,7 @@ impl DaemonChain {
         // thread shows what this registry decided, without the
         // calibration's own lines.
         calibrate(&registry);
-        mark_decision_cursor();
+        registry.mark_decision_cursor();
         let addr = registry.addr.to_string();
         let fp = registry.fp_hex.clone();
 

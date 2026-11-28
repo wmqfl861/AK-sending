@@ -1278,11 +1278,43 @@ pub enum Stream {
     Stderr,
 }
 
-/// One line read off a pipe and the moment it was read.
+/// One line read off a pipe and the moment it was read: precisely, for the
+/// decisions a wait makes, and in whole milliseconds since the origin, for
+/// the report.
 #[derive(Clone)]
 pub struct TimedLine {
+    /// When the parent read the line.
+    pub at: Instant,
+    /// The same moment in whole milliseconds since the origin: what the
+    /// report prints.
     pub at_ms: u128,
     pub text: String,
+}
+
+impl TimedLine {
+    /// A line read now.
+    pub fn now(text: String) -> TimedLine {
+        let at = Instant::now();
+        TimedLine {
+            at,
+            at_ms: since_origin_ms(),
+            text,
+        }
+    }
+
+    /// A line read at `at`.
+    pub fn read_at(at: Instant, text: String) -> TimedLine {
+        TimedLine {
+            at,
+            at_ms: ms_since_origin(at),
+            text,
+        }
+    }
+
+    /// Whether the line was read strictly before `deadline`.
+    pub fn was_read_before(&self, deadline: Instant) -> bool {
+        self.at < deadline
+    }
 }
 
 #[derive(Default)]
@@ -1293,12 +1325,21 @@ pub struct LogState {
     pub end: Option<(u128, Option<String>)>,
 }
 
-/// The test binary's monotonic clock: every captured line is stamped with
-/// milliseconds since the first process was spawned (tests in one binary
-/// share it; each report then counts from its own first line).
-pub fn since_origin_ms() -> u128 {
+/// The test binary's monotonic origin: every captured line is stamped with
+/// the time since it (tests in one binary share it; each report then counts
+/// from its own first line).
+pub fn origin() -> Instant {
     static ORIGIN: OnceLock<Instant> = OnceLock::new();
-    ORIGIN.get_or_init(Instant::now).elapsed().as_millis()
+    *ORIGIN.get_or_init(Instant::now)
+}
+
+pub fn since_origin_ms() -> u128 {
+    origin().elapsed().as_millis()
+}
+
+fn ms_since_origin(at: Instant) -> u128 {
+    at.checked_duration_since(origin())
+        .map_or(0, |since| since.as_millis())
 }
 
 /// How long a report waits for the last lines of a process that already
@@ -1306,10 +1347,46 @@ pub fn since_origin_ms() -> u128 {
 /// (review 20), and the first error is often the last line.
 pub const SETTLE: std::time::Duration = std::time::Duration::from_millis(1000);
 
+/// How long a report may take for one read of the registry database.
+pub const SNAPSHOT_BUDGET: std::time::Duration = std::time::Duration::from_secs(10);
+
+thread_local! {
+    /// How many times this thread settled, froze and ran the snapshot
+    /// script: for the tests that check "once".
+    static COUNTS: std::cell::Cell<(u32, u32, u32)> = const { std::cell::Cell::new((0, 0, 0)) };
+}
+
+/// (settles, freezes, snapshot script runs) on this thread so far.
+pub fn counts() -> (u32, u32, u32) {
+    COUNTS.with(|counts| counts.get())
+}
+
+fn count_settle() {
+    COUNTS.with(|counts| {
+        let (settles, freezes, runs) = counts.get();
+        counts.set((settles + 1, freezes, runs));
+    });
+}
+
+fn count_freeze() {
+    COUNTS.with(|counts| {
+        let (settles, freezes, runs) = counts.get();
+        counts.set((settles, freezes + 1, runs));
+    });
+}
+
+fn count_snapshot_run() {
+    COUNTS.with(|counts| {
+        let (settles, freezes, runs) = counts.get();
+        counts.set((settles, freezes, runs + 1));
+    });
+}
+
 /// Wait, at most [`SETTLE`], until every process here that already exited
 /// has nothing left coming out of its pipes. A process still running is
 /// not waited for.
 pub fn settle(logs: &[&LineLog]) {
+    count_settle();
     let until = Instant::now() + SETTLE;
     while Instant::now() < until {
         let pending = logs
@@ -1322,14 +1399,21 @@ pub fn settle(logs: &[&LineLog]) {
     }
 }
 
+fn pipes(log: &LineLog) -> impl Iterator<Item = &Arc<Mutex<LogState>>> {
+    std::iter::once(&log.state).chain(log.stderr.as_ref())
+}
+
+/// Whether two logs are two views of one process: a pipe of one is a pipe
+/// of the other.
+fn share_a_pipe(a: &LineLog, b: &LineLog) -> bool {
+    pipes(a).any(|pipe| pipes(b).any(|other| Arc::ptr_eq(pipe, other)))
+}
+
 /// `logs` with every process once: a log is left out when one of its
 /// pipes is a pipe of a log already kept (the bare stderr log of a process
 /// whose stdout log is listed). A report shows each process once, however
 /// the wait that produced it was phrased.
 pub fn unique_processes<'a>(logs: &[(&'a str, &'a LineLog)]) -> Vec<(&'a str, &'a LineLog)> {
-    pub fn pipes(log: &LineLog) -> impl Iterator<Item = &Arc<Mutex<LogState>>> {
-        std::iter::once(&log.state).chain(log.stderr.as_ref())
-    }
     let mut kept: Vec<(&str, &LineLog)> = Vec::new();
     for &(name, log) in logs {
         let same = |state: &Arc<Mutex<LogState>>| {
@@ -1344,6 +1428,7 @@ pub fn unique_processes<'a>(logs: &[(&'a str, &'a LineLog)]) -> Vec<(&'a str, &'
 }
 
 /// One process as a report froze it.
+#[derive(Clone)]
 pub struct FrozenProcess {
     pub name: String,
     pub out: Vec<TimedLine>,
@@ -1355,52 +1440,135 @@ pub struct FrozenProcess {
     pub exit: Watched,
 }
 
+fn copy_process(name: &str, log: &LineLog) -> FrozenProcess {
+    let out = log
+        .state
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let err = log.stderr.as_ref().map(|state| {
+        state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    });
+    FrozenProcess {
+        name: name.to_string(),
+        out: out.lines.clone(),
+        err: err
+            .as_ref()
+            .map(|err| err.lines.clone())
+            .unwrap_or_default(),
+        out_end: out.end.clone(),
+        err_end: err.as_ref().and_then(|err| err.end.clone()),
+        exit: log.watched(),
+    }
+}
+
 /// Every process of a chain, taken once for one report (plan of 2026-11-28,
-/// after review 21): the last lines of processes that already exited are
-/// waited for, then every pipe, every exit status and the common origin
-/// are frozen, and the registry database is sampled once. A summary, the
-/// details and whatever a test decides all read this one copy, so they
-/// cannot disagree. Lines that only arrived during the wait explain a
-/// failure; they never turn it into a success.
+/// after reviews 21 and 22): the last lines of processes that already
+/// exited are waited for, then every pipe, every exit status and the common
+/// origin are frozen, and the registry database is read once. A summary,
+/// the details and whatever a test decides all read this one copy, so they
+/// cannot disagree. The registry's decisions are cut from its frozen
+/// stderr, not read again; the lookups and the global snapshot come from
+/// the one run of the snapshot script. Lines that only arrived after the
+/// cut are in nothing here.
 pub struct Frozen {
     pub origin: u128,
     pub processes: Vec<FrozenProcess>,
-    /// The registry's stderr since the cursor, redacted.
+    /// When the pipes were copied.
+    pub cut_at_ms: u128,
+    /// Which of `processes` is the registry this thread started, when it
+    /// is among them.
+    registry: Option<usize>,
+    /// The registry's decisions since the cursor, redacted; with no cursor,
+    /// its whole stderr. With no cursor they are marked where they stand in
+    /// the registry's timeline, and listed only when the registry is not
+    /// among the processes.
     pub decisions: Vec<String>,
-    /// The snapshot's look at the transactions the decisions name.
-    pub transactions: String,
+    /// Where the registry's decisions were to be read from: `None` when no
+    /// cursor was set on this registry instance.
+    pub cursor: Option<usize>,
+    /// The lookups of the transactions the decisions name — the `about`
+    /// part of the snapshot script's one output — or why there are none.
+    pub transactions: Option<String>,
+    /// The rest of that output.
     pub snapshot: String,
-    pub snapshot_at_ms: u128,
+    /// When the snapshot script was started and when it had ended.
+    pub snapshot_from_ms: Option<u128>,
+    pub snapshot_to_ms: Option<u128>,
+}
+
+/// The first four bytes of every pairing id that `lines` name where the
+/// registry's decision lines print them: behind the word `pairing`, as one
+/// word of its own — in brackets (`(pairing XXXXXXXX)`) or not (`pairing
+/// XXXXXXXX aborted by …`, `sweep: pairing XXXXXXXX is past …`, `pairing
+/// XXXXXXXX notice …`). Only exactly eight hex digits are a prefix: seven
+/// or nine digits, a longer identifier or other bytes are none, and none
+/// of them makes this panic. In order of first appearance.
+pub fn pairing_prefixes_in<S: AsRef<str>>(lines: impl IntoIterator<Item = S>) -> Vec<[u8; 4]> {
+    let mut prefixes: Vec<[u8; 4]> = Vec::new();
+    for line in lines {
+        let line = line.as_ref();
+        let bytes = line.as_bytes();
+        let mut at = 0;
+        while let Some(found) = line[at..].find("pairing ") {
+            let word_at = at + found;
+            at = word_at + "pairing ".len();
+            // A word of its own: at the start, or behind a space or a bracket.
+            if word_at > 0 && !matches!(bytes[word_at - 1], b' ' | b'(') {
+                continue;
+            }
+            let digits = &bytes[at..];
+            if digits.len() < 8 || !digits[..8].iter().all(u8::is_ascii_hexdigit) {
+                continue;
+            }
+            // What follows is not a hex digit: a longer identifier is no
+            // prefix.
+            if digits.get(8).is_some_and(u8::is_ascii_hexdigit) {
+                continue;
+            }
+            let mut prefix = [0u8; 4];
+            for (index, slot) in prefix.iter_mut().enumerate() {
+                let pair = &line[at + index * 2..at + index * 2 + 2];
+                *slot = u8::from_str_radix(pair, 16).expect("eight hex digits");
+            }
+            at += 8;
+            if !prefixes.contains(&prefix) {
+                prefixes.push(prefix);
+            }
+        }
+    }
+    prefixes
+}
+
+/// Whether a registry line is a decision or a notice: it names a pairing.
+fn is_decision_line(text: &str) -> bool {
+    !pairing_prefixes_in([text]).is_empty()
 }
 
 pub fn freeze(logs: &[(&str, &LineLog)]) -> Frozen {
+    count_freeze();
     let processes = unique_processes(logs);
     settle(&processes.iter().map(|(_, log)| *log).collect::<Vec<_>>());
+    let registry = REGISTRY.with(|slot| slot.borrow().clone());
+    let registry_index = registry.as_ref().and_then(|registry| {
+        processes
+            .iter()
+            .position(|(_, log)| share_a_pipe(log, &registry.log))
+    });
     let frozen: Vec<FrozenProcess> = processes
         .iter()
-        .map(|(name, log)| {
-            let out = log
-                .state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let err = log.stderr.as_ref().map(|state| {
-                state
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-            });
-            FrozenProcess {
-                name: name.to_string(),
-                out: out.lines.clone(),
-                err: err
-                    .as_ref()
-                    .map(|err| err.lines.clone())
-                    .unwrap_or_default(),
-                out_end: out.end.clone(),
-                err_end: err.as_ref().and_then(|err| err.end.clone()),
-                exit: log.watched(),
-            }
-        })
+        .map(|(name, log)| copy_process(name, log))
         .collect();
+    // The registry of this thread is copied with the others, also when the
+    // caller left it out: its decisions are read from this copy.
+    let registry_copy = registry.as_ref().map(|registry| match registry_index {
+        Some(index) => frozen[index].clone(),
+        None => copy_process(
+            registry.log.name.as_deref().unwrap_or("registry"),
+            &registry.log,
+        ),
+    });
     let origin = frozen
         .iter()
         .flat_map(|process| [&process.out, &process.err])
@@ -1408,13 +1576,14 @@ pub fn freeze(logs: &[(&str, &LineLog)]) -> Frozen {
         .map(|line| line.at_ms)
         .min()
         .unwrap_or_else(since_origin_ms);
-    let cursor = DECISIONS_FROM.with(|from| from.get());
-    let decisions: Vec<String> = registry_err_lines()
-        .into_iter()
-        .skip(cursor)
-        .map(|line| redact(&line.text))
+    let cut_at_ms = since_origin_ms();
+    let cursor = registry.as_ref().and_then(|registry| registry.cursor);
+    let decided: Vec<&TimedLine> = registry_copy
+        .iter()
+        .flat_map(|copy| copy.err.iter().skip(cursor.unwrap_or(0)))
         .collect();
-    let prefixes = pairing_prefixes_in(&decisions);
+    let decisions: Vec<String> = decided.iter().map(|line| redact(&line.text)).collect();
+    let prefixes = pairing_prefixes_in(decided.iter().map(|line| line.text.as_str()));
     let aliases: Vec<String> = (1..=prefixes.len())
         .map(|index| format!("pairing-attempt-{index}"))
         .collect();
@@ -1423,18 +1592,45 @@ pub fn freeze(logs: &[(&str, &LineLog)]) -> Frozen {
         .zip(&prefixes)
         .map(|(alias, prefix)| (alias.as_str(), *prefix))
         .collect();
-    let transactions = REGISTRY_DB
-        .with(|slot| slot.borrow().clone())
-        .filter(|_| !about.is_empty())
-        .map(|db| registry_snapshot_about(&db, &about))
-        .unwrap_or_default();
+    // The one read of the database: the lookups and the global snapshot
+    // come out of it together.
+    let snapshot = registry.as_ref().map(|registry| {
+        registry_snapshot_about_until(&registry.db, &about, Instant::now() + SNAPSHOT_BUDGET)
+    });
+    let (transactions, snapshot, snapshot_from_ms, snapshot_to_ms) = match snapshot {
+        None => (None, SnapshotFailure::NoDatabase.report(), None, None),
+        Some(Err(failure)) => (None, failure.report(), None, None),
+        Some(Ok(timed)) => {
+            let transactions = match json_member(&timed.text, "about") {
+                Some(raw) => Some(format!("{{\"about\": {raw}}}")),
+                // Asked for, and not there: the transactions table is not
+                // there to look in — which is not "no such transaction".
+                None if !about.is_empty() => Some(
+                    "no lookups in the snapshot: it has no \"about\" (the transactions table is not there)"
+                        .to_string(),
+                ),
+                None => None,
+            };
+            let rest = without_member(&timed.text, "about");
+            (
+                transactions,
+                rest,
+                Some(ms_since_origin(timed.started)),
+                Some(ms_since_origin(timed.ended)),
+            )
+        }
+    };
     Frozen {
         origin,
         processes: frozen,
+        cut_at_ms,
+        registry: registry_index,
         decisions,
+        cursor,
         transactions,
-        snapshot: registry_snapshot(),
-        snapshot_at_ms: since_origin_ms(),
+        snapshot,
+        snapshot_from_ms,
+        snapshot_to_ms,
     }
 }
 
@@ -1444,36 +1640,69 @@ impl Frozen {
     }
 
     /// The report's text: each process once, as a timeline of both pipes
-    /// counted from the first line any of them wrote, then the registry
-    /// database with the moment it was sampled.
+    /// counted from the first line any of them wrote, then the registry's
+    /// decisions, the transactions they name, and the registry database
+    /// with the moments it was read. Nothing is read for it.
     pub fn render(&self) -> String {
         let mut report = String::new();
-        for process in &self.processes {
+        for (index, process) in self.processes.iter().enumerate() {
             report.push_str(&format!(
                 "\n--- {} (milliseconds since the first line of this report):\n",
                 process.name
             ));
-            report.push_str(&process.timeline(self.origin).join("\n"));
+            // With no cursor the registry's decisions are marked where they
+            // stand, not listed a second time.
+            let marked = self.cursor.is_none() && self.registry == Some(index);
+            report.push_str(&process.timeline_with(self.origin, marked).join("\n"));
         }
-        if !self.decisions.is_empty() {
-            report.push_str(&format!(
-                "\n--- registry decisions and notices since the cursor ({} line(s)):\n{}",
-                self.decisions.len(),
-                self.decisions.join("\n")
-            ));
+        match self.cursor {
+            Some(from) if !self.decisions.is_empty() => {
+                report.push_str(&format!(
+                    "\n--- registry decisions and notices from its stderr line {from} on, as the log stood at +{} ms ({} line(s)):\n{}",
+                    self.cut_at_ms.saturating_sub(self.origin),
+                    self.decisions.len(),
+                    self.decisions.join("\n")
+                ));
+            }
+            // The registry is not among the processes: its decisions are
+            // listed, the whole log of it, for no cursor was set.
+            None if self.registry.is_none() && !self.decisions.is_empty() => {
+                report.push_str(&format!(
+                    "\n--- registry decisions and notices, its whole stderr as the log stood at +{} ms ({} line(s)):\n{}",
+                    self.cut_at_ms.saturating_sub(self.origin),
+                    self.decisions.len(),
+                    self.decisions.join("\n")
+                ));
+            }
+            _ => {}
         }
-        if !self.transactions.is_empty() {
+        if let Some(about) = &self.transactions {
             report.push_str(&format!(
-                "\n--- the transactions those decisions name, looked up by their pairing's first four bytes:\n{}",
-                self.transactions
+                "\n--- the transactions those decisions name: the database's only candidate for each pairing's first four bytes. \
+                 A candidate is the attempt's only when its decision, its role and its flow agree ({}):\n{}",
+                self.read_times(),
+                about
             ));
         }
         report.push_str(&format!(
-            "\n--- registry database, read-only snapshot at +{} ms:\n{}",
-            self.snapshot_at_ms.saturating_sub(self.origin),
+            "\n--- registry database, read-only snapshot ({}; the log was cut at +{} ms):\n{}",
+            self.read_times(),
+            self.cut_at_ms.saturating_sub(self.origin),
             self.snapshot
         ));
         report
+    }
+
+    /// When the snapshot script ran, for the report.
+    fn read_times(&self) -> String {
+        match (self.snapshot_from_ms, self.snapshot_to_ms) {
+            (Some(from), Some(to)) => format!(
+                "read from +{} ms to +{} ms",
+                from.saturating_sub(self.origin),
+                to.saturating_sub(self.origin)
+            ),
+            _ => "not read".to_string(),
+        }
     }
 }
 
@@ -1482,16 +1711,27 @@ impl FrozenProcess {
     /// `origin` and the stream it came from; then how each pipe ended and
     /// the exit status (still-open pipes last).
     pub fn timeline(&self, origin: u128) -> Vec<String> {
+        self.timeline_with(origin, false)
+    }
+
+    /// [`Self::timeline`]; with `marked`, the registry's decision lines get
+    /// a mark in front.
+    fn timeline_with(&self, origin: u128, marked: bool) -> Vec<String> {
         let mut rows: Vec<(u128, String)> = Vec::new();
         for (state, ended, tag) in [
             (&self.out, &self.out_end, "out"),
             (&self.err, &self.err_end, "err"),
         ] {
             for line in state {
+                let mark = if marked && tag == "err" && is_decision_line(&line.text) {
+                    "[decision] "
+                } else {
+                    ""
+                };
                 rows.push((
                     line.at_ms,
                     format!(
-                        "[+{:>7} ms] {tag}: {}",
+                        "[+{:>7} ms] {tag}: {mark}{}",
                         line.at_ms.saturating_sub(origin),
                         redact(&line.text)
                     ),
@@ -1550,6 +1790,15 @@ impl FrozenProcess {
     }
 }
 
+/// Why a wait stopped, taken once when it is decided and read by the report.
+#[derive(Debug)]
+pub enum Stop {
+    /// The wait's deadline passed.
+    Deadline,
+    /// This process or one of the others was over and had not ended well.
+    Early(Vec<String>),
+}
+
 impl LineLog {
     pub fn spawn_reader(stream: impl Read + Send + 'static) -> Self {
         let log = LineLog::default();
@@ -1559,9 +1808,9 @@ impl LineLog {
             for line in BufReader::new(stream).lines() {
                 match line {
                     Ok(text) => {
-                        let at_ms = since_origin_ms();
+                        let line = TimedLine::now(text);
                         let mut state = sink.lock().unwrap_or_else(|p| p.into_inner());
-                        state.lines.push(TimedLine { at_ms, text });
+                        state.lines.push(line);
                     }
                     Err(error) => {
                         read_error = Some(error.to_string());
@@ -1601,17 +1850,14 @@ impl LineLog {
         ended: bool,
         exit: Watched,
     ) -> LineLog {
-        let now = since_origin_ms();
+        let now = Instant::now();
         let state = |lines: &[String]| -> Arc<Mutex<LogState>> {
             Arc::new(Mutex::new(LogState {
                 lines: lines
                     .iter()
-                    .map(|text| TimedLine {
-                        at_ms: now,
-                        text: text.clone(),
-                    })
+                    .map(|text| TimedLine::read_at(now, text.clone()))
                     .collect(),
-                end: ended.then_some((now, None)),
+                end: ended.then_some((since_origin_ms(), None)),
             }))
         };
         LineLog {
@@ -1681,7 +1927,7 @@ impl LineLog {
     }
 
     /// The process is over and did not end well: it exited unsuccessfully,
-    /// or both its pipes ended after an error line — one condition or the
+    /// or both its pipes ended after an error record — one condition or the
     /// other, whichever the watcher and the reader threads report first.
     /// An exit status of 0 does not settle it by itself: a process can
     /// print its error and exit 0. It cannot produce the line a wait is
@@ -1691,7 +1937,7 @@ impl LineLog {
         exited_badly || (self.pipes_ended() && self.has_error_line())
     }
 
-    /// `Error:` or a panic somewhere in this log or its stderr.
+    /// An error record somewhere in this log or its stderr.
     pub fn has_error_line(&self) -> bool {
         let has = |state: &Arc<Mutex<LogState>>| {
             state
@@ -1699,7 +1945,7 @@ impl LineLog {
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .lines
                 .iter()
-                .any(|line| line.text.contains("Error:") || line.text.contains("panicked at"))
+                .any(|line| is_error_record(&line.text))
         };
         has(&self.state) || self.stderr.as_ref().is_some_and(has)
     }
@@ -1717,9 +1963,9 @@ impl LineLog {
     }
 
     /// [`Self::wait_for`], with `others`' output (stderr included) in the
-    /// timeout report too: a wait on one process often runs out because
-    /// of another (2026-11-20 review of batch Q: a Windows CI run timed
-    /// out waiting for the receiver's offer line, and the report held only
+    /// timeout report too: a wait on one process often runs out because of
+    /// another (2026-11-20 review of batch Q: a Windows CI run timed out
+    /// waiting for the receiver's offer line, and the report held only
     /// the receiver's side).
     pub fn wait_for_reporting(
         &self,
@@ -1738,8 +1984,9 @@ impl LineLog {
     /// stops as soon as this process or one of `others` is over and did
     /// not end well (Q-N3, 2026-11-27): the registry is still alive then,
     /// so its log and a read-only snapshot of its database go into the
-    /// report. A line that was read after the deadline shows in that
-    /// report and does not count as the line having come in time.
+    /// report. A line counts only when it was read strictly before the
+    /// deadline (review 22); one read later shows in that report and does
+    /// not count as the line having come in time.
     pub fn wait_for_stream(
         &self,
         stream: Stream,
@@ -1748,20 +1995,25 @@ impl LineLog {
         others: &[(&str, &LineLog)],
     ) -> String {
         let deadline = Instant::now() + timeout;
-        let deadline_ms = since_origin_ms() + timeout.as_millis();
         loop {
             if let Some(line) = self
                 .lines_of(stream)
                 .into_iter()
-                .find(|line| line.at_ms <= deadline_ms && line.text.contains(needle))
+                .find(|line| line.was_read_before(deadline) && line.text.contains(needle))
             {
                 return line.text;
             }
             let now = Instant::now();
-            if self.giving_up(deadline, now, others) {
-                self.give_up(stream, &format!("containing {needle:?}"), timeout, others);
+            if let Some(stop) = self.stop_at(deadline, now, others) {
+                self.give_up(
+                    &stop,
+                    stream,
+                    &format!("containing {needle:?}"),
+                    timeout,
+                    others,
+                );
             }
-            std::thread::sleep((deadline - now).min(std::time::Duration::from_millis(50)));
+            std::thread::sleep(sleep_until(deadline, now));
         }
     }
 
@@ -1769,45 +2021,38 @@ impl LineLog {
     /// that gives up reports as [`Self::wait_for_stream`] does.
     pub fn wait_count(&self, needle: &str, count: usize, timeout: std::time::Duration) {
         let deadline = Instant::now() + timeout;
-        let deadline_ms = since_origin_ms() + timeout.as_millis();
         loop {
             let have = self
                 .lines_of(Stream::Stdout)
                 .into_iter()
-                .filter(|line| line.at_ms <= deadline_ms && line.text.contains(needle))
+                .filter(|line| line.was_read_before(deadline) && line.text.contains(needle))
                 .count();
             if have >= count {
                 return;
             }
             let now = Instant::now();
-            if self.giving_up(deadline, now, &[]) {
+            if let Some(stop) = self.stop_at(deadline, now, &[]) {
                 self.give_up(
+                    &stop,
                     Stream::Stdout,
                     &format!("with at least {count} line(s) containing {needle:?}"),
                     timeout,
                     &[],
                 );
             }
-            std::thread::sleep((deadline - now).min(std::time::Duration::from_millis(50)));
+            std::thread::sleep(sleep_until(deadline, now));
         }
     }
 
-    /// Whether a wait has run out: its deadline, or this process or one of
-    /// `others` over and not ended well.
-    fn giving_up(&self, deadline: Instant, now: Instant, others: &[(&str, &LineLog)]) -> bool {
-        let ended =
-            self.ended_with_error() || others.iter().any(|(_, other)| other.ended_with_error());
-        now >= deadline || ended
-    }
-
-    /// Panic with the report of every process for a wait that ran out.
-    fn give_up(
+    /// Why a wait has run out, decided once: this process or one of
+    /// `others` is over and did not end well, or the deadline passed.
+    /// `None` to wait on.
+    fn stop_at(
         &self,
-        stream: Stream,
-        what: &str,
-        timeout: std::time::Duration,
+        deadline: Instant,
+        now: Instant,
         others: &[(&str, &LineLog)],
-    ) -> ! {
+    ) -> Option<Stop> {
         let mut who: Vec<String> = Vec::new();
         if self.ended_with_error() {
             who.push(self.name.as_deref().unwrap_or("this process").to_string());
@@ -1818,13 +2063,28 @@ impl LineLog {
                 .filter(|(_, other)| other.ended_with_error())
                 .map(|(name, _)| name.to_string()),
         );
-        let why = if who.is_empty() {
-            format!("waited the full {timeout:?}")
-        } else {
-            format!(
+        if !who.is_empty() {
+            return Some(Stop::Early(who));
+        }
+        (now >= deadline).then_some(Stop::Deadline)
+    }
+
+    /// Panic with the report of every process for a wait that ran out.
+    /// `stop` is the decision the wait took; it is not looked at again.
+    fn give_up(
+        &self,
+        stop: &Stop,
+        stream: Stream,
+        what: &str,
+        timeout: std::time::Duration,
+        others: &[(&str, &LineLog)],
+    ) -> ! {
+        let why = match stop {
+            Stop::Deadline => format!("waited the full {timeout:?}"),
+            Stop::Early(who) => format!(
                 "stopped early: {} had already ended without success",
                 who.join(" and ")
-            )
+            ),
         };
         let stream = match stream {
             Stream::Stdout => "stdout",
@@ -1848,46 +2108,43 @@ impl LineLog {
     }
 }
 
-thread_local! {
-    /// The database of the registry this test thread started last, for the
-    /// snapshot in a failure report.
-    static REGISTRY_DB: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+/// How long a wait sleeps before it looks again: until its deadline.
+fn sleep_until(deadline: Instant, now: Instant) -> std::time::Duration {
+    deadline
+        .saturating_duration_since(now)
+        .min(std::time::Duration::from_millis(50))
+}
 
+/// An error record: the CLI's `Error:` at the start of a line, or a Rust
+/// panic's header. The same words inside a file name or a message are not
+/// one (review 22).
+fn is_error_record(text: &str) -> bool {
+    let text = text.trim_start();
+    text.starts_with("Error:") || (text.starts_with("thread '") && text.contains(" panicked at "))
+}
+
+thread_local! {
     /// Every process this test thread spawned and has not dropped, in spawn
     /// order. A report names them all — also the one a wait gave up on
     /// before its first line (plan of 2026-11-28, section F).
     static LIVE: std::cell::RefCell<Vec<LineLog>> = const { std::cell::RefCell::new(Vec::new()) };
 
-    /// The registry this test thread started, and where its decision lines
-    /// are to be read from: a report frozen after [`mark_decision_cursor`]
-    /// shows what the registry decided since, and the transactions named
-    /// there (plan of 2026-11-28, section F).
-    static REGISTRY_LOG: std::cell::RefCell<Option<LineLog>> = const { std::cell::RefCell::new(None) };
-    static DECISIONS_FROM: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The registry this test thread started last: its log, its database,
+    /// and where a report is to start reading its decisions (`None`: no
+    /// cursor). Another registry replaces the whole of it, cursor included.
+    static REGISTRY: std::cell::RefCell<Option<Registry>> = const { std::cell::RefCell::new(None) };
+}
+
+#[derive(Clone)]
+struct Registry {
+    log: LineLog,
+    db: PathBuf,
+    cursor: Option<usize>,
 }
 
 /// Every process this test thread spawned and still holds.
 fn live_processes() -> Vec<LineLog> {
     LIVE.with(|live| live.borrow().clone())
-}
-
-/// The registry's stderr, decision and notice lines among it.
-fn registry_err_lines() -> Vec<TimedLine> {
-    REGISTRY_LOG.with(|slot| {
-        slot.borrow()
-            .as_ref()
-            .map(|log| log.lines_of(Stream::Stderr))
-            .unwrap_or_default()
-    })
-}
-
-/// From here on, every report of this test thread shows what the registry
-/// decided after this moment, and the transactions it names by the first
-/// four bytes of their pairing id. Taken once a calibration has shown that
-/// this registry's lines are being captured, so the natural attempts are
-/// read without the calibration's own lines.
-pub fn mark_decision_cursor() {
-    DECISIONS_FROM.with(|from| from.set(registry_err_lines().len()));
 }
 
 /// The report for every process this test thread spawned and still holds,
@@ -1902,73 +2159,55 @@ pub fn live_report() -> String {
     freeze(&logs).render()
 }
 
-/// `scripts/t03_pairing_snapshot.py` on the registry database, or the reason
-/// it was not taken. The interpreter is `AK_T03_PYTHON` when set; else the
-/// usual names are tried from the PATH in turn (`python`, `python3`, `py -3`
-/// on Windows; `python3`, `python` elsewhere) and the first that starts is
-/// used.
-pub fn registry_snapshot() -> String {
-    run_snapshot(REGISTRY_DB.with(|slot| slot.borrow().clone()), &[])
+/// The failure of a wait for a child's exit: the report of every process
+/// this test thread holds — the child and the rest of its chain, each once
+/// — frozen once, and the panic with it.
+pub fn exit_failed(what: &str) -> ! {
+    panic!("{what}; {}", live_report())
 }
 
-/// The same snapshot with the transactions whose pairing ids start with
-/// given four bytes printed under an alias — one `(alias, prefix)` per
-/// pairing a failure is about. A row is printed only when exactly one
-/// transaction matches (plan of 2026-11-28, section F); the bytes looked up
-/// are never printed.
-pub fn registry_snapshot_about(db: &std::path::Path, about: &[(&str, [u8; 4])]) -> String {
-    let specs: Vec<String> = about
-        .iter()
-        .map(|(alias, prefix)| {
-            let prefix: String = prefix.iter().map(|byte| format!("{byte:02x}")).collect();
-            format!("{alias}={prefix}")
+/// For the tests of a report: a log this thread "still holds", as a
+/// spawned process's log is held.
+pub fn hold(log: &LineLog) {
+    LIVE.with(|live| live.borrow_mut().push(log.clone()));
+}
+
+/// For the tests of a report: the registry this thread "started", with the
+/// database its reports are to read. Another registry replaces the one
+/// before, cursor included.
+pub fn register_registry(log: &LineLog, db: PathBuf) {
+    REGISTRY.with(|slot| {
+        *slot.borrow_mut() = Some(Registry {
+            log: log.clone(),
+            db,
+            cursor: None,
         })
-        .collect();
-    let mut extra: Vec<&str> = Vec::new();
-    for spec in &specs {
-        extra.extend(["--about", spec.as_str()]);
-    }
-    run_snapshot(Some(db.to_path_buf()), &extra)
+    });
 }
 
-/// The first four bytes of every pairing id that `lines` name as
-/// `(pairing XXXXXXXX)`, in order of first appearance. They are what the
-/// registry's decision lines print and what a lookup takes.
-pub fn pairing_prefixes_in<S: AsRef<str>>(lines: impl IntoIterator<Item = S>) -> Vec<[u8; 4]> {
-    let mut prefixes: Vec<[u8; 4]> = Vec::new();
-    for line in lines {
-        let mut rest = line.as_ref();
-        while let Some(at) = rest.find("(pairing ") {
-            rest = &rest[at + "(pairing ".len()..];
-            let Some(prefix) = rest.get(..8).and_then(|text| {
-                let mut bytes = [0u8; 4];
-                for (index, slot) in bytes.iter_mut().enumerate() {
-                    *slot = u8::from_str_radix(&text[index * 2..index * 2 + 2], 16).ok()?;
-                }
-                Some(bytes)
-            }) else {
-                continue;
-            };
-            if !prefixes.contains(&prefix) {
-                prefixes.push(prefix);
-            }
+/// From here on, every report of this test thread shows what the registry
+/// `log` is decided after this moment, and the transactions it names by
+/// the first four bytes of their pairing id. Taken once a calibration has
+/// shown that this registry's lines are being captured, so the natural
+/// attempts are read without the calibration's own lines. The cursor
+/// belongs to that registry: line 0 included; another registry that this
+/// thread starts has none.
+pub fn set_decision_cursor(log: &LineLog, from: usize) {
+    REGISTRY.with(|slot| {
+        if let Some(registry) = slot
+            .borrow_mut()
+            .as_mut()
+            .filter(|registry| share_a_pipe(&registry.log, log))
+        {
+            registry.cursor = Some(from);
         }
-    }
-    prefixes
+    });
 }
 
-fn run_snapshot(db: Option<PathBuf>, extra: &[&str]) -> String {
-    let Some(db) = db else {
-        return "not taken: no registry database was registered on this thread".into();
-    };
-    let script = workspace_root()
-        .join("scripts")
-        .join("t03_pairing_snapshot.py");
-    // Without an explicit interpreter the usual names are tried in turn: a
-    // machine may have `python` only, `python3` only, or just the Windows
-    // `py` launcher. The first one that starts is the one reported, also
-    // when the script then fails.
-    let candidates: Vec<Vec<std::ffi::OsString>> = match std::env::var_os("AK_T03_PYTHON") {
+/// The interpreters a snapshot tries, in order: `AK_T03_PYTHON` when set;
+/// else the usual names from the PATH.
+fn interpreters() -> Vec<Vec<std::ffi::OsString>> {
+    match std::env::var_os("AK_T03_PYTHON") {
         Some(python) => vec![vec![python]],
         None if cfg!(windows) => vec![
             vec!["python".into()],
@@ -1976,33 +2215,349 @@ fn run_snapshot(db: Option<PathBuf>, extra: &[&str]) -> String {
             vec!["py".into(), "-3".into()],
         ],
         None => vec![vec!["python3".into()], vec!["python".into()]],
-    };
-    let mut outcome = String::from("not taken: no interpreter was tried");
+    }
+}
+
+/// For the tests of a snapshot: the first interpreter a snapshot would
+/// try, run with `-I` and `args`.
+pub fn run_python(args: &[&str]) -> std::io::Result<std::process::ExitStatus> {
+    let first = &interpreters()[0];
+    Command::new(&first[0])
+        .args(&first[1..])
+        .arg("-I")
+        .args(args)
+        .status()
+}
+
+/// One read of the registry database: the snapshot script's output and
+/// when the read ran.
+#[derive(Debug)]
+pub struct TimedSnapshot {
+    /// The script's output: one JSON object.
+    pub text: String,
+    pub started: Instant,
+    pub ended: Instant,
+}
+
+/// Why the registry database could not be read. None of these says "no
+/// such row": a report prints the reason, and a lookup that needs the
+/// answer treats each as a failure of the lookup.
+#[derive(Debug)]
+pub enum SnapshotFailure {
+    /// No database was given.
+    NoDatabase,
+    /// No interpreter could be started; the last start error.
+    Interpreter(String),
+    /// The deadline passed; the interpreter was killed, and how long
+    /// taking it back took.
+    TimedOut { cleanup: std::time::Duration },
+    /// The interpreter exited with a status that is not success.
+    Exited {
+        status: std::process::ExitStatus,
+        stderr: String,
+    },
+    /// It exited well, but the output is not what was asked for.
+    InvalidOutput(String),
+    /// One JSON object with `ok: false`: the database could not be read.
+    Unavailable(String),
+}
+
+impl SnapshotFailure {
+    /// The reason as a report prints it.
+    pub fn report(&self) -> String {
+        match self {
+            SnapshotFailure::NoDatabase => {
+                "not taken: no registry database was registered on this thread".to_string()
+            }
+            SnapshotFailure::Interpreter(error) => {
+                format!("not taken: cannot start the interpreter ({error})")
+            }
+            SnapshotFailure::TimedOut { cleanup } => format!(
+                "not taken: the snapshot did not end within its budget (taking the interpreter back took {cleanup:?})"
+            ),
+            SnapshotFailure::Exited { status, stderr } => {
+                format!("not taken: exit status {status}; stderr: {stderr}")
+            }
+            SnapshotFailure::InvalidOutput(why) => {
+                format!("not taken: the snapshot's output is not usable ({why})")
+            }
+            SnapshotFailure::Unavailable(output) => {
+                format!("not taken: the database could not be read: {output}")
+            }
+        }
+    }
+}
+
+/// A pipe read to its end on a thread of its own: what it gave.
+fn read_all(pipe: Option<impl Read + Send + 'static>) -> std::thread::JoinHandle<Vec<u8>> {
+    std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        if let Some(mut pipe) = pipe {
+            let _ = pipe.read_to_end(&mut bytes);
+        }
+        bytes
+    })
+}
+
+/// `scripts/t03_pairing_snapshot.py` on the registry database once, within
+/// `deadline`: the global snapshot, and under `about` the transactions
+/// whose pairing ids start with given four bytes, each under its alias —
+/// one `(alias, prefix)` per pairing a failure is about, all in the one
+/// read; the bytes looked up are never printed. The interpreter is
+/// `AK_T03_PYTHON` when set; else the usual names are tried from the PATH
+/// in turn (`python`, `python3`, `py -3` on Windows; `python3`, `python`
+/// elsewhere) and the first that starts is used. Reading both pipes,
+/// checking the exit and the output all count against the deadline; when it
+/// passes, the interpreter is killed and waited for.
+pub fn registry_snapshot_about_until(
+    db: &std::path::Path,
+    about: &[(&str, [u8; 4])],
+    deadline: Instant,
+) -> Result<TimedSnapshot, SnapshotFailure> {
+    count_snapshot_run();
+    let script = workspace_root()
+        .join("scripts")
+        .join("t03_pairing_snapshot.py");
+    let specs: Vec<String> = about
+        .iter()
+        .map(|(alias, prefix)| {
+            let prefix: String = prefix.iter().map(|byte| format!("{byte:02x}")).collect();
+            format!("{alias}={prefix}")
+        })
+        .collect();
+    let candidates = interpreters();
+    let started = Instant::now();
+    let mut failure = SnapshotFailure::Interpreter("no interpreter was tried".to_string());
     for candidate in candidates {
-        let started = Instant::now();
         let mut command = Command::new(&candidate[0]);
         command
             .args(&candidate[1..])
             .arg("-I")
             .arg(&script)
-            .arg(&db)
-            .args(extra);
-        match command.output() {
-            Ok(output) if output.status.success() => {
-                return String::from_utf8_lossy(&output.stdout).trim().to_string();
+            .arg(db)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        for spec in &specs {
+            command.arg("--about").arg(spec);
+        }
+        let mut child = match command.spawn() {
+            Ok(child) => child,
+            Err(error) => {
+                failure = SnapshotFailure::Interpreter(error.to_string());
+                continue;
             }
-            Ok(output) => {
-                return format!(
-                    "not taken: exit status {} after {:?}; stderr: {}",
-                    output.status,
-                    started.elapsed(),
-                    redact(&String::from_utf8_lossy(&output.stderr))
-                );
+        };
+        let readers = (read_all(child.stdout.take()), read_all(child.stderr.take()));
+        // `None` for the error: the deadline passed.
+        let outcome: Result<std::process::ExitStatus, Option<std::io::Error>> = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break Ok(status),
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        break Err(None);
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(error) => break Err(Some(error)),
             }
-            Err(error) => outcome = format!("not taken: cannot start the interpreter ({error})"),
+        };
+        let timed_out = matches!(outcome, Err(None));
+        if timed_out {
+            let cleanup = Instant::now();
+            let _ = child.kill();
+            let _ = child.wait();
+            // The pipes close with the interpreter: the readers end.
+            let _ = readers.0.join();
+            let _ = readers.1.join();
+            return Err(SnapshotFailure::TimedOut {
+                cleanup: cleanup.elapsed(),
+            });
+        }
+        let (stdout, stderr) = (
+            readers.0.join().unwrap_or_default(),
+            readers.1.join().unwrap_or_default(),
+        );
+        let stderr = redact(&String::from_utf8_lossy(&stderr));
+        let status = match outcome {
+            Ok(status) => status,
+            Err(Some(error)) => {
+                return Err(SnapshotFailure::Unavailable(format!(
+                    "the interpreter could not be waited for: {error}; stderr: {stderr}"
+                )))
+            }
+            Err(None) => unreachable!("a timeout returned above"),
+        };
+        if !status.success() {
+            return Err(SnapshotFailure::Exited { status, stderr });
+        }
+        let text = String::from_utf8_lossy(&stdout).trim().to_string();
+        if !is_json_object(&text) {
+            return Err(SnapshotFailure::InvalidOutput(
+                "not one JSON object".to_string(),
+            ));
+        }
+        if json_member(&text, "ok") == Some("false") {
+            return Err(SnapshotFailure::Unavailable(text));
+        }
+        return Ok(TimedSnapshot {
+            text,
+            started,
+            ended: Instant::now(),
+        });
+    }
+    Err(failure)
+}
+
+/// `scripts/t03_pairing_snapshot.py` on the registry database of this
+/// thread, or the reason it was not taken.
+pub fn registry_snapshot() -> String {
+    match REGISTRY.with(|slot| slot.borrow().as_ref().map(|registry| registry.db.clone())) {
+        None => SnapshotFailure::NoDatabase.report(),
+        Some(db) => registry_snapshot_about(&db, &[]),
+    }
+}
+
+/// The same snapshot with the transactions whose pairing ids start with
+/// given four bytes under an alias, or the reason it was not taken.
+pub fn registry_snapshot_about(db: &std::path::Path, about: &[(&str, [u8; 4])]) -> String {
+    registry_snapshot_about_until(db, about, Instant::now() + SNAPSHOT_BUDGET)
+        .map(|snapshot| snapshot.text)
+        .unwrap_or_else(|failure| failure.report())
+}
+
+/// Whether `text` is one JSON object and nothing else.
+fn is_json_object(text: &str) -> bool {
+    let mut at = 0;
+    skip_json_space(text, &mut at);
+    if text.as_bytes().get(at) != Some(&b'{') {
+        return false;
+    }
+    if !json_skip(text, &mut at) {
+        return false;
+    }
+    skip_json_space(text, &mut at);
+    at == text.len()
+}
+
+/// Moves `*at` past one JSON value; `false` where it cannot.
+fn json_skip(text: &str, at: &mut usize) -> bool {
+    skip_json_space(text, at);
+    let Some(&first) = text.as_bytes().get(*at) else {
+        return false;
+    };
+    // 0: a member or the end may come; 1: a member's value was read; 2: a
+    // member must come.
+    let mut state = 0;
+    let close = match first {
+        b'"' => return json_string(text, at).is_some(),
+        b'{' => b'}',
+        b'[' => b']',
+        _ => return !json_literal(text, at).is_empty(),
+    };
+    *at += 1;
+    loop {
+        skip_json_space(text, at);
+        match (text.as_bytes().get(*at), state) {
+            (Some(b'"'), 0 | 2) if close == b'}' => {
+                if json_string(text, at).is_none() {
+                    return false;
+                }
+                skip_json_space(text, at);
+                if text.as_bytes().get(*at) != Some(&b':') {
+                    return false;
+                }
+                *at += 1;
+                if !json_skip(text, at) {
+                    return false;
+                }
+                state = 1;
+            }
+            (Some(_), 0 | 2)
+                if close == b']'
+                    && text.as_bytes()[*at] != close
+                    && text.as_bytes()[*at] != b',' =>
+            {
+                if !json_skip(text, at) {
+                    return false;
+                }
+                state = 1;
+            }
+            (Some(b','), 1) => {
+                *at += 1;
+                state = 2;
+            }
+            (Some(_), 0 | 1) if text.as_bytes()[*at] == close => {
+                *at += 1;
+                return true;
+            }
+            _ => return false,
         }
     }
-    outcome
+}
+
+/// Where the top-level member `key` of the JSON object `text` is: the
+/// offset of its name, of its value, and the offset after its value.
+fn json_member_span(text: &str, key: &str) -> Option<(usize, usize, usize)> {
+    let mut at = 0;
+    skip_json_space(text, &mut at);
+    if text.as_bytes().get(at) != Some(&b'{') {
+        return None;
+    }
+    at += 1;
+    let mut state = 0;
+    loop {
+        skip_json_space(text, &mut at);
+        match (text.as_bytes().get(at), state) {
+            (Some(b'"'), 0 | 2) => {
+                let name_at = at;
+                let name = json_string(text, &mut at)?;
+                skip_json_space(text, &mut at);
+                if text.as_bytes().get(at) != Some(&b':') {
+                    return None;
+                }
+                at += 1;
+                skip_json_space(text, &mut at);
+                let value_at = at;
+                if !json_skip(text, &mut at) {
+                    return None;
+                }
+                if name == key {
+                    return Some((name_at, value_at, at));
+                }
+                state = 1;
+            }
+            (Some(b','), 1) => {
+                at += 1;
+                state = 2;
+            }
+            (Some(b'}'), 0 | 1) => return None,
+            _ => return None,
+        }
+    }
+}
+
+/// The raw value of the top-level member `key` of the JSON object `text`.
+fn json_member<'a>(text: &'a str, key: &str) -> Option<&'a str> {
+    json_member_span(text, key).map(|(_, from, to)| &text[from..to])
+}
+
+/// `text` without its top-level member `key`.
+fn without_member(text: &str, key: &str) -> String {
+    match json_member_span(text, key) {
+        None => text.to_string(),
+        Some((name_at, _, to)) => {
+            let (mut before, mut after) = (&text[..name_at], &text[to..]);
+            // The comma that went with the member: the one after it, or —
+            // when it was the last — the one before it.
+            if let Some(rest) = after.strip_prefix(',') {
+                after = rest;
+            } else {
+                before = before.strip_suffix(',').unwrap_or(before);
+            }
+            format!("{before}{after}")
+        }
+    }
 }
 
 /// What every CLI child of a chain runs with (Q-N3, 2026-11-27): the
@@ -2154,23 +2709,23 @@ impl Proc {
     /// Wait until the child exited, and it exited successfully. Its last
     /// lines are read in first: they can still be in the pipes when the
     /// exit is first seen, and the caller reads the log right after this.
+    /// A failure — a non-zero exit, or no exit in time — is one freeze of
+    /// every process this test thread holds, this one and the rest of its
+    /// chain, each once (review 22: it used to settle first and then
+    /// freeze this process alone).
     pub fn wait_exit_ok(&mut self, timeout: std::time::Duration) {
         let deadline = Instant::now() + timeout;
         loop {
             if let Some(status) = self.exit_status() {
-                settle(&[&self.stdout]);
-                assert!(
-                    status.success(),
-                    "cli child exited with {status}; {}",
-                    self.report()
-                );
-                return;
+                if status.success() {
+                    settle(&[&self.stdout]);
+                    return;
+                }
+                exit_failed(&format!("cli child exited with {status}"));
             }
-            assert!(
-                Instant::now() < deadline,
-                "cli child did not exit within {timeout:?}; {}",
-                self.report()
-            );
+            if Instant::now() >= deadline {
+                exit_failed(&format!("cli child did not exit within {timeout:?}"));
+            }
             std::thread::sleep(std::time::Duration::from_millis(25));
         }
     }
@@ -2236,8 +2791,14 @@ impl RegistryProc {
         // did what (a ghost redeem expiring, a delivery that went
         // nowhere); everything else stays at INFO.
         let proc = Proc::spawn_with_env(tag, &args, &[("RUST_LOG", rust_log)]);
-        REGISTRY_DB.with(|slot| *slot.borrow_mut() = Some(db.to_path_buf()));
-        REGISTRY_LOG.with(|slot| *slot.borrow_mut() = Some(proc.stdout.clone()));
+        // This replaces the registry this thread had, cursor included.
+        REGISTRY.with(|slot| {
+            *slot.borrow_mut() = Some(Registry {
+                log: proc.stdout.clone(),
+                db: db.to_path_buf(),
+                cursor: None,
+            })
+        });
         let listening = proc.stdout.wait_for(
             "v2 pairing registry on tls ",
             std::time::Duration::from_secs(60),
@@ -2265,5 +2826,14 @@ impl RegistryProc {
             fp_hex,
             db: db.to_path_buf(),
         }
+    }
+
+    /// From here on, every report of this test thread shows what this
+    /// registry decided after this moment, and the transactions it names
+    /// by the first four bytes of their pairing id (see
+    /// [`set_decision_cursor`]).
+    pub fn mark_decision_cursor(&self) {
+        let taken = self.proc.stdout.lines_of(Stream::Stderr).len();
+        set_decision_cursor(&self.proc.stdout, taken);
     }
 }

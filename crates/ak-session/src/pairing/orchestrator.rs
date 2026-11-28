@@ -4624,26 +4624,46 @@ mod tests {
                 captured.len(),
                 traced.others().len()
             );
+            // The first planted line's own head and tail, with the prefix
+            // where the line carries the round in full.
+            let round_head = |elapsed: &str| {
+                format!(
+                    "redeemer: flow stopped with `pairing target unavailable (0x2101)` {elapsed}"
+                )
+            };
+            let round_tail = || {
+                format!(
+                    "; after the commit, last stage started: wait PairReady, pairing {}",
+                    id_prefix(&PLANTED_ROUND)
+                )
+            };
             match diag_test::fault() {
+                Fault::ClosingLineHead => closing_line(
+                    &traced,
+                    &captured[0],
+                    "owner: flow stopped with ",
+                    " ms after it began, at ",
+                    &round_tail(),
+                ),
                 Fault::ClosingLine => closing_line(
                     &traced,
                     &captured[0],
-                    "redeemer: flow stopped with `pairing target unavailable (0x2101)` ",
+                    &round_head(""),
                     " ms after it began, at ",
-                    &format!(
-                        "; after the commit, last stage started: wait PairReady, pairing {}",
-                        id_prefix(&PLANTED_ROUND)
-                    ),
+                    &round_tail(),
+                ),
+                Fault::ClockLineHead => clock_line(
+                    &traced,
+                    &captured[0],
+                    "owner: flow stopped with `pairing target unavailable (0x2101)` 1 ms after \
+                     it began, at ",
+                    &round_tail(),
                 ),
                 Fault::ClockLine => clock_line(
                     &traced,
                     &captured[0],
-                    "redeemer: flow stopped with `pairing target unavailable (0x2101)` 1 ms after \
-                     it began, at ",
-                    &format!(
-                        "; after the commit, last stage started: wait PairReady, pairing {}",
-                        id_prefix(&PLANTED_ROUND)
-                    ),
+                    &round_head("1 ms after it began, at "),
+                    &round_tail(),
                 ),
                 Fault::NothingPrivate => {
                     nothing_private(&traced, &PLANTED_ROUND, &planted_code());
@@ -4656,21 +4676,23 @@ mod tests {
                         traced.before("no trace line contains this", "redeemer: flow stopped with")
                     );
                 }
+                Fault::BeforeSecond => {
+                    assert!(
+                        traced.before("redeemer: flow stopped with", "no trace line contains this")
+                    );
+                }
                 Fault::Lines => traced.assert_lines(&["one line that was never written"]),
+                Fault::LinesLine => {
+                    traced.assert_lines(&[captured[0].as_str(), "one line that is not this one"])
+                }
                 Fault::IsLine => {
-                    traced.is_line(&captured[0], "one line that is not this one");
+                    traced.is_line(&captured[1], "one line that is not this one");
                 }
                 Fault::LineStart => {
                     assert!(traced.starts_with(&captured[0], "owner: flow stopped with"));
                 }
                 Fault::LineEnd => {
-                    assert!(traced.ends_with(
-                        &captured[0],
-                        &format!(
-                            "; after the commit, last stage started: wait PairReady, pairing {}",
-                            id_prefix(&PLANTED_ROUND)
-                        )
-                    ));
+                    assert!(traced.ends_with(&captured[0], &round_tail()));
                 }
             }
             panic!("the check did not fail under its fault");
@@ -4680,12 +4702,17 @@ mod tests {
         /// the reason.
         fn said_of(fault: Fault) -> (&'static str, &'static str) {
             match fault {
+                Fault::ClosingLineHead => ("closing line", "does not start with its head"),
                 Fault::ClosingLine => ("closing line", "does not end with its tail"),
+                Fault::ClockLineHead => ("clock line", "does not start with its head"),
                 Fault::ClockLine => ("clock line", "does not end with its tail"),
                 Fault::NothingPrivate => ("nothing private", "a full pairing id"),
                 Fault::TheOne => ("exactly one line", "0 of 2 trace lines"),
-                Fault::Before => ("order", "no trace line contains the needle"),
+                Fault::Before | Fault::BeforeSecond => {
+                    ("order", "no trace line contains the needle")
+                }
                 Fault::Lines => ("lines", "2 lines were written, 1 expected"),
+                Fault::LinesLine => ("lines", "line 2 is not the expected one"),
                 Fault::IsLine => (
                     "the expected line",
                     "the line differs from the expected one",
@@ -4695,8 +4722,9 @@ mod tests {
             }
         }
 
-        /// Review 23: the failure channel of a check. Each of nine checks
-        /// fails on purpose in an independent child, over a captured line
+        /// Review 23: the failure channel of a check. Thirteen ways for a
+        /// check of these tests to fail, each failed on purpose in an
+        /// independent child, over a captured line
         /// that carries a full synthetic pairing id, a valid synthetic
         /// task code and an ordinary log line's marker. In the child's
         /// stdout and stderr, and in the last panic of the parent, all

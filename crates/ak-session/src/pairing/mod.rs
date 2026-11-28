@@ -149,8 +149,12 @@ pub(crate) mod diag_test {
     /// that carries a full pairing id and a code.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub(crate) enum Fault {
+        /// `closing_line`: the line does not start with its head.
+        ClosingLineHead,
         /// `closing_line`: the line does not end with its tail.
         ClosingLine,
+        /// `clock_line`: the line does not start with its head.
+        ClockLineHead,
         /// `clock_line`: the line does not end with its tail.
         ClockLine,
         /// `nothing_private`: a line carries a full pairing id and the code.
@@ -159,8 +163,12 @@ pub(crate) mod diag_test {
         TheOne,
         /// `Traced::before`: no line contains the first needle.
         Before,
-        /// `Traced::assert_lines`: the lines are not the expected ones.
+        /// `Traced::before`: no line contains the second needle.
+        BeforeSecond,
+        /// `Traced::assert_lines`: another number of lines was written.
         Lines,
+        /// `Traced::assert_lines`: one line is not the expected one.
+        LinesLine,
         /// `Traced::is_line`: the line is not the expected one.
         IsLine,
         /// `Traced::starts_with`: the line does not start as expected.
@@ -171,13 +179,17 @@ pub(crate) mod diag_test {
 
     impl Fault {
         /// Every check, in the order the leak test runs them.
-        pub(crate) const ALL: [Fault; 9] = [
+        pub(crate) const ALL: [Fault; 13] = [
+            Fault::ClosingLineHead,
             Fault::ClosingLine,
+            Fault::ClockLineHead,
             Fault::ClockLine,
             Fault::NothingPrivate,
             Fault::TheOne,
             Fault::Before,
+            Fault::BeforeSecond,
             Fault::Lines,
+            Fault::LinesLine,
             Fault::IsLine,
             Fault::LineStart,
             Fault::LineEnd,
@@ -186,12 +198,16 @@ pub(crate) mod diag_test {
         /// The name under [`FAULT_VAR`].
         pub(crate) fn name(self) -> &'static str {
             match self {
+                Fault::ClosingLineHead => "closing-line-head",
                 Fault::ClosingLine => "closing-line",
+                Fault::ClockLineHead => "clock-line-head",
                 Fault::ClockLine => "clock-line",
                 Fault::NothingPrivate => "nothing-private",
                 Fault::TheOne => "the-one",
                 Fault::Before => "before",
+                Fault::BeforeSecond => "before-second",
                 Fault::Lines => "lines",
+                Fault::LinesLine => "lines-line",
                 Fault::IsLine => "is-line",
                 Fault::LineStart => "line-start",
                 Fault::LineEnd => "line-end",

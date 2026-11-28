@@ -96,6 +96,12 @@ pub(crate) fn transcript_pairing_id(transcript: &Transcript256) -> PairingId {
 #[cfg(test)]
 pub(crate) static DESCRIPTIONS_BUILT: AtomicU64 = AtomicU64::new(0);
 
+/// Test-only: how many pairing status queries were sent. A status query is
+/// not a frame of the pairing flow, so the trace numbers none; the tests of
+/// a code-scoped refusal count here that one such frame costs one query.
+#[cfg(test)]
+pub(crate) static STATUS_QUERIES: AtomicU64 = AtomicU64::new(0);
+
 /// Which round a pairing-scoped error names: the first four bytes of its
 /// object id, or `all-zero` (the ghost path names no pairing).
 fn correlation(object_id: &[u8; 16]) -> String {
@@ -106,6 +112,19 @@ fn correlation(object_id: &[u8; 16]) -> String {
     }
 }
 
+/// The class of a business error: its scope and its code, nothing of what
+/// it named. Each scope has a fixed text and a code is a number, so a line
+/// may carry the class wherever the error is named — also where the frame's
+/// object is not in view, as with an error a request was answered with
+/// (review 23).
+pub(crate) fn error_class(scope: &ErrorScope, code: u16) -> String {
+    match scope {
+        ErrorScope::Pairing => format!("pairing error 0x{code:04x}"),
+        ErrorScope::Code => format!("code-scoped error 0x{code:04x}"),
+        other => format!("error 0x{code:04x} ({other:?}-scoped)"),
+    }
+}
+
 /// An error frame as the pairing trace names it: the code, and for a
 /// pairing-scoped error which round it names. A request- or session-scoped
 /// error names an object a reader of the trace cannot place, so only its
@@ -113,11 +132,11 @@ fn correlation(object_id: &[u8; 16]) -> String {
 fn error_description(scope: &ErrorScope, object_id: &[u8; 16], code: u16) -> String {
     match scope {
         ErrorScope::Pairing => format!(
-            "pairing error 0x{code:04x}, correlation {}",
+            "{}, correlation {}",
+            error_class(scope, code),
             correlation(object_id)
         ),
-        ErrorScope::Code => format!("code-scoped error 0x{code:04x}"),
-        other => format!("error 0x{code:04x} ({other:?}-scoped)"),
+        _ => error_class(scope, code),
     }
 }
 
@@ -1080,6 +1099,8 @@ impl RegistryClient {
         &self,
         pairing_id: PairingId,
     ) -> Result<PairStatus, ClientError> {
+        #[cfg(test)]
+        STATUS_QUERIES.fetch_add(1, Ordering::Relaxed);
         let request_id = random_id16();
         let response = self
             .roundtrip(
@@ -2777,18 +2798,19 @@ mod tests {
                         "one description per frame of the pairing flow"
                     );
                     assert_eq!(prefixes, 3, "the all-zero error names no round");
-                    assert_eq!(
-                        lines,
-                        [
+                    traced.assert_lines(&[
                             "registry frame #1: redeem acknowledged (pairing 01010101); delivery: request waiter none, pairing inbox 0 of 0, plane 0 of 0; connection: 1",
                             "registry frame #1: ready (pairing 0a0a0a0a); delivery: request waiter none, pairing inbox 0 of 0, plane 1 of 1; connection: 2",
                             "registry frame #2: challenge (pairing 0a0a0a0a); delivery: request waiter none, pairing inbox 0 of 0, plane 1 of 1; connection: 2",
                             "registry frame #3: pairing error 0x2101, correlation all-zero; delivery: request waiter none, pairing inbox 0 of 0, plane 1 of 1; connection: 2",
-                        ]
-                    );
+                        ]);
                 }
                 switch => {
-                    assert!(lines.is_empty(), "{switch:?}: the trace wrote {lines:?}");
+                    assert!(
+                        lines.is_empty(),
+                        "{switch:?}: the trace wrote {} lines",
+                        lines.len()
+                    );
                     assert_eq!(descriptions, 0, "{switch:?}: a frame description was built");
                     assert_eq!(prefixes, 0, "{switch:?}: an id prefix was built");
                 }
@@ -2822,27 +2844,33 @@ mod tests {
             // Connection 1 delivered a frame while it was current.
             let mut first = client.test_reader(1);
             first.send(std::slice::from_ref(&old)).await;
-            assert_eq!(plane.recv().await, Some(old.message));
+            assert!(
+                plane.recv().await == Some(old.message),
+                "connection 1's frame reached the plane"
+            );
 
             // Connection 2 took over and delivers its first frame.
             let mut second = client.test_reader(2);
             second.send(std::slice::from_ref(&new)).await;
-            assert_eq!(plane.recv().await, Some(new.message));
+            assert!(
+                plane.recv().await == Some(new.message),
+                "connection 2's frame reached the plane"
+            );
 
             // Only now does the old reader deliver a frame it was late with.
             first.send(std::slice::from_ref(&late)).await;
-            assert_eq!(plane.recv().await, Some(late.message));
+            assert!(
+                plane.recv().await == Some(late.message),
+                "the late frame reached the plane"
+            );
             first.finish().await;
             second.finish().await;
 
-            assert_eq!(
-                traced.lines(),
-                [
-                    "registry frame #1: ready (pairing 01010101); delivery: request waiter none, pairing inbox 0 of 0, plane 1 of 1; connection: 1",
-                    "registry frame #1: ready (pairing 02020202); delivery: request waiter none, pairing inbox 0 of 0, plane 1 of 1; connection: 2",
-                    "registry frame #2: ready (pairing 03030303); delivery: request waiter none, pairing inbox 0 of 0, plane 1 of 1; connection: 1",
-                ]
-            );
+            traced.assert_lines(&[
+                "registry frame #1: ready (pairing 01010101); delivery: request waiter none, pairing inbox 0 of 0, plane 1 of 1; connection: 1",
+                "registry frame #1: ready (pairing 02020202); delivery: request waiter none, pairing inbox 0 of 0, plane 1 of 1; connection: 2",
+                "registry frame #2: ready (pairing 03030303); delivery: request waiter none, pairing inbox 0 of 0, plane 1 of 1; connection: 1",
+            ]);
         }
 
         /// Review 21: the dispatch line says where a frame went,
@@ -2877,8 +2905,14 @@ mod tests {
             // written. The other two are never read — full from here on.
             let first = ready(pairing);
             reader.send(std::slice::from_ref(&first)).await;
-            assert_eq!(inbox_drained.recv().await, Some(first.message.clone()));
-            assert_eq!(plane_drained.recv().await, Some(first.message));
+            assert!(
+                inbox_drained.recv().await == Some(first.message.clone()),
+                "the drained inbox took the first frame"
+            );
+            assert!(
+                plane_drained.recv().await == Some(first.message),
+                "the drained plane took the first frame"
+            );
 
             // One waiter whose requester still waits, one whose requester
             // is gone.
@@ -2895,26 +2929,35 @@ mod tests {
             // pair of subscribers only the one with room.
             let second = unavailable([0x11; 16], pairing);
             reader.send(std::slice::from_ref(&second)).await;
-            assert_eq!(queued_rx.await, Ok(second.message.clone()));
+            assert!(
+                queued_rx.await == Ok(second.message.clone()),
+                "the waiter that still waited took the error"
+            );
 
             // Room again in the drained two, then the same error answered
             // to a waiter that no longer exists.
-            assert_eq!(inbox_drained.recv().await, Some(second.message.clone()));
-            assert_eq!(plane_drained.recv().await, Some(second.message));
+            assert!(
+                inbox_drained.recv().await == Some(second.message.clone()),
+                "the drained inbox took the second frame"
+            );
+            assert!(
+                plane_drained.recv().await == Some(second.message),
+                "the drained plane took the second frame"
+            );
             let third = unavailable([0x12; 16], pairing);
             reader.send(std::slice::from_ref(&third)).await;
-            assert_eq!(inbox_drained.recv().await, Some(third.message));
+            assert!(
+                inbox_drained.recv().await == Some(third.message),
+                "the drained inbox took the third frame"
+            );
             reader.finish().await;
             drop((inbox_kept, plane_kept));
 
-            assert_eq!(
-                traced.lines(),
-                [
-                    "registry frame #1: ready (pairing 0b0b0b0b); delivery: request waiter none, pairing inbox 2 of 2, plane 2 of 2; connection: 1",
-                    "registry frame #2: pairing error 0x2101, correlation pairing 0b0b0b0b; delivery: request waiter queued, pairing inbox 1 of 2, plane 1 of 2; connection: 1",
-                    "registry frame #3: pairing error 0x2101, correlation pairing 0b0b0b0b; delivery: request waiter gone, pairing inbox 1 of 2, plane 1 of 2; connection: 1",
-                ]
-            );
+            traced.assert_lines(&[
+                "registry frame #1: ready (pairing 0b0b0b0b); delivery: request waiter none, pairing inbox 2 of 2, plane 2 of 2; connection: 1",
+                "registry frame #2: pairing error 0x2101, correlation pairing 0b0b0b0b; delivery: request waiter queued, pairing inbox 1 of 2, plane 1 of 2; connection: 1",
+                "registry frame #3: pairing error 0x2101, correlation pairing 0b0b0b0b; delivery: request waiter gone, pairing inbox 1 of 2, plane 1 of 2; connection: 1",
+            ]);
         }
 
         /// Review 21: the other way a request ends while it waits for its
@@ -2966,12 +3009,9 @@ mod tests {
             drop(never_written);
             assert!(
                 matches!(answer, Err(ClientError::ConnectionLost)),
-                "the request keeps its own error: {answer:?}"
+                "the request keeps its own error"
             );
-            assert_eq!(
-                traced.lines(),
-                ["request waiter dropped before an answer: Ping"]
-            );
+            traced.assert_lines(&["request waiter dropped before an answer: Ping"]);
         }
     }
 }

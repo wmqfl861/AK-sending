@@ -94,7 +94,7 @@ use ak_identity::pairing_txn::{
 };
 use ak_identity::peer_store::PeerBookStore;
 use ak_identity::{DeviceKeyPair, Fingerprint, PeerRecord};
-use ak_signal::client_v2::RevokedInvite;
+use ak_signal::client_v2::{PairStatus, RevokedInvite};
 use ak_signal::protocol_v2::message::CODE_CONFLICT;
 use ak_signal::protocol_v2::{AbortReason, CtrlMessage, PairProof as WireProof, PairingState};
 use ak_signal::server_v2::hello2;
@@ -102,7 +102,7 @@ use ak_store::{PairingJournal, PairingPhase, PendingPairing};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
-use crate::pairing::client::{now_unix_ms, RegistryClient};
+use crate::pairing::client::{error_class, now_unix_ms, RegistryClient};
 use crate::pairing::error::{ClientError, PairFlowError};
 
 /// Subdirectory of the identity dir holding the pairing journal.
@@ -1843,11 +1843,13 @@ struct Waiting {
 /// `REDEEM_EXHAUSTED` refusal is CODE-scoped — it names the code, not the
 /// losing pairing, and carries the all-zero request id — so it
 /// cannot be matched the way pairing-scoped errors are. It is attributed
-/// by asking the registry about OUR pairing: the server aborted the
-/// losing transaction when it refused the commit, so a pairing that no
-/// longer exists server-side was ours (fail promptly with the exhausted
-/// refusal instead of waiting out the commit deadline); a pairing that
-/// is still alive belongs to another flow and this one keeps waiting.
+/// by asking the registry about OUR pairing: a business error for an
+/// answer takes the refusal as this flow's (fail promptly with the
+/// exhausted refusal instead of waiting out the commit deadline); an
+/// answer naming a live transaction — or no answer at all — leaves it,
+/// and this one keeps waiting. What the registry's answer does not say —
+/// whether the transaction is gone, was never there, or could not be
+/// looked up — is not claimed (review 23).
 async fn wait_frame<T, F>(
     client: &RegistryClient,
     plane: &mut mpsc::Receiver<CtrlMessage>,
@@ -1899,19 +1901,25 @@ where
             }
             if *scope == ak_signal::protocol_v2::ErrorScope::Code
                 && *code == ak_signal::protocol_v2::message::REDEEM_EXHAUSTED
-                && code_scoped_refusal_is_ours(client, pairing_id).await
             {
-                // The frame names no pairing of its own; the status round
-                // trip just above placed it in this one.
+                // The frame names no pairing of its own: the one status
+                // round trip behind it says what became of it here (review
+                // 23 — the registry's answer as it was; see
+                // `code_scoped_refusal_is_ours`).
+                let status = code_scoped_refusal_is_ours(client, pairing_id).await;
                 pair_diag!(
-                    "code-scoped error frame taken: code 0x{code:04x}, our pairing gone server-side, \
-                     at {} ms on the clock; flow: {}, waiting for: {}, pairing {}",
+                    "code-scoped error frame {}: code 0x{code:04x}, the status query {}, at {} ms on the clock; \
+                     flow: {}, waiting for: {}, pairing {}",
+                    if status.taken() { "taken" } else { "not taken" },
+                    status.describe(),
                     now_unix_ms(),
                     waiting.flow,
                     waiting.frame,
                     id_prefix(&pairing_id)
                 );
-                return Err(PairFlowError::from_pair_code(*code));
+                if status.taken() {
+                    return Err(PairFlowError::from_pair_code(*code));
+                }
             }
         }
         if let Some(value) = extract(&frame) {
@@ -1920,18 +1928,75 @@ where
     }
 }
 
-/// Attribute one code-scoped `REDEEM_EXHAUSTED` refusal (R29-P2-01):
-/// `true` when OUR pairing no longer exists server-side (the server
-/// aborted it at the commit linearization point — the refusal was for
-/// us); `false` when the transaction is still alive (the refusal
-/// belonged to another flow of the same device) or the status round trip
-/// itself failed for transport reasons (then the ordinary wait — and its
-/// deadline — still bounds the flow).
-async fn code_scoped_refusal_is_ours(client: &RegistryClient, pairing_id: [u8; 16]) -> bool {
-    matches!(
-        client.pair_status_query(pairing_id).await,
-        Err(ClientError::Pair { .. })
-    )
+/// What the one status round trip behind a code-scoped `REDEEM_EXHAUSTED`
+/// refusal found (R29-P2-01; review 23). The registry answers a query
+/// about a transaction the device does not belong to, a query about no
+/// transaction at all and a failed lookup with one unified error, so an
+/// endpoint has no evidence to tell those apart: the answer is recorded as
+/// what it was, never as what it might mean.
+#[derive(Debug)]
+enum StatusAnswer {
+    /// The registry answered with a business error. Nothing is known about
+    /// the pairing, and the refusal is taken as this flow's — as before.
+    Refused {
+        scope: ak_signal::protocol_v2::ErrorScope,
+        code: u16,
+    },
+    /// The registry answered with the state of a transaction that stands
+    /// and that this device belongs to: the refusal was another flow's.
+    Standing(PairStatus),
+    /// The query did not come back: the connection is down, was lost while
+    /// the query waited, or never answered.
+    Unanswered(ClientError),
+}
+
+impl StatusAnswer {
+    /// Whether the refusal is this flow's. The rule of R29-P2-01, as it
+    /// was: a business error is; a standing pairing and a failed round trip
+    /// are not, and the flow waits on.
+    fn taken(&self) -> bool {
+        matches!(self, StatusAnswer::Refused { .. })
+    }
+
+    /// The category of the answer for the pairing trace. A business error
+    /// is its scope and code, a standing transaction its state, a failed
+    /// round trip the class of its failure — never the text of a protocol
+    /// message, which can carry more.
+    fn describe(&self) -> String {
+        match self {
+            StatusAnswer::Refused { scope, code } => {
+                format!("answered with {}", error_class(scope, *code))
+            }
+            StatusAnswer::Standing(status) => format!(
+                "answered: the pairing stands ({:?}, commit revision {})",
+                status.state, status.commit_revision
+            ),
+            StatusAnswer::Unanswered(error) => format!(
+                "failed: {}",
+                error_category(&PairFlowError::Client(error.clone()))
+            ),
+        }
+    }
+}
+
+/// Attribute one code-scoped `REDEEM_EXHAUSTED` refusal (R29-P2-01) with
+/// ONE status round trip about OUR pairing, and say what it found: the
+/// registry answered with a business error (the refusal is taken as this
+/// flow's, as it was before — fail promptly with the exhausted refusal
+/// instead of waiting out the commit deadline; what that error stands for
+/// is the registry's to know, see `StatusAnswer`), the transaction is
+/// still alive (the refusal belonged to another flow of the same device),
+/// or the status round trip itself failed for transport reasons (then the
+/// ordinary wait — and its deadline — still bounds the flow).
+async fn code_scoped_refusal_is_ours(
+    client: &RegistryClient,
+    pairing_id: [u8; 16],
+) -> StatusAnswer {
+    match client.pair_status_query(pairing_id).await {
+        Err(ClientError::Pair { scope, code, .. }) => StatusAnswer::Refused { scope, code },
+        Ok(status) => StatusAnswer::Standing(status),
+        Err(other) => StatusAnswer::Unanswered(other),
+    }
 }
 
 fn pairing_challenge_of(
@@ -2774,10 +2839,11 @@ mod tests {
     mod diag {
         use super::super::*;
         use super::{offered_redeem, orchestrator_on, registry, test_config};
-        use crate::pairing::client::{ClientConfig, RegistryClient};
-        use crate::pairing::diag_test::{self, Switch, Traced};
+        use crate::pairing::client::{ClientConfig, RegistryClient, STATUS_QUERIES};
+        use crate::pairing::diag_test::{self, Fault, Switch, Traced};
+        use ak_signal::client_v2::PairStatus;
         use ak_signal::protocol_v2::message::REDEEM_EXHAUSTED;
-        use ak_signal::protocol_v2::{CtrlFrame, ErrorScope, PAIR_UNAVAILABLE};
+        use ak_signal::protocol_v2::{CtrlFrame, ErrorScope, PairingState, PAIR_UNAVAILABLE};
 
         const LIMIT: Duration = Duration::from_secs(20);
 
@@ -2825,8 +2891,9 @@ mod tests {
         }
 
         /// Brings both flows of one one-shot task code to where [`Parked`]
-        /// says. `traced` is the trace the child captured: a pairing that
-        /// stops on its way to the commit says in it where.
+        /// says. `traced` is the trace the child captured: a run that does
+        /// not get there fails naming what it saw and how much it had
+        /// captured, never the lines (review 23).
         async fn parked_at_the_commit(
             registry: &registry::TestRegistry,
             entry: Entry,
@@ -2902,15 +2969,23 @@ mod tests {
                     && joiner.client().commit_parked_within(LIMIT).await
             })
             .await;
+            if parked != Ok(true) {
+                // The capture is not repeated (review 23): how much of it
+                // there was says whether the flows got as far as the
+                // commit.
+                traced.fail(
+                    "both sides parked the registry's PairCommit",
+                    format!("{parked:?}"),
+                );
+            }
             assert!(
-                parked == Ok(true),
-                "both sides parked the registry's PairCommit ({parked:?}); the trace so far:\n{}\n\
-                 what the registry and the clients said:\n{}",
-                traced.lines().join("\n"),
-                traced.others().join("\n")
+                owner.client().parked_commits() == [pairing_id],
+                "the owner parked this round's commit and no other"
             );
-            assert_eq!(owner.client().parked_commits(), vec![pairing_id]);
-            assert_eq!(joiner.client().parked_commits(), vec![pairing_id]);
+            assert!(
+                joiner.client().parked_commits() == [pairing_id],
+                "the joiner parked this round's commit and no other"
+            );
             assert!(
                 now_unix_ms() < deadline,
                 "fixture: both frames arrived before the deadline {deadline}"
@@ -3015,25 +3090,109 @@ mod tests {
 
         /// A closing line reads `{head}{elapsed}{middle}{now} ms on the clock{tail}`:
         /// both readings are whole milliseconds, nothing else stands between.
-        fn closing_line(line: &str, head: &str, middle: &str, tail: &str) {
+        /// A line that does not read so is not repeated (review 23): it may
+        /// be wrong by carrying a full pairing id, which is what a check of
+        /// these tests finds.
+        #[track_caller]
+        fn closing_line(traced: &Traced, line: &str, head: &str, middle: &str, tail: &str) {
+            let length = |text: &str| text.chars().count();
             let Some(rest) = line.strip_prefix(head) else {
-                panic!("the line does not start with {head:?}: {line}")
+                traced.fail(
+                    "closing line: head",
+                    format!(
+                        "the line does not start with its head (the line is {} characters, the head {})",
+                        length(line),
+                        length(head)
+                    ),
+                );
             };
             let Some(rest) = rest.strip_suffix(tail) else {
-                panic!("the line does not end with {tail:?}: {line}")
+                traced.fail(
+                    "closing line: tail",
+                    format!(
+                        "the line does not end with its tail (the line is {} characters, the tail {})",
+                        length(line),
+                        length(tail)
+                    ),
+                );
             };
             let Some((elapsed, now)) = rest.split_once(middle) else {
-                panic!("no {middle:?} in {line}")
+                traced.fail(
+                    "closing line: clock",
+                    format!(
+                        "no separator between the readings ({} characters between head and tail)",
+                        length(rest)
+                    ),
+                );
             };
             let Some(now) = now.strip_suffix(" ms on the clock") else {
-                panic!("no clock reading in {line}")
+                traced.fail(
+                    "closing line: clock",
+                    format!(
+                        "no clock reading before the tail ({} characters left)",
+                        length(now)
+                    ),
+                );
             };
             let milliseconds =
                 |text: &str| !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit());
-            assert!(
-                milliseconds(elapsed) && milliseconds(now),
-                "two millisecond readings, got {elapsed:?} and {now:?}: {line}"
-            );
+            if !(milliseconds(elapsed) && milliseconds(now)) {
+                traced.fail(
+                    "closing line: milliseconds",
+                    format!(
+                        "the two readings are not whole milliseconds (elapsed {} characters, clock {})",
+                        elapsed.chars().count(),
+                        now.chars().count()
+                    ),
+                );
+            }
+        }
+
+        /// A line of one clock reading reads `{head}{now} ms on the clock{tail}`:
+        /// the reading is whole milliseconds, nothing else stands between.
+        /// As with [`closing_line`], a line that does not read so is not
+        /// repeated.
+        #[track_caller]
+        fn clock_line(traced: &Traced, line: &str, head: &str, tail: &str) {
+            let length = |text: &str| text.chars().count();
+            let Some(rest) = line.strip_prefix(head) else {
+                traced.fail(
+                    "clock line: head",
+                    format!(
+                        "the line does not start with its head (the line is {} characters, the head {})",
+                        length(line),
+                        length(head)
+                    ),
+                );
+            };
+            let Some(rest) = rest.strip_suffix(tail) else {
+                traced.fail(
+                    "clock line: tail",
+                    format!(
+                        "the line does not end with its tail (the line is {} characters, the tail {})",
+                        length(line),
+                        length(tail)
+                    ),
+                );
+            };
+            let Some(now) = rest.strip_suffix(" ms on the clock") else {
+                traced.fail(
+                    "clock line: clock",
+                    format!(
+                        "no clock reading before the tail ({} characters between head and tail)",
+                        length(rest)
+                    ),
+                );
+            };
+            if now.is_empty() || !now.bytes().all(|byte| byte.is_ascii_digit()) {
+                traced.fail(
+                    "clock line: milliseconds",
+                    format!(
+                        "the reading is not a whole number of milliseconds ({} characters)",
+                        now.chars().count()
+                    ),
+                );
+            }
         }
 
         /// The joiner's one closing line: this failure after the commit,
@@ -3041,6 +3200,7 @@ mod tests {
         fn one_joiner_stop(traced: &Traced, category: &str, stage: &str, prefix: &str) {
             let stopped = traced.the_one("redeemer: flow stopped with");
             closing_line(
+                traced,
                 &stopped,
                 &format!("redeemer: flow stopped with `{category}` "),
                 " ms after it began, at ",
@@ -3049,13 +3209,51 @@ mod tests {
         }
 
         /// No line carries the full pairing id or the code a device typed.
+        /// A line that does is the leak and is not repeated (review 23): the
+        /// failure says which class was found and in how many lines.
+        #[track_caller]
         fn nothing_private(traced: &Traced, pairing_id: &[u8; 16], code: &str) {
-            for line in traced.lines() {
-                assert!(
-                    !line.contains(&hex(pairing_id)),
-                    "a full pairing id: {line}"
+            let full_id = hex(pairing_id);
+            let lines = traced.lines();
+            let with_id = lines.iter().filter(|line| line.contains(&full_id)).count();
+            let with_code = lines.iter().filter(|line| line.contains(code)).count();
+            if with_id == 0 && with_code == 0 {
+                return;
+            }
+            let mut violation = Vec::new();
+            if with_id > 0 {
+                violation.push(format!(
+                    "a full pairing id in {with_id} of {} lines",
+                    lines.len()
+                ));
+            }
+            if with_code > 0 {
+                violation.push(format!(
+                    "the invite code in {with_code} of {} lines",
+                    lines.len()
+                ));
+            }
+            traced.fail(
+                "nothing private",
+                format!("violation: {}", violation.join("; ")),
+            );
+        }
+
+        /// The journal of `dir` holds exactly one entry, this round's, at
+        /// `phase`. Which phase it holds is said; the entry, with its ids,
+        /// is not shown.
+        #[track_caller]
+        fn phase_of(traced: &Traced, dir: &Path, round: [u8; 16], phase: PairingPhase) {
+            let found = phases(dir);
+            let at = found
+                .iter()
+                .find(|(id, _)| *id == round)
+                .map(|(_, phase)| phase);
+            if found.len() != 1 || at != Some(&phase) {
+                traced.fail(
+                    "the journal",
+                    format!("{} entries, this round's at {:?}", found.len(), at),
                 );
-                assert!(!line.contains(code), "the invite code: {line}");
             }
         }
 
@@ -3099,10 +3297,7 @@ mod tests {
             assert_eq!(joiner.client().release_commits(), 1);
             joiner.client().inject(unavailable(pairing_id));
 
-            let error = redeeming
-                .await
-                .expect("the joiner task")
-                .expect_err("the joiner stops on this round's error");
+            let error = stopped(redeeming.await, "the joiner task");
             assert!(
                 matches!(error, PairFlowError::Unavailable { code } if code == PAIR_UNAVAILABLE),
                 "the original error comes back, got `{}`",
@@ -3111,17 +3306,15 @@ mod tests {
 
             // Taken by the flow, where it waited; then the one closing line.
             let taken = traced.the_one("pairing error frame taken");
-            assert!(
-                taken.starts_with(&format!(
+            traced.starts_with(
+                &taken,
+                &format!(
                     "pairing error frame taken: code 0x2101, correlation this round (pairing {prefix}), at "
-                )),
-                "{taken}"
+                ),
             );
-            assert!(
-                taken.ends_with(&format!(
-                    "; flow: redeemer, waiting for: PairReady, pairing {prefix}"
-                )),
-                "{taken}"
+            traced.ends_with(
+                &taken,
+                &format!("; flow: redeemer, waiting for: PairReady, pairing {prefix}"),
             );
             one_joiner_stop(
                 traced,
@@ -3144,19 +3337,18 @@ mod tests {
                 book.contains(&Fingerprint::from_public_key(&owner_key.public_key()).to_hex()),
                 "the owner's fingerprint is in the joiner's book"
             );
-            assert_eq!(
-                phases(joiner_dir.path()),
-                vec![(pairing_id, PairingPhase::Committed)]
+            phase_of(
+                traced,
+                joiner_dir.path(),
+                pairing_id,
+                PairingPhase::Committed,
             );
 
             // The owner is still parked on its commit. Closing its plane
             // ends its flow BEFORE the commit: one owner line, of the shape
             // without a stage — and the joiner's line is not written again.
             owner.client().close().await;
-            let owner_error = answering
-                .await
-                .expect("the owner task")
-                .expect_err("the owner's plane closed");
+            let owner_error = stopped(answering.await, "the owner task");
             assert!(
                 matches!(
                     owner_error,
@@ -3166,6 +3358,7 @@ mod tests {
                 error_category(&owner_error)
             );
             closing_line(
+                traced,
                 &traced.the_one("owner: flow stopped with"),
                 "owner: flow stopped with `connection lost while waiting for the reply` ",
                 " ms after the offer, at ",
@@ -3219,22 +3412,22 @@ mod tests {
             let taken = wait_for_the_commit(&client, &mut flow, pairing, 300).await;
             assert!(
                 matches!(taken, Ok(false)),
-                "the flow waited out its bound and took nothing: {taken:?}"
+                "the flow waited out its bound and took nothing"
             );
             assert!(
                 matches!(other.recv().await, Some(CtrlMessage::PairError { object_id, code, .. }) if object_id == pairing && code == PAIR_UNAVAILABLE),
                 "the other flow did take the error"
             );
-            assert_eq!(traced.lines().len(), 2, "{}", traced.lines().join("\n"));
+            assert_eq!(traced.lines().len(), 2, "two dispatch lines");
             assert_eq!(
                 traced.count("taken"),
                 0,
                 "queued to another flow is not taken by this one"
             );
-            assert_eq!(
-                traced.the_one("registry frame #1: pairing error 0x2101"),
+            traced.is_line(
+                &traced.the_one("registry frame #1: pairing error 0x2101"),
                 "registry frame #1: pairing error 0x2101, correlation pairing 21212121; \
-                 delivery: request waiter none, pairing inbox 0 of 0, plane 1 of 2; connection: 2"
+                 delivery: request waiter none, pairing inbox 0 of 0, plane 1 of 2; connection: 2",
             );
 
             // The control: room in the flow's own stream.
@@ -3251,17 +3444,17 @@ mod tests {
             drop(other);
             assert!(
                 matches!(taken, Err(PairFlowError::Unavailable { code }) if code == PAIR_UNAVAILABLE),
-                "now the flow takes the frame: {taken:?}"
+                "now the flow takes the frame"
             );
-            assert_eq!(
-                traced.the_one("registry frame #1: pairing error 0x2101, correlation pairing 21212121; delivery: request waiter none, pairing inbox 0 of 0, plane 2 of 2"),
+            traced.is_line(
+                &traced.the_one("registry frame #1: pairing error 0x2101, correlation pairing 21212121; delivery: request waiter none, pairing inbox 0 of 0, plane 2 of 2"),
                 "registry frame #1: pairing error 0x2101, correlation pairing 21212121; \
-                 delivery: request waiter none, pairing inbox 0 of 0, plane 2 of 2; connection: 1"
+                 delivery: request waiter none, pairing inbox 0 of 0, plane 2 of 2; connection: 1",
             );
             let taken_line = traced.the_one("pairing error frame taken");
-            assert!(
-                taken_line.ends_with("; flow: redeemer, waiting for: PairCommit, pairing 21212121"),
-                "{taken_line}"
+            traced.ends_with(
+                &taken_line,
+                "; flow: redeemer, waiting for: PairCommit, pairing 21212121",
             );
         }
 
@@ -3321,10 +3514,7 @@ mod tests {
             // reaches the flow.
             joiner.client().simulate_connection_loss().await;
             assert_eq!(joiner.client().release_commits(), 1);
-            let error = redeeming
-                .await
-                .expect("the joiner task")
-                .expect_err("the joiner cannot confirm its apply");
+            let error = stopped(redeeming.await, "the joiner task");
             assert!(
                 matches!(error, PairFlowError::Client(ClientError::Offline)),
                 "the original error comes back, got `{}`",
@@ -3340,9 +3530,11 @@ mod tests {
 
             let book = fs::read_to_string(joiner_dir.path().join(BOOK_NAME)).expect("the book");
             assert!(book.contains(&Fingerprint::from_public_key(&owner_key.public_key()).to_hex()));
-            assert_eq!(
-                phases(joiner_dir.path()),
-                vec![(pairing_id, PairingPhase::Committed)]
+            phase_of(
+                &traced,
+                joiner_dir.path(),
+                pairing_id,
+                PairingPhase::Committed,
             );
             nothing_private(&traced, &pairing_id, &code);
         }
@@ -3370,10 +3562,7 @@ mod tests {
 
             fs::create_dir(joiner_dir.path().join(BOOK_NAME)).expect("block the trust book");
             assert_eq!(joiner.client().release_commits(), 1);
-            let error = redeeming
-                .await
-                .expect("the joiner task")
-                .expect_err("the trust book cannot be written");
+            let error = stopped(redeeming.await, "the joiner task");
             assert!(
                 matches!(error, PairFlowError::Local(_)),
                 "the failure is the local one, got `{}`",
@@ -3381,10 +3570,11 @@ mod tests {
             );
             one_joiner_stop(&traced, "local pairing state error", "commit_peer", &prefix);
             assert_eq!(traced.count("flow stopped with"), 1);
-            assert_eq!(
-                phases(joiner_dir.path()),
-                vec![(pairing_id, PairingPhase::Pending)],
-                "the commit was never marked"
+            phase_of(
+                &traced,
+                joiner_dir.path(),
+                pairing_id,
+                PairingPhase::Pending,
             );
             assert!(!joiner_dir.path().join(BOOK_NAME).is_file());
             nothing_private(&traced, &pairing_id, &code);
@@ -3425,14 +3615,11 @@ mod tests {
             let entry = entry_of(joiner_dir.path(), &pairing_id);
             let pending = fs::read_to_string(&entry).expect("the joiner's pending entry");
             let stale = pending.replace("\nphase pending\n", "\nphase applied\n");
-            assert_ne!(stale, pending, "the entry was pending");
+            assert!(stale != pending, "the entry was pending");
             fs::write(&entry, &stale).expect("age the entry");
 
             assert_eq!(joiner.client().release_commits(), 1);
-            let error = redeeming
-                .await
-                .expect("the joiner task")
-                .expect_err("the stale entry refuses the mark");
+            let error = stopped(redeeming.await, "the joiner task");
             assert!(
                 matches!(&error, PairFlowError::Io(error) if error.kind() == io::ErrorKind::InvalidData),
                 "the journal's own refusal comes back"
@@ -3449,7 +3636,10 @@ mod tests {
             // not marked by this flow.
             let book = fs::read_to_string(joiner_dir.path().join(BOOK_NAME)).expect("the book");
             assert!(book.contains(&Fingerprint::from_public_key(&owner_key.public_key()).to_hex()));
-            assert_eq!(fs::read_to_string(&entry).expect("the entry"), stale);
+            assert!(
+                fs::read_to_string(&entry).expect("the entry") == stale,
+                "the entry is as aged, not marked by this flow"
+            );
             nothing_private(&traced, &pairing_id, &code);
         }
 
@@ -3499,14 +3689,11 @@ mod tests {
             // The owner finishes its half; the registry has both applies
             // and sends the real `PairReady`.
             assert_eq!(owner.client().release_commits(), 1);
-            answering
-                .await
-                .expect("the owner task")
-                .expect("the owner applies its side");
-            let error = redeeming
-                .await
-                .expect("the joiner task")
-                .expect_err("the joiner's local mark fails");
+            finished(
+                answering.await.expect("the owner task"),
+                "the owner applies its side",
+            );
+            let error = stopped(redeeming.await, "the joiner task");
             match &error {
                 PairFlowError::Io(error) => {
                     #[cfg(windows)]
@@ -3514,16 +3701,16 @@ mod tests {
                     #[cfg(not(windows))]
                     assert_eq!(error.kind(), io::ErrorKind::NotFound);
                 }
-                other => panic!("the journal's own failure comes back, got {other:?}"),
+                other => panic!(
+                    "the journal's own failure comes back, got `{}`",
+                    error_category(other)
+                ),
             }
 
             // Ready was received — on record under the joiner's flow, before
             // the stop — and it is the local mark that failed.
             let ready_line = traced.the_one("; flow: redeemer, pairing ");
-            assert!(
-                ready_line.starts_with("applied sent and ready received, "),
-                "{ready_line}"
-            );
+            traced.starts_with(&ready_line, "applied sent and ready received, ");
             assert!(traced.before(
                 "applied sent and ready received",
                 "redeemer: flow stopped with"
@@ -3543,19 +3730,19 @@ mod tests {
 
             let book = fs::read_to_string(joiner_dir.path().join(BOOK_NAME)).expect("the book");
             assert!(book.contains(&Fingerprint::from_public_key(&owner_key.public_key()).to_hex()));
-            let phases = phases(joiner_dir.path());
             #[cfg(windows)]
-            assert_eq!(
-                phases,
-                vec![(pairing_id, PairingPhase::Committed)],
-                "the committed entry is still what the journal holds"
+            phase_of(
+                &traced,
+                joiner_dir.path(),
+                pairing_id,
+                PairingPhase::Committed,
             );
             #[cfg(not(windows))]
             assert!(
-                phases
+                phases(joiner_dir.path())
                     .iter()
                     .all(|record| record.1 != PairingPhase::Applied),
-                "nothing says applied: {phases:?}"
+                "nothing says applied"
             );
             nothing_private(&traced, &pairing_id, &code);
         }
@@ -3590,34 +3777,29 @@ mod tests {
                 tokio::time::timeout(LIMIT, async { tokio::join!(answering, redeeming) })
                     .await
                     .expect("both flows finish");
-            owner_outcome
-                .expect("the owner task")
-                .expect("the owner applies its side");
-            joiner_outcome
-                .expect("the joiner task")
-                .expect("the joiner applies its side");
-
-            assert_eq!(
-                traced.count("flow stopped with"),
-                0,
-                "{}",
-                traced.lines().join("\n")
+            finished(
+                owner_outcome.expect("the owner task"),
+                "the owner applies its side",
             );
+            finished(
+                joiner_outcome.expect("the joiner task"),
+                "the joiner applies its side",
+            );
+
+            assert_eq!(traced.count("flow stopped with"), 0, "no stop line");
             assert_eq!(
                 traced.count("applied sent and ready received"),
                 2,
                 "one line per side"
             );
-            assert!(
-                traced
-                    .the_one("; flow: redeemer, pairing ")
-                    .ends_with(&format!("; flow: redeemer, pairing {prefix}")),
-                "{}",
-                traced.lines().join("\n")
+            traced.ends_with(
+                &traced.the_one("; flow: redeemer, pairing "),
+                &format!("; flow: redeemer, pairing {prefix}"),
             );
-            assert!(traced
-                .the_one("; flow: owner, pairing ")
-                .ends_with(&format!("; flow: owner, pairing {prefix}")));
+            traced.ends_with(
+                &traced.the_one("; flow: owner, pairing "),
+                &format!("; flow: owner, pairing {prefix}"),
+            );
             for dir in [owner_dir.path(), joiner_dir.path()] {
                 assert!(
                     phases(dir).contains(&(pairing_id, PairingPhase::Applied)),
@@ -3654,7 +3836,7 @@ mod tests {
             // A parse-valid code nobody registered: the registry answers
             // the unified failure at the deadline, naming no round.
             let ghost = InviteCode::generate().to_display();
-            let error = joiner.redeem(&ghost).await.expect_err("a ghost code fails");
+            let error = stopped(Ok(joiner.redeem(&ghost).await), "the ghost redeem");
             assert!(
                 matches!(error, PairFlowError::Unavailable { code } if code == PAIR_UNAVAILABLE),
                 "the original error comes back, got `{}`",
@@ -3683,6 +3865,7 @@ mod tests {
                 "the all-zero error keeps the round waited for: {taken}"
             );
             closing_line(
+                &traced,
                 &traced.the_one("redeemer: flow stopped with"),
                 "redeemer: flow stopped with `pairing target unavailable (0x2101)` ",
                 " ms after it began, at ",
@@ -3690,7 +3873,10 @@ mod tests {
             );
             assert_eq!(traced.count("flow stopped with"), 1);
             assert_eq!(traced.count("after the commit"), 0);
-            assert_eq!(phases(joiner_dir.path()), [], "nothing was journaled");
+            assert!(
+                phases(joiner_dir.path()).is_empty(),
+                "nothing was journaled"
+            );
             assert!(!joiner_dir.path().join(BOOK_NAME).exists());
             nothing_private(&traced, &[0; 16], &ghost);
         }
@@ -3738,17 +3924,13 @@ mod tests {
                 tokio::time::timeout(LIMIT, async { tokio::join!(answering, redeeming) })
                     .await
                     .expect("both flows end");
-            let owner_error = owner_outcome
-                .expect("the owner task")
-                .expect_err("the owner's book cannot be written");
+            let owner_error = stopped(owner_outcome, "the owner task");
             assert!(
                 matches!(owner_error, PairFlowError::Local(_)),
                 "the owner's own error, got `{}`",
                 error_category(&owner_error)
             );
-            let joiner_error = joiner_outcome
-                .expect("the joiner task")
-                .expect_err("no Ready ever comes");
+            let joiner_error = stopped(joiner_outcome, "the joiner task");
             assert!(
                 matches!(joiner_error, PairFlowError::Timeout),
                 "the joiner's own error, got `{}`",
@@ -3761,6 +3943,7 @@ mod tests {
                 "one line per flow, none twice"
             );
             closing_line(
+                &traced,
                 &traced.the_one("owner: flow stopped with"),
                 "owner: flow stopped with `local pairing state error` ",
                 " ms after the offer, at ",
@@ -3772,14 +3955,12 @@ mod tests {
                 "wait PairReady",
                 &prefix,
             );
-            assert_eq!(
-                phases(owner_dir.path()),
-                vec![(pairing_id, PairingPhase::Pending)],
-                "the owner never marked its commit"
-            );
-            assert_eq!(
-                phases(joiner_dir.path()),
-                vec![(pairing_id, PairingPhase::Committed)]
+            phase_of(&traced, owner_dir.path(), pairing_id, PairingPhase::Pending);
+            phase_of(
+                &traced,
+                joiner_dir.path(),
+                pairing_id,
+                PairingPhase::Committed,
             );
             let directory = owner_dir.path().file_name().expect("the directory's name");
             assert!(
@@ -3834,10 +4015,10 @@ mod tests {
                 test_config(),
             )
             .await;
-            first
-                .redeem_task(&invite.display, endpoint(7201))
-                .await
-                .expect("the single join pairs");
+            finished(
+                first.redeem_task(&invite.display, endpoint(7201)).await,
+                "the single join pairs",
+            );
 
             // The code's one redeem is spent: the registry refuses the
             // second one in the answer to `InviteRedeem` itself.
@@ -3850,26 +4031,26 @@ mod tests {
                 test_config(),
             )
             .await;
-            let refused = second
-                .redeem_task(&invite.display, endpoint(7202))
-                .await
-                .expect_err("the second join is refused");
+            let refused = stopped(
+                Ok(second.redeem_task(&invite.display, endpoint(7202)).await),
+                "the second join",
+            );
             assert!(
                 matches!(refused, PairFlowError::Rejected { code } | PairFlowError::Unavailable { code } if code == REDEEM_EXHAUSTED),
                 "the original error comes back, got `{}`",
                 error_category(&refused)
             );
 
-            let dispatched = "registry frame #1: code-scoped error 0x2109; delivery: request waiter queued, pairing inbox 0 of 0, plane 1 of 1; connection: 1";
-            assert_eq!(
-                traced.the_one("code-scoped error 0x2109; delivery: "),
-                dispatched
+            traced.is_line(
+                &traced.the_one("code-scoped error 0x2109; delivery: "),
+                "registry frame #1: code-scoped error 0x2109; delivery: request waiter queued, pairing inbox 0 of 0, plane 1 of 1; connection: 1",
             );
-            assert_eq!(
-                traced.the_one("request answer taken: "),
-                "request answer taken: InviteRedeem answered with code-scoped error 0x2109"
+            traced.is_line(
+                &traced.the_one("request answer taken: "),
+                "request answer taken: InviteRedeem answered with code-scoped error 0x2109",
             );
             closing_line(
+                &traced,
                 &traced.the_one("redeemer: flow stopped with"),
                 "redeemer: flow stopped with `pairing rejected: 0x2109` ",
                 " ms after it began, at ",
@@ -3880,10 +4061,734 @@ mod tests {
                 1,
                 "the first join and the owner paired"
             );
-            assert!(traced.before(dispatched, "request answer taken: "));
+            assert!(traced.before(
+                "registry frame #1: code-scoped error 0x2109; delivery: ",
+                "request answer taken: "
+            ));
             assert!(traced.before("request answer taken: ", "redeemer: flow stopped with"));
-            assert_eq!(phases(second_dir.path()), [], "nothing was journaled");
+            assert!(
+                phases(second_dir.path()).is_empty(),
+                "nothing was journaled"
+            );
             nothing_private(&traced, &[0; 16], &invite.display);
+        }
+
+        // ---- Review 23: the status round trip behind a code-scoped refusal ------
+        //
+        // A code-scoped `REDEEM_EXHAUSTED` names no round. Every flow that
+        // takes one off the plane asks the registry about its own round,
+        // once; the line said "our pairing gone server-side". The registry
+        // answers a query about a transaction the device does not belong
+        // to, a query about no transaction and a failed lookup with one
+        // unified error, so the endpoint has no evidence for that claim.
+        // The line records the answer as it was. Each test here goes
+        // through the real `wait_frame`, against the real registry wherever
+        // an answer is needed.
+
+        const STATUS_ANSWERED: &str = "pairing::orchestrator::tests::diag::a_code_scoped_refusal_is_taken_on_the_registry_s_answer_alone";
+        const STATUS_STANDING: &str = "pairing::orchestrator::tests::diag::a_code_scoped_refusal_is_left_to_a_pairing_that_stands";
+        const STATUS_UNSENT: &str = "pairing::orchestrator::tests::diag::a_code_scoped_refusal_is_left_when_the_status_query_cannot_be_sent";
+
+        /// A code-scoped `REDEEM_EXHAUSTED`, as the registry answers the
+        /// redeem of a spent one-shot code: the code's id is its object and
+        /// no round is named.
+        fn exhausted() -> CtrlMessage {
+            CtrlMessage::PairError {
+                request_id: [0x72; 16],
+                scope: ErrorScope::Code,
+                object_id: [0x51; 16],
+                code: REDEEM_EXHAUSTED,
+                retry_after_ms: 0,
+            }
+        }
+
+        /// Hand one frame to `client`'s real routing path as a reader
+        /// would, under a connection number the client never had: a test
+        /// stream that ended under the live connection's own number would
+        /// disconnect the client.
+        async fn deliver_as_a_reader(client: &RegistryClient, frame: CtrlMessage) {
+            client
+                .deliver_as_reader(client.epoch() + 1, vec![CtrlFrame::new(frame)])
+                .await;
+        }
+
+        /// A pairing transaction the registry holds, pending: Alice's
+        /// one-shot code is claimed, Bob's redeem is begun, and Alice is
+        /// offered it and answers nothing. Bob's flow waits for her
+        /// challenge for as long as the test holds this.
+        struct Pending {
+            /// Held so the owner's connection stays up.
+            _owner: PairingOrchestrator,
+            _owner_dir: tempfile::TempDir,
+            joiner: PairingOrchestrator,
+            _joiner_dir: tempfile::TempDir,
+            /// Still waiting for the owner's challenge.
+            redeeming: tokio::task::JoinHandle<Result<TaskRedeem, PairFlowError>>,
+            pairing_id: [u8; 16],
+            /// The code Bob typed.
+            code: String,
+        }
+
+        async fn pending_redeem(registry: &registry::TestRegistry) -> Pending {
+            let endpoint = |port: u16| {
+                ak_signal::protocol_v2::EndpointBlob(
+                    format!(r#"{{"addrs":["127.0.0.1:{port}"]}}"#).into_bytes(),
+                )
+            };
+            let owner_dir = tempfile::tempdir().unwrap();
+            let owner = orchestrator_on(
+                registry,
+                "alice",
+                &DeviceKeyPair::generate(),
+                owner_dir.path(),
+                test_config(),
+            )
+            .await;
+            let mut owner_plane = owner.client().subscribe_plane();
+            let invite = owner
+                .create_task_invite([0x52; 16], 0, endpoint(7300))
+                .await
+                .expect("claim the one-shot task code");
+            let joiner_dir = tempfile::tempdir().unwrap();
+            let joiner = orchestrator_on(
+                registry,
+                "bob",
+                &DeviceKeyPair::generate(),
+                joiner_dir.path(),
+                test_config(),
+            )
+            .await;
+            let code = invite.display.clone();
+            let mut redeeming = {
+                let joiner = joiner.clone();
+                tokio::spawn(async move { joiner.redeem_task(&code, endpoint(7301)).await })
+            };
+            let (_, _, pairing_id, _, _) =
+                offered_redeem(&mut owner_plane, &mut redeeming, LIMIT).await;
+            Pending {
+                _owner: owner,
+                _owner_dir: owner_dir,
+                joiner,
+                _joiner_dir: joiner_dir,
+                redeeming,
+                pairing_id,
+                code: invite.display,
+            }
+        }
+
+        /// What a flow that had to finish returned. A failure is named by
+        /// its class: a local-state message can name a path.
+        #[track_caller]
+        fn finished<T>(result: Result<T, PairFlowError>, what: &str) -> T {
+            match result {
+                Ok(value) => value,
+                Err(error) => panic!("{what}: the flow stopped with `{}`", error_category(&error)),
+            }
+        }
+
+        /// The failure of a flow that had to stop. A flow that finished is
+        /// named as that and no more: its success carries the whole
+        /// transcript, which is not repeated.
+        #[track_caller]
+        fn stopped<T>(
+            outcome: Result<Result<T, PairFlowError>, tokio::task::JoinError>,
+            what: &str,
+        ) -> PairFlowError {
+            match outcome {
+                Ok(Err(error)) => error,
+                Ok(Ok(_)) => panic!("{what}: the flow finished although it had to stop"),
+                Err(_) => panic!("{what}: the task did not end normally"),
+            }
+        }
+
+        /// Review 23: the registry answers a device that is no participant
+        /// of a transaction that stands, and a device asking about a round
+        /// no transaction has, with one unified error. A flow that takes a
+        /// code-scoped refusal on that answer stops with the refusal, and
+        /// its line names the answer — the scope and the code — and nothing
+        /// about what the answer might mean.
+        ///
+        /// Goes red when the line claims again what the answer may mean
+        /// (`our pairing gone server-side`); when the inbound frame's code,
+        /// the answer's scope and code, the flow, the frame waited for or
+        /// the round's prefix is not in the line; when the answer is not
+        /// the one on record at the request's take; or when one frame costs
+        /// other than one query.
+        #[tokio::test]
+        async fn a_code_scoped_refusal_is_taken_on_the_registry_s_answer_alone() {
+            let Some(traced) = diag_test::traced_process(STATUS_ANSWERED, Switch::On) else {
+                return;
+            };
+            let registry = registry::spawn().await;
+            let pending = pending_redeem(&registry).await;
+
+            // The transaction stands: its own redeemer is answered its state.
+            let status = pending
+                .joiner
+                .client()
+                .pair_status_query(pending.pairing_id)
+                .await;
+            assert!(
+                matches!(
+                    status,
+                    Ok(PairStatus {
+                        state: PairingState::Pending,
+                        ..
+                    })
+                ),
+                "the redeemer is answered the state of its own round"
+            );
+
+            // A third device waits for that round as if the refusal were
+            // for it …
+            let outsider_dir = tempfile::tempdir().unwrap();
+            let outsider = orchestrator_on(
+                &registry,
+                "carol",
+                &DeviceKeyPair::generate(),
+                outsider_dir.path(),
+                test_config(),
+            )
+            .await;
+            let asked = STATUS_QUERIES.load(Ordering::Relaxed);
+            let mut flow = outsider.client().subscribe_plane();
+            deliver_as_a_reader(outsider.client(), exhausted()).await;
+            let of_standing =
+                wait_for_the_commit(outsider.client(), &mut flow, pending.pairing_id, 5_000).await;
+            drop(flow);
+            // … and then for a round no transaction has.
+            let absent = random_id16();
+            let mut flow = outsider.client().subscribe_plane();
+            deliver_as_a_reader(outsider.client(), exhausted()).await;
+            let of_absent = wait_for_the_commit(outsider.client(), &mut flow, absent, 5_000).await;
+            for taken in [of_standing, of_absent] {
+                assert!(
+                    matches!(taken, Err(PairFlowError::Rejected { code }) if code == REDEEM_EXHAUSTED),
+                    "the refusal is this flow's, with the code of its frame"
+                );
+            }
+
+            // One query per frame, each answered with the unified error —
+            // on record at the take of the request as well.
+            assert_eq!(
+                STATUS_QUERIES.load(Ordering::Relaxed),
+                asked + 2,
+                "one status query per frame"
+            );
+            let answered =
+                "request answer taken: PairStatusQuery answered with pairing error 0x2101";
+            assert_eq!(traced.count(answered), 2, "one answer per query");
+            for round in [pending.pairing_id, absent] {
+                assert_eq!(
+                    traced.count(&format!(
+                        "{answered}, correlation pairing {}",
+                        id_prefix(&round)
+                    )),
+                    1,
+                    "the answer names the round that was asked about"
+                );
+            }
+
+            // No line says what the answer means: the registry gives it to
+            // a query about a transaction that stands, about none, and
+            // after a failed lookup alike.
+            assert!(
+                traced.count("gone server-side") == 0,
+                "no line claims a pairing is gone server-side"
+            );
+            let taken = traced.lines_with("code-scoped error frame taken: ");
+            assert_eq!(taken.len(), 2, "one line per frame");
+            for (line, round) in taken.iter().zip([pending.pairing_id, absent]) {
+                clock_line(
+                    &traced,
+                    line,
+                    "code-scoped error frame taken: code 0x2109, the status query answered with \
+                     pairing error 0x2101, at ",
+                    &format!(
+                        "; flow: redeemer, waiting for: PairCommit, pairing {}",
+                        id_prefix(&round)
+                    ),
+                );
+            }
+            assert_eq!(
+                traced.count("code-scoped error frame not taken: "),
+                0,
+                "nothing was left to the flow"
+            );
+            // Arrival, answer, take — in that order, the three lines of the
+            // one refusal.
+            assert!(traced.before(
+                "registry frame #1: code-scoped error 0x2109; delivery: ",
+                answered
+            ));
+            assert!(traced.before(answered, "code-scoped error frame taken: "));
+            nothing_private(&traced, &pending.pairing_id, &pending.code);
+            nothing_private(&traced, &absent, &pending.code);
+        }
+
+        /// Review 23: the registry answers a participant with the state of
+        /// its transaction. The refusal was another flow's: the flow keeps
+        /// waiting, and its line says the query was answered and what stood.
+        ///
+        /// Goes red when the refusal is taken as this flow's, when the line
+        /// is missing or names another answer, flow, frame or round, or
+        /// when the flow does not end on its plane closing.
+        #[tokio::test]
+        async fn a_code_scoped_refusal_is_left_to_a_pairing_that_stands() {
+            let Some(traced) = diag_test::traced_process(STATUS_STANDING, Switch::On) else {
+                return;
+            };
+            let registry = registry::spawn().await;
+            let Pending {
+                joiner,
+                redeeming,
+                pairing_id,
+                code,
+                ..
+            } = pending_redeem(&registry).await;
+            let asked = STATUS_QUERIES.load(Ordering::Relaxed);
+
+            // The frame reaches the joiner's client while its own flow
+            // waits for the owner's challenge.
+            deliver_as_a_reader(joiner.client(), exhausted()).await;
+            wait_until("the joiner asked the registry about the refusal", || {
+                STATUS_QUERIES.load(Ordering::Relaxed) == asked + 1
+            })
+            .await;
+            wait_until("the line of the refusal left to its own flow", || {
+                // Its arrival under its reader, and the line of the flow.
+                traced.count("code-scoped error") == 2
+            })
+            .await;
+            assert!(
+                !redeeming.is_finished(),
+                "the flow waits on for its challenge"
+            );
+            assert_eq!(
+                STATUS_QUERIES.load(Ordering::Relaxed),
+                asked + 1,
+                "one status query"
+            );
+            clock_line(
+                &traced,
+                &traced.the_one("code-scoped error frame not taken: "),
+                "code-scoped error frame not taken: code 0x2109, the status query answered: the \
+                 pairing stands (Pending, commit revision 0), at ",
+                &format!(
+                    "; flow: redeemer, waiting for: PairChallenge, pairing {}",
+                    id_prefix(&pairing_id)
+                ),
+            );
+            assert_eq!(
+                traced.count("code-scoped error frame taken: "),
+                0,
+                "the refusal is not taken"
+            );
+
+            // What ends the flow is its plane closing, not the refusal.
+            joiner.client().close().await;
+            let error = stopped(redeeming.await, "the joiner task");
+            assert!(
+                matches!(error, PairFlowError::Client(ClientError::ConnectionLost)),
+                "the original error comes back, got `{}`",
+                error_category(&error)
+            );
+            assert_eq!(
+                traced.count("code-scoped error frame not taken: "),
+                1,
+                "one line, not one more"
+            );
+            nothing_private(&traced, &pairing_id, &code);
+        }
+
+        /// Review 23: a status query that cannot reach the registry has a
+        /// category of its own. The flow keeps waiting as before.
+        ///
+        /// Goes red when the refusal is taken without an answer, or when
+        /// the line names the answer a success or a business error would
+        /// get, or another flow, frame or round.
+        #[tokio::test]
+        async fn a_code_scoped_refusal_is_left_when_the_status_query_cannot_be_sent() {
+            let Some(traced) = diag_test::traced_process(STATUS_UNSENT, Switch::On) else {
+                return;
+            };
+            let round = [0x53; 16];
+            // Never connected: the query is not sent.
+            let client = RegistryClient::offline(ClientConfig::default());
+            let mut flow = client.subscribe_plane();
+            let asked = STATUS_QUERIES.load(Ordering::Relaxed);
+            deliver_as_a_reader(&client, exhausted()).await;
+            let taken = wait_for_the_commit(&client, &mut flow, round, 300).await;
+            assert!(
+                matches!(taken, Ok(false)),
+                "the flow waited its bound out and took nothing"
+            );
+            assert_eq!(
+                STATUS_QUERIES.load(Ordering::Relaxed),
+                asked + 1,
+                "one status query"
+            );
+            clock_line(
+                &traced,
+                &traced.the_one("code-scoped error frame not taken: "),
+                "code-scoped error frame not taken: code 0x2109, the status query failed: control \
+                 connection is down, at ",
+                "; flow: redeemer, waiting for: PairCommit, pairing 53535353",
+            );
+            assert_eq!(
+                traced.count("code-scoped error frame taken: "),
+                0,
+                "the refusal is not taken"
+            );
+            assert!(traced.before(
+                "registry frame #1: code-scoped error 0x2109",
+                "code-scoped error frame not taken: "
+            ));
+        }
+
+        /// Review 23: each status answer has one category of its own in the
+        /// trace — a business error its scope and code, a standing
+        /// transaction its state, a failed round trip the class of its
+        /// failure. The text of a protocol message is not a category: it can
+        /// carry more than a class.
+        ///
+        /// Goes red when a category changes, when a failed round trip or a
+        /// standing pairing is named like an answer that takes the refusal
+        /// (or the other way round), or when a protocol message's own text
+        /// reaches the line.
+        #[test]
+        fn a_status_answer_is_named_by_its_class_and_never_by_its_text() {
+            use ak_signal::protocol_v2::message::{RESOURCE_LIMIT, STORAGE_UNAVAILABLE};
+            let standing = PairStatus {
+                request_id: [1; 16],
+                pairing_id: [2; 16],
+                state: PairingState::Committed,
+                commit_revision: 7,
+                deadline_ms: 0,
+            };
+            for (answer, taken, said) in [
+                (
+                    StatusAnswer::Refused {
+                        scope: ErrorScope::Pairing,
+                        code: PAIR_UNAVAILABLE,
+                    },
+                    true,
+                    "answered with pairing error 0x2101",
+                ),
+                (
+                    StatusAnswer::Refused {
+                        scope: ErrorScope::Pairing,
+                        code: RESOURCE_LIMIT,
+                    },
+                    true,
+                    "answered with pairing error 0x2103",
+                ),
+                (
+                    StatusAnswer::Refused {
+                        scope: ErrorScope::Code,
+                        code: REDEEM_EXHAUSTED,
+                    },
+                    true,
+                    "answered with code-scoped error 0x2109",
+                ),
+                (
+                    StatusAnswer::Refused {
+                        scope: ErrorScope::Request,
+                        code: STORAGE_UNAVAILABLE,
+                    },
+                    true,
+                    "answered with error 0x2108 (Request-scoped)",
+                ),
+                (
+                    StatusAnswer::Standing(standing),
+                    false,
+                    "answered: the pairing stands (Committed, commit revision 7)",
+                ),
+                (
+                    StatusAnswer::Unanswered(ClientError::Offline),
+                    false,
+                    "failed: control connection is down",
+                ),
+                (
+                    StatusAnswer::Unanswered(ClientError::ConnectionLost),
+                    false,
+                    "failed: connection lost while waiting for the reply",
+                ),
+                (
+                    StatusAnswer::Unanswered(ClientError::Timeout { attempts: 3 }),
+                    false,
+                    "failed: no reply after 3 attempts",
+                ),
+                (
+                    StatusAnswer::Unanswered(ClientError::Protocol(
+                        "a message that could carry a path or an id".into(),
+                    )),
+                    false,
+                    "failed: protocol violation",
+                ),
+            ] {
+                assert!(answer.taken() == taken, "taken on a business error alone");
+                assert!(answer.describe() == said, "the category of the answer");
+            }
+        }
+
+        // ---- Review 23: what a failing check prints ----------------------------
+        //
+        // `nothing_private` put the offending line into its panic,
+        // `closing_line` the line it checked, the child's panic hook every
+        // line captured after it, and the parent both pipes of the child.
+        // The retained output of mutation build M10 carried a full
+        // synthetic pairing id: a test's failure channel, not a product
+        // run. So a check fails on purpose in a child of its own, over a
+        // captured line that carries a full pairing id, a valid code and
+        // the marker of an ordinary log line, and the outer process reads
+        // what that printed — the child's two pipes, and the parent's own
+        // last panic, read from a process standing in as the parent.
+
+        const LEAK_TEST: &str =
+            "pairing::orchestrator::tests::diag::a_failing_check_does_not_repeat_what_it_captured";
+
+        /// A round no registry ever handed out, as a mutated or a buggy
+        /// line would carry it: in full.
+        const PLANTED_ROUND: [u8; 16] = [0xEC; 16];
+
+        /// The marker of an ordinary log line. No product writes it, so
+        /// finding it means a captured line was repeated.
+        const ORDINARY: &str = "an ordinary line of the leak test (marker 5d3e9f)";
+
+        /// A valid synthetic task code, built from a fixed secret and
+        /// registered nowhere: as a buggy line would carry it, in full.
+        fn planted_code() -> String {
+            InviteCode::from_secret([0xC0; 20]).to_display()
+        }
+
+        /// Two lines as a mutated trace would write them: the first names
+        /// the round in full where a prefix belongs, the second the code.
+        fn planted_lines() -> [String; 2] {
+            [
+                format!(
+                    "redeemer: flow stopped with `pairing target unavailable (0x2101)` 1 ms after \
+                     it began, at 2 ms on the clock; after the commit, last stage started: wait \
+                     PairReady, pairing {}",
+                    hex(&PLANTED_ROUND)
+                ),
+                format!(
+                    "redeemer: redeem acknowledged, 0 ms from the deadline; the code {}",
+                    planted_code()
+                ),
+            ]
+        }
+
+        /// `text` says `needle`. Otherwise this test fails with the stage
+        /// and how long the text is — never the text, which may carry the
+        /// leak.
+        fn says(text: &str, needle: &str, stage: &str) {
+            if !text.contains(needle) {
+                panic!(
+                    "test `{LEAK_TEST}`: stage {stage}: the output does not say what it must \
+                     (it is {} characters long)",
+                    text.chars().count()
+                );
+            }
+        }
+
+        /// `text` carries none of the needles. Otherwise this test fails
+        /// with the stage, the class of what was found and how often —
+        /// never the text.
+        fn sealed(text: &str, stage: &str, needles: &[(&'static str, &str)]) {
+            let found = diag_test::occurrences(text, needles);
+            if !found.is_empty() {
+                let found: Vec<String> = found
+                    .iter()
+                    .map(|(class, count)| format!("violation `{class}`: {count}"))
+                    .collect();
+                panic!("test `{LEAK_TEST}`: stage {stage}: {}", found.join("; "));
+            }
+        }
+
+        /// The child of the leak test: writes what a mutated trace would,
+        /// then fails the check its parent named — a real check of these
+        /// tests, given something to trip on.
+        fn failing_child() -> ! {
+            let Some(traced) = diag_test::traced_process(LEAK_TEST, Switch::On) else {
+                panic!("a child is handed the lines it captures")
+            };
+            for line in planted_lines() {
+                log::info!(target: "ak_pair_diag", "{line}");
+            }
+            log::info!("{ORDINARY}");
+            let captured = traced.lines();
+            assert!(
+                captured.len() == 2 && traced.others().len() == 1,
+                "the planted lines are captured: {} trace lines, {} other info lines",
+                captured.len(),
+                traced.others().len()
+            );
+            match diag_test::fault() {
+                Fault::ClosingLine => closing_line(
+                    &traced,
+                    &captured[0],
+                    "redeemer: flow stopped with `pairing target unavailable (0x2101)` ",
+                    " ms after it began, at ",
+                    &format!(
+                        "; after the commit, last stage started: wait PairReady, pairing {}",
+                        id_prefix(&PLANTED_ROUND)
+                    ),
+                ),
+                Fault::NothingPrivate => {
+                    nothing_private(&traced, &PLANTED_ROUND, &planted_code());
+                }
+                Fault::TheOne => {
+                    traced.the_one("no trace line contains this");
+                }
+                Fault::Before => {
+                    assert!(
+                        traced.before("no trace line contains this", "redeemer: flow stopped with")
+                    );
+                }
+                Fault::Lines => traced.assert_lines(&["one line that was never written"]),
+                Fault::LineStart => {
+                    assert!(traced.starts_with(&captured[0], "owner: flow stopped with"));
+                }
+            }
+            panic!("the check did not fail under its fault");
+        }
+
+        /// What the failure of each check must still say: the check, and
+        /// the reason.
+        fn said_of(fault: Fault) -> (&'static str, &'static str) {
+            match fault {
+                Fault::ClosingLine => ("closing line", "does not end with its tail"),
+                Fault::NothingPrivate => ("nothing private", "a full pairing id"),
+                Fault::TheOne => ("exactly one line", "0 of 2 trace lines"),
+                Fault::Before => ("order", "no trace line contains the needle"),
+                Fault::Lines => ("lines", "2 lines were written, 1 expected"),
+                Fault::LineStart => ("line start", "does not start as expected"),
+            }
+        }
+
+        /// Review 23: the failure channel of a check. Each of six checks
+        /// fails on purpose in an independent child, over a captured line
+        /// that carries a full synthetic pairing id, a valid synthetic
+        /// task code and an ordinary log line's marker. In the child's
+        /// stdout and stderr, and in the last panic of the parent, all
+        /// three appear zero times — while the failure is still told: the
+        /// non-zero exit, the check, the reason, and what was captured.
+        ///
+        /// Goes red when any of the three reaches one of those outputs (a
+        /// check, the child's panic hook or the parent repeats a captured
+        /// line), or when a failing child no longer says which check
+        /// failed, why, and how much it had captured. Its own message says
+        /// the stage, the class and the count, not the output.
+        #[test]
+        fn a_failing_check_does_not_repeat_what_it_captured() {
+            if std::env::var_os(diag_test::CHILD_VAR).is_some() {
+                failing_child();
+            }
+            if std::env::var_os(diag_test::PARENT_VAR).is_some() {
+                // The parent's place: the real path. It fails here when the
+                // child fails; it comes back only when the child passed.
+                let _ = diag_test::traced_process(LEAK_TEST, Switch::On);
+                panic!("the child passed under a fault; it was to fail");
+            }
+
+            let code = planted_code();
+            let round_hex = hex(&PLANTED_ROUND);
+            let round_debug = format!("{PLANTED_ROUND:?}");
+            let needles: [(&'static str, &str); 4] = [
+                ("a full pairing id", round_hex.as_str()),
+                ("a full pairing id", round_debug.as_str()),
+                ("a valid task code", code.as_str()),
+                ("an ordinary log marker", ORDINARY),
+            ];
+            // The scan is not blind: a text built here and never printed is
+            // found once per form.
+            let control = format!("{round_hex} {round_debug} {code} {ORDINARY}");
+            let found = diag_test::occurrences(&control, &needles);
+            assert!(
+                found
+                    == [
+                        ("a full pairing id", 2),
+                        ("a valid task code", 1),
+                        ("an ordinary log marker", 1)
+                    ],
+                "the scan of a text that carries all three: {found:?}"
+            );
+
+            for fault in Fault::ALL {
+                let named = fault.name();
+                let (check, reason) = said_of(fault);
+                let stage = format!("fault `{named}`");
+
+                // The child on its own.
+                let child = diag_test::child_command(LEAK_TEST, Switch::On)
+                    .env(diag_test::FAULT_VAR, named)
+                    .output()
+                    .expect("start the failing child");
+                // The test once more, in the parent's place: its last
+                // panic is read from its pipes.
+                let parent = diag_test::test_command(LEAK_TEST)
+                    .env(diag_test::PARENT_VAR, "1")
+                    .env(diag_test::FAULT_VAR, named)
+                    .env_remove(diag_test::CHILD_VAR)
+                    .output()
+                    .expect("start the parent");
+                let child_pipes = [
+                    String::from_utf8_lossy(&child.stdout).into_owned(),
+                    String::from_utf8_lossy(&child.stderr).into_owned(),
+                ];
+                let parent_pipes = [
+                    String::from_utf8_lossy(&parent.stdout).into_owned(),
+                    String::from_utf8_lossy(&parent.stderr).into_owned(),
+                ];
+                for (what, text) in [
+                    ("the child's stdout", &child_pipes[0]),
+                    ("the child's stderr", &child_pipes[1]),
+                    ("the parent's stdout", &parent_pipes[0]),
+                    ("the parent's stderr", &parent_pipes[1]),
+                ] {
+                    sealed(text, &format!("{stage}, {what}"), &needles);
+                }
+
+                // … and the failure is still told.
+                let child_said = child_pipes.concat();
+                let parent_said = parent_pipes.concat();
+                assert!(
+                    !child.status.success() && !parent.status.success(),
+                    "{stage}: both ended on a failure"
+                );
+                says(
+                    &child_said,
+                    "test result: FAILED. 0 passed; 1 failed",
+                    &format!("{stage}: the child's own summary"),
+                );
+                says(
+                    &child_said,
+                    &format!("check `{check}"),
+                    &format!("{stage}: the check that failed"),
+                );
+                says(&child_said, reason, &format!("{stage}: the reason"));
+                says(
+                    &child_said,
+                    "captured so far: 2 pairing trace lines, 1 other info line",
+                    &format!("{stage}: what the child had captured"),
+                );
+                says(
+                    &parent_said,
+                    "the child run under `on` did not pass",
+                    &format!("{stage}: the parent names the child run"),
+                );
+                says(
+                    &parent_said,
+                    "exit code: 101",
+                    &format!("{stage}: the parent names the child's exit"),
+                );
+                says(
+                    &parent_said,
+                    "0 passed, 1 failed",
+                    &format!("{stage}: the parent names the child's tally"),
+                );
+            }
         }
     }
 }

@@ -121,8 +121,133 @@ pub(crate) mod diag_test {
         On,
     }
 
+    impl Switch {
+        /// The name a child is started under.
+        fn name(self) -> &'static str {
+            match self {
+                Switch::Off => "off",
+                Switch::LevelOff => "level-off",
+                Switch::On => "on",
+            }
+        }
+    }
+
+    /// Names the child run of a test; the value says under which switch.
+    pub(crate) const CHILD_VAR: &str = "AK_SESSION_PAIR_DIAG_CHILD";
+
+    /// Which check a child fails on purpose (review 23: the leak test of
+    /// the failure channel). Set by the parent of that child.
+    pub(crate) const FAULT_VAR: &str = "AK_SESSION_PAIR_DIAG_FAULT";
+
+    /// Names the process that is to stand in as the parent of a child
+    /// failing on purpose: the leak test, run once more in the parent's
+    /// place, so that what it prints at the end is read from a pipe.
+    pub(crate) const PARENT_VAR: &str = "AK_SESSION_PAIR_DIAG_PARENT";
+
+    /// The checks a child fails on purpose, one per run. Each is a real
+    /// check of a diag test, given something to trip on: a captured line
+    /// that carries a full pairing id and a code.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum Fault {
+        /// `closing_line`: the line does not end with its tail.
+        ClosingLine,
+        /// `nothing_private`: a line carries a full pairing id and the code.
+        NothingPrivate,
+        /// `Traced::the_one`: no line contains the needle.
+        TheOne,
+        /// `Traced::before`: no line contains the first needle.
+        Before,
+        /// `Traced::assert_lines`: the lines are not the expected ones.
+        Lines,
+        /// `Traced::starts_with`: the line does not start as expected.
+        LineStart,
+    }
+
+    impl Fault {
+        /// Every check, in the order the leak test runs them.
+        pub(crate) const ALL: [Fault; 6] = [
+            Fault::ClosingLine,
+            Fault::NothingPrivate,
+            Fault::TheOne,
+            Fault::Before,
+            Fault::Lines,
+            Fault::LineStart,
+        ];
+
+        /// The name under [`FAULT_VAR`].
+        pub(crate) fn name(self) -> &'static str {
+            match self {
+                Fault::ClosingLine => "closing-line",
+                Fault::NothingPrivate => "nothing-private",
+                Fault::TheOne => "the-one",
+                Fault::Before => "before",
+                Fault::Lines => "lines",
+                Fault::LineStart => "line-start",
+            }
+        }
+    }
+
+    /// The check this child fails on purpose, as its parent named it.
+    pub(crate) fn fault() -> Fault {
+        let named = std::env::var(FAULT_VAR).expect("the parent names the check to fail");
+        Fault::ALL
+            .into_iter()
+            .find(|fault| fault.name() == named)
+            .expect("the parent names a check there is")
+    }
+
+    /// This test executable, set to run `test` alone with its output not
+    /// held back, in a child of this process.
+    pub(crate) fn test_command(test: &str) -> std::process::Command {
+        let mut command =
+            std::process::Command::new(std::env::current_exe().expect("this test executable"));
+        command.args(["--exact", test, "--nocapture", "--test-threads=1"]);
+        command
+    }
+
+    /// [`test_command`] under `switch`: what the parent of a traced child
+    /// starts. The leak test starts the same child itself, to read its two
+    /// pipes.
+    pub(crate) fn child_command(test: &str, switch: Switch) -> std::process::Command {
+        let mut command = test_command(test);
+        command.env(CHILD_VAR, switch.name());
+        match switch {
+            Switch::Off => {
+                command.env_remove("AK_PAIR_DIAG");
+            }
+            _ => {
+                command.env("AK_PAIR_DIAG", "1");
+            }
+        }
+        command
+    }
+
+    /// How often each needle of `text` occurs, per class of needle. Only
+    /// the counts come back, never the text: the leak test scans outputs
+    /// that may carry exactly what must not be repeated.
+    pub(crate) fn occurrences(
+        text: &str,
+        needles: &[(&'static str, &str)],
+    ) -> Vec<(&'static str, usize)> {
+        let mut found: Vec<(&'static str, usize)> = Vec::new();
+        for (class, needle) in needles {
+            let count = text.matches(needle).count();
+            if count == 0 {
+                continue;
+            }
+            match found.iter_mut().find(|(seen, _)| seen == class) {
+                Some(total) => total.1 += count,
+                None => found.push((class, count)),
+            }
+        }
+        found
+    }
+
     /// The switch a child process runs under, and the lines it captured.
     pub(crate) struct Traced {
+        /// The test this process runs: a failure names it and nothing of
+        /// what was captured (review 23).
+        test: &'static str,
         pub(crate) switch: Switch,
         lines: Arc<StdMutex<Vec<String>>>,
         others: Arc<StdMutex<Vec<String>>>,
@@ -135,7 +260,7 @@ pub(crate) mod diag_test {
         }
 
         /// What the registry and the clients themselves said at `info`, in
-        /// order: when a pairing stops on its way, their decision is here.
+        /// order.
         pub(crate) fn others(&self) -> Vec<String> {
             self.others.lock().expect("captured lines lock").clone()
         }
@@ -148,40 +273,152 @@ pub(crate) mod diag_test {
                 .count()
         }
 
-        /// The one line that contains `text` (panics unless exactly one).
-        pub(crate) fn the_one(&self, text: &str) -> String {
-            let found: Vec<String> = self
-                .lines()
+        /// The lines that contain `text`, in order.
+        pub(crate) fn lines_with(&self, text: &str) -> Vec<String> {
+            self.lines()
                 .into_iter()
                 .filter(|line| line.contains(text))
-                .collect();
-            assert!(
-                found.len() == 1,
-                "expected exactly one line with {text:?}, found {}:\n{}",
-                found.len(),
-                self.lines().join("\n")
-            );
+                .collect()
+        }
+
+        /// The one line that contains `text` (fails unless exactly one).
+        /// The needle is a literal of the test, so it may be named.
+        pub(crate) fn the_one(&self, text: &'static str) -> String {
+            let found = self.lines_with(text);
+            if found.len() != 1 {
+                self.fail(
+                    "exactly one line",
+                    format!(
+                        "{} of {} trace lines contain the needle `{text}`",
+                        found.len(),
+                        self.lines().len()
+                    ),
+                );
+            }
             found[0].clone()
         }
 
         /// Whether a line containing `first` comes before a line containing
         /// `second`.
-        pub(crate) fn before(&self, first: &str, second: &str) -> bool {
+        pub(crate) fn before(&self, first: &'static str, second: &'static str) -> bool {
             let lines = self.lines();
-            let at = |text: &str| {
-                lines
-                    .iter()
-                    .position(|line| line.contains(text))
-                    .unwrap_or_else(|| {
-                        panic!("no line with {text:?}; lines:\n{}", lines.join("\n"))
-                    })
-            };
-            at(first) < at(second)
+            let at = |text: &'static str| lines.iter().position(|line| line.contains(text));
+            match (at(first), at(second)) {
+                (Some(first), Some(second)) => first < second,
+                (None, _) => self.fail(
+                    "order",
+                    format!(
+                        "no trace line contains the needle `{first}` (of {} lines)",
+                        lines.len()
+                    ),
+                ),
+                (_, None) => self.fail(
+                    "order",
+                    format!(
+                        "no trace line contains the needle `{second}` (of {} lines)",
+                        lines.len()
+                    ),
+                ),
+            }
+        }
+
+        /// The lines are exactly `expected`, in order. A difference is
+        /// placed by its number and its length, not shown.
+        pub(crate) fn assert_lines(&self, expected: &[&str]) {
+            let lines = self.lines();
+            if lines.len() != expected.len() {
+                self.fail(
+                    "lines",
+                    format!(
+                        "{} lines were written, {} expected",
+                        lines.len(),
+                        expected.len()
+                    ),
+                );
+            }
+            for (index, (line, expected)) in lines.iter().zip(expected).enumerate() {
+                if line.as_str() != *expected {
+                    self.fail(
+                        "lines",
+                        format!(
+                            "line {} is not the expected one (the line is {} characters, the expected {})",
+                            index + 1,
+                            line.chars().count(),
+                            expected.chars().count()
+                        ),
+                    );
+                }
+            }
+        }
+
+        /// `line` is exactly `expected`. A difference is placed by its
+        /// position, not shown.
+        pub(crate) fn is_line(&self, line: &str, expected: &str) {
+            if line != expected {
+                let same = line
+                    .chars()
+                    .zip(expected.chars())
+                    .take_while(|(got, want)| got == want)
+                    .count();
+                self.fail(
+                    "the expected line",
+                    format!(
+                        "the line differs from the expected one at character {} (the line is {} characters, the expected {})",
+                        same + 1,
+                        line.chars().count(),
+                        expected.chars().count()
+                    ),
+                );
+            }
+        }
+
+        /// Whether `line` starts with `start`.
+        pub(crate) fn starts_with(&self, line: &str, start: &str) -> bool {
+            if !line.starts_with(start) {
+                self.fail(
+                    "line start",
+                    format!(
+                        "the line does not start as expected (the line is {} characters, the expected start {})",
+                        line.chars().count(),
+                        start.chars().count()
+                    ),
+                );
+            }
+            true
+        }
+
+        /// Whether `line` ends with `end`.
+        pub(crate) fn ends_with(&self, line: &str, end: &str) -> bool {
+            if !line.ends_with(end) {
+                self.fail(
+                    "line end",
+                    format!(
+                        "the line does not end as expected (the line is {} characters, the expected end {})",
+                        line.chars().count(),
+                        end.chars().count()
+                    ),
+                );
+            }
+            true
+        }
+
+        /// Fail this test at `check`, with the reason and with how much
+        /// was captured — and nothing of what was captured (review 23): a
+        /// line can carry a full pairing id or a code, which is what the
+        /// failing check may have found. A failure is told by the test,
+        /// the check, the reason and the counts.
+        #[track_caller]
+        pub(crate) fn fail(&self, check: &str, reason: impl std::fmt::Display) -> ! {
+            let counted =
+                |kept: &StdMutex<Vec<String>>| kept.lock().expect("captured lines lock").len();
+            panic!(
+                "test `{}`: check `{check}` failed: {reason}; captured: {} pairing trace lines, {} other info lines",
+                self.test,
+                counted(&self.lines),
+                counted(&self.others)
+            );
         }
     }
-
-    /// Names the child run of a test and the switch it was started under.
-    const CHILD_VAR: &str = "AK_SESSION_PAIR_DIAG_CHILD";
 
     /// Keeps what it is shown: the lines of `ak_pair_diag` apart from what
     /// every other target says at `info` (the registry server's decisions,
@@ -216,6 +453,26 @@ pub(crate) mod diag_test {
         fn flush(&self) {}
     }
 
+    /// `N passed, M failed` of the last summary line a test executable
+    /// wrote (`test result: …`), from either pipe; `None` when it wrote
+    /// none. The numbers of the line come back, not the line: the pipes
+    /// of a child are not repeated.
+    fn tally(stdout: &str, stderr: &str) -> Option<(usize, usize)> {
+        let line = stdout
+            .lines()
+            .chain(stderr.lines())
+            .rfind(|line| line.starts_with("test result: "))?;
+        let words: Vec<&str> = line.split_whitespace().collect();
+        let before = |word: &str| {
+            words
+                .iter()
+                .position(|found| *found == word)
+                .and_then(|at| at.checked_sub(1))
+                .and_then(|at| words[at].parse::<usize>().ok())
+        };
+        Some((before("passed;")?, before("failed;")?))
+    }
+
     /// In the parent (no child variable): run this very test again in a
     /// child process under `switch` and require that exactly that one test
     /// passed there; `None`. In the child: install the logger of `switch`
@@ -223,33 +480,36 @@ pub(crate) mod diag_test {
     ///
     /// A wrong `test` name cannot pass by running nothing: the child's own
     /// summary must say `1 passed`.
-    pub(crate) fn traced_process(test: &str, switch: Switch) -> Option<Traced> {
-        let name = match switch {
-            Switch::Off => "off",
-            Switch::LevelOff => "level-off",
-            Switch::On => "on",
-        };
+    pub(crate) fn traced_process(test: &'static str, switch: Switch) -> Option<Traced> {
+        let name = switch.name();
         let Some(child) = std::env::var_os(CHILD_VAR) else {
-            let mut command =
-                std::process::Command::new(std::env::current_exe().expect("this test executable"));
-            command.args(["--exact", test, "--nocapture", "--test-threads=1"]);
-            command.env(CHILD_VAR, name);
-            match switch {
-                Switch::Off => {
-                    command.env_remove("AK_PAIR_DIAG");
-                }
-                _ => {
-                    command.env("AK_PAIR_DIAG", "1");
-                }
-            }
-            let output = command.output().expect("start the child test process");
+            let output = child_command(test, switch)
+                .output()
+                .expect("start the child test process");
             let stdout = String::from_utf8_lossy(&output.stdout);
             let stderr = String::from_utf8_lossy(&output.stderr);
-            assert!(
-                output.status.success() && stdout.contains("1 passed"),
-                "the child run of `{test}` under `{name}` did not pass ({})\n--- child stdout ---\n{stdout}\n--- child stderr ---\n{stderr}",
-                output.status
-            );
+            if !(output.status.success() && stdout.contains("1 passed")) {
+                // Review 23: neither pipe is repeated. What a child printed
+                // on a failure is what its checks captured — a line can
+                // carry a full pairing id or a code — so the parent says
+                // how the run ended and what the child counted, no more.
+                let said = match tally(&stdout, &stderr) {
+                    Some((passed, failed)) => format!("{passed} passed, {failed} failed"),
+                    None => "nothing: no test result line".to_string(),
+                };
+                // The same words on every platform; a status spells its
+                // code differently.
+                let ended = match output.status.code() {
+                    Some(code) => format!("exit code: {code}"),
+                    None => format!("{}", output.status),
+                };
+                panic!(
+                    "test `{test}`: the child run under `{name}` did not pass ({ended}); its own summary says {said}; \
+                     its output ({} lines of stdout, {} lines of stderr) is not repeated here",
+                    stdout.lines().count(),
+                    stderr.lines().count()
+                );
+            }
             return None;
         };
         assert_eq!(
@@ -259,21 +519,24 @@ pub(crate) mod diag_test {
         );
         let lines = Arc::new(StdMutex::new(Vec::new()));
         let others = Arc::new(StdMutex::new(Vec::new()));
-        // Whatever fails in this process fails with its evidence: after the
-        // panic message, what the registry and the clients said. A pairing
-        // that stops on its way shows the registry's decision right there
-        // (it refuses a signature by disconnecting, or by answering
-        // nothing), which the assertion alone does not.
+        // Whatever fails in this process says after the panic message how
+        // much it had captured, and no more (review 23): the captured
+        // lines are not repeated — a failing check may have found one
+        // that carries a full pairing id or a code, and what the registry
+        // and the clients said is logged text as well. The counts show a
+        // reader that the capture was not empty.
         let (trace, said) = (Arc::clone(&lines), Arc::clone(&others));
         let previous = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
             previous(info);
-            let show = |kept: &StdMutex<Vec<String>>, what: &str| {
-                let kept = kept.lock().expect("captured lines lock").join("\n");
-                eprintln!("--- {what} ---\n{kept}");
-            };
-            show(&trace, "the pairing trace so far");
-            show(&said, "what the registry and the clients said at info");
+            let counted =
+                |kept: &StdMutex<Vec<String>>| kept.lock().expect("captured lines lock").len();
+            eprintln!(
+                "--- the child run of `{test}` under `{name}` failed here; captured so far: {} pairing trace lines, \
+                 {} other info lines; neither is repeated after a failure ---",
+                counted(&trace),
+                counted(&said)
+            );
         }));
         log::set_boxed_logger(Box::new(Capturing {
             lines: Arc::clone(&lines),
@@ -285,6 +548,7 @@ pub(crate) mod diag_test {
         // so that case is refused by the target alone.
         log::set_max_level(log::LevelFilter::Info);
         Some(Traced {
+            test,
             switch,
             lines,
             others,
@@ -294,7 +558,7 @@ pub(crate) mod diag_test {
     /// [`traced_process`] for each position of the switch in turn. In the
     /// parent it runs the three children and returns `None`; in a child it
     /// returns that child's switch and lines.
-    pub(crate) fn every_switch(test: &str) -> Option<Traced> {
+    pub(crate) fn every_switch(test: &'static str) -> Option<Traced> {
         let child = std::env::var_os(CHILD_VAR);
         if child.is_none() {
             for switch in [Switch::Off, Switch::LevelOff, Switch::On] {

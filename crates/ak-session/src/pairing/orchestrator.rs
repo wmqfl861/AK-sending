@@ -4592,18 +4592,17 @@ mod tests {
             }
         }
 
-        /// `text` carries none of the needles. Otherwise this test fails
-        /// with the stage, the class of what was found and how often —
-        /// never the text.
-        fn sealed(text: &str, stage: &str, needles: &[(&'static str, &str)]) {
+        /// What `text` carries of the needles — the classes and how often,
+        /// never the text itself — or `None` when it carries none.
+        fn carried(text: &str, needles: &[(&'static str, &str)]) -> Option<String> {
             let found = diag_test::occurrences(text, needles);
-            if !found.is_empty() {
-                let found: Vec<String> = found
+            (!found.is_empty()).then(|| {
+                found
                     .iter()
                     .map(|(class, count)| format!("violation `{class}`: {count}"))
-                    .collect();
-                panic!("test `{LEAK_TEST}`: stage {stage}: {}", found.join("; "));
-            }
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            })
         }
 
         /// The child of the leak test: writes what a mutated trace would,
@@ -4797,13 +4796,23 @@ mod tests {
                     String::from_utf8_lossy(&parent.stdout).into_owned(),
                     String::from_utf8_lossy(&parent.stderr).into_owned(),
                 ];
+                // Every pipe is read, and all that was found is said at
+                // once: the parent's two first, so that a parent which
+                // repeats what the child printed is named beside the
+                // child's own leak, not instead of it.
+                let mut leaks = Vec::new();
                 for (what, text) in [
-                    ("the child's stdout", &child_pipes[0]),
-                    ("the child's stderr", &child_pipes[1]),
                     ("the parent's stdout", &parent_pipes[0]),
                     ("the parent's stderr", &parent_pipes[1]),
+                    ("the child's stdout", &child_pipes[0]),
+                    ("the child's stderr", &child_pipes[1]),
                 ] {
-                    sealed(text, &format!("{stage}, {what}"), &needles);
+                    if let Some(found) = carried(text, &needles) {
+                        leaks.push(format!("{stage}, {what}: {found}"));
+                    }
+                }
+                if !leaks.is_empty() {
+                    panic!("test `{LEAK_TEST}`: {}", leaks.join(" | "));
                 }
 
                 // … and the failure is still told.

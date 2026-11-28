@@ -653,11 +653,15 @@ fn the_udp_failure_report_hides_secrets_and_keeps_the_cause() {
     };
     let text = panic_text(|| {
         assert_punch_arrived(
+            &PunchWatched {
+                end: WatchEnd::Deadline,
+                exit: Some(joiner_exit),
+                deadline_ms: since_origin_ms() + 30_000,
+            },
             &PunchWatch::default(),
             53421,
             317,
             since_origin_ms() + 30_000,
-            Some(&joiner_exit),
             64169,
             "receiver",
             &chain,
@@ -789,12 +793,17 @@ fn the_wait_and_punch_exits_show_none_of_the_review_22_secrets() {
         );
     });
     let punched = panic_text(|| {
+        let deadline_ms = since_origin_ms() + 30_000;
         assert_punch_arrived(
+            &PunchWatched {
+                end: WatchEnd::Deadline,
+                exit: None,
+                deadline_ms,
+            },
             &PunchWatch::default(),
             41,
             0,
-            since_origin_ms() + 30_000,
-            None,
+            deadline_ms,
             41,
             "receiver",
             &chain,
@@ -853,12 +862,17 @@ fn a_failing_child_process_prints_none_of_the_review_22_secrets() {
         eprintln!(
             "{}",
             panic_text(|| {
+                let deadline_ms = since_origin_ms() + 30_000;
                 assert_punch_arrived(
+                    &PunchWatched {
+                        end: WatchEnd::Deadline,
+                        exit: None,
+                        deadline_ms,
+                    },
                     &PunchWatch::default(),
                     41,
                     0,
-                    since_origin_ms() + 30_000,
-                    None,
+                    deadline_ms,
                     41,
                     "receiver",
                     &chain,
@@ -1922,30 +1936,32 @@ fn assert_observed_head_is_fake_or_real(
 }
 
 /// Test 1's assertion that the receiver's punch arrived inside its budget,
-/// as a function: its failure text comes from [`punch_failure`].
+/// as a function: its failure text comes from [`punch_failure`]. `watched`
+/// is what the watching ended with, `watch` what it saw; `deadline_ms` is
+/// the deadline it was given, 30 s after the sender's STUN line.
 #[allow(clippy::too_many_arguments)] // what the failure text names
 fn assert_punch_arrived(
+    watched: &PunchWatched,
     watch: &PunchWatch,
     quic_port: u16,
     watching_from_ms: u128,
     deadline_ms: u128,
-    joiner_exit: Option<&JoinerExit>,
     watched_port: u16,
     receiver: &str,
     chain: &[(&str, &LineLog)],
 ) {
     assert!(
-        watch.matched(),
+        watched.end == WatchEnd::Matched && watch.matched(),
         "{}",
         punch_failure(
+            watched,
             watch,
             quic_port,
             watching_from_ms,
             deadline_ms,
-            joiner_exit,
             watched_port,
             receiver,
-            chain
+            chain,
         )
     );
 }
@@ -1955,13 +1971,31 @@ fn since_origin(origin: u128, at_ms: Option<u128>) -> String {
     at_ms.map_or("?".to_string(), |at| at.saturating_sub(origin).to_string())
 }
 
+/// How the watching ended, where that is a reason: a socket that could
+/// not be switched, a datagram that is not what the socket is for, a read
+/// that failed.
+fn how_it_ended(end: &WatchEnd) -> String {
+    match end {
+        WatchEnd::Matched | WatchEnd::Deadline => String::new(),
+        WatchEnd::BadPacket => {
+            "; the reading stopped on a datagram that is not what this socket is for".to_string()
+        }
+        WatchEnd::Source { kind, os } => format!(
+            "; the watched socket could not be switched to non-blocking reads \
+             (set phase; error kind {kind:?}{os}): no datagram was read",
+            os = os.map_or(String::new(), |code| format!(", os error {code}"))
+        ),
+        WatchEnd::ReadError => "; a read of the watched socket failed".to_string(),
+    }
+}
+
 #[allow(clippy::too_many_arguments)] // what the failure text names
 fn punch_failure(
+    watched: &PunchWatched,
     watch: &PunchWatch,
     quic_port: u16,
     watching_from_ms: u128,
     deadline_ms: u128,
-    joiner_exit: Option<&JoinerExit>,
     watched_port: u16,
     receiver: &str,
     chain: &[(&str, &LineLog)],
@@ -1979,7 +2013,9 @@ fn punch_failure(
         Watched::Running => "still running".to_string(),
         Watched::Unwatched(_) => "unknown".to_string(),
     };
-    let joiner = joiner_exit
+    let joiner = watched
+        .exit
+        .as_ref()
         .map(|exit| {
             format!(
                 "{} at +{} ms",
@@ -1988,16 +2024,28 @@ fn punch_failure(
             )
         })
         .unwrap_or_else(|| "not seen while watching".to_string());
+    // The deadline the watching worked with, and where it came from: the
+    // joiner's exit may have brought it nearer than the 30 s.
+    let deadline = watched.deadline_ms.saturating_sub(frozen.origin);
+    let deadline_from = if watched.deadline_ms < deadline_ms {
+        let given = deadline_ms.saturating_sub(frozen.origin);
+        format!(
+            "the punch grace after the joiner's exit, nearer than the +{given} ms that is 30 s \
+             after the sender's STUN line"
+        )
+    } else {
+        "30 s after the sender's STUN line".to_string()
+    };
     format!(
-        "the receiver's punch must arrive from its bound QUIC port {quic_port} before +{} ms \
-         (watching from +{watching_from_ms} ms): probe-shaped packets seen {} \
+        "the receiver's punch must arrive from its bound QUIC port {quic_port} before +{deadline} ms \
+         ({deadline_from}; watching from +{watching_from_ms} ms){}: probe-shaped packets seen {} \
          ({} from other source ports), the first from any source at +{} ms, \
          the first from the QUIC port at +{} ms, the last at +{} ms{}; \
          {} read(s) found nothing queued, {} interrupted, \
          {} datagram(s) that were not a probe packet, read error {:?}; \
          joiner exit status {joiner}; receiver punch loop start line seen: {}, \
          receiver {receiver_exit}; receiver punch loop: {}{}",
-        deadline_ms.saturating_sub(frozen.origin),
+        how_it_ended(&watched.end),
         watch.probes,
         watch.other_source_probes,
         since_origin(frozen.origin, watch.first_probe_ms),
@@ -2298,7 +2346,7 @@ fn receiver_punch_reaches_the_sender_advertised_reflexive_port() {
         let deadline_ms = since_origin_ms() + 30_000;
         let mut watch = PunchWatch::default();
         let joiner = &mut || sender.exit_status().map(|status| status.to_string());
-        let (ended, joiner_exit) = watch_punch(
+        let watched = watch_punch(
             &mut punch_target,
             quic_port,
             deadline_ms,
@@ -2306,13 +2354,15 @@ fn receiver_punch_reaches_the_sender_advertised_reflexive_port() {
             joiner,
             &mut watch,
         );
-        if ended != WatchEnd::Matched {
+        if watched.end != WatchEnd::Matched {
+            // Every other way it ended fails the test — a socket that could
+            // not be switched included; the report says which.
             assert_punch_arrived(
+                &watched,
                 &watch,
                 quic_port,
                 watching_from_ms,
                 deadline_ms,
-                joiner_exit.as_ref(),
                 punch_addr.port(),
                 "receiver",
                 &chain,
@@ -2518,8 +2568,12 @@ enum WatchEnd {
     /// The deadline passed: 30 s after the sender's STUN line, or the
     /// punch grace after the joiner's exit, whichever came first.
     Deadline,
-    /// The socket could not be switched to non-blocking reads.
-    Source(String),
+    /// The socket could not be switched to non-blocking reads: the error's
+    /// kind and OS code. Nothing was read then.
+    Source {
+        kind: std::io::ErrorKind,
+        os: Option<i32>,
+    },
     /// A read failed for a reason other than "nothing queued".
     ReadError,
 }
@@ -2530,15 +2584,28 @@ struct JoinerExit {
     status: String,
 }
 
+/// How the watching of the socket ended, with what the report of a failure
+/// needs.
+struct PunchWatched {
+    end: WatchEnd,
+    exit: Option<JoinerExit>,
+    /// The deadline the watching worked with: the one given, or the punch
+    /// grace after the joiner's exit, whichever came first.
+    deadline_ms: u128,
+}
+
 /// Read the watched socket until a probe-shaped packet from `quic_port`
 /// arrives, a datagram is not what the socket is for, a read fails, or the
 /// deadline passes — `deadline_ms`, shortened to `grace_ms` after the
 /// joiner's exit (`joiner_exit`, asked before every read) is first seen.
-/// The socket is switched to non-blocking reads once, and that is checked.
-/// Before every read the remaining budget is checked, so a packet that is
-/// only read at or after the deadline is never a hit; a match, a bad
-/// datagram or a hard read error ends the reading at once (plan of
-/// 2026-11-28, section C).
+/// The socket is switched to non-blocking reads once, and that is checked:
+/// when it fails, nothing is read and the end says so with the error's
+/// kind and OS code. Before every read the remaining budget is checked, so
+/// a packet that is only read at or after the deadline is never a hit; a
+/// match, a bad datagram or a hard read error ends the reading at once.
+/// After a read that found nothing, what is left is taken after the read —
+/// a read takes time too — and nothing is waited once nothing is left
+/// (plan of 2026-11-28, section C; review 22).
 fn watch_punch(
     source: &mut impl DatagramSource,
     quic_port: u16,
@@ -2546,9 +2613,16 @@ fn watch_punch(
     grace_ms: u128,
     joiner_exit: &mut dyn FnMut() -> Option<String>,
     watch: &mut PunchWatch,
-) -> (WatchEnd, Option<JoinerExit>) {
+) -> PunchWatched {
     if let Err(error) = source.set_nonblocking(true) {
-        return (WatchEnd::Source(error.to_string()), None);
+        return PunchWatched {
+            end: WatchEnd::Source {
+                kind: error.kind(),
+                os: error.raw_os_error(),
+            },
+            exit: None,
+            deadline_ms,
+        };
     }
     let mut deadline_ms = deadline_ms;
     let mut exit: Option<JoinerExit> = None;
@@ -2556,7 +2630,11 @@ fn watch_punch(
     loop {
         let now = source.now_ms();
         if now >= deadline_ms {
-            return (WatchEnd::Deadline, exit);
+            return PunchWatched {
+                end: WatchEnd::Deadline,
+                exit,
+                deadline_ms,
+            };
         }
         if exit.is_none() {
             if let Some(status) = joiner_exit() {
@@ -2568,27 +2646,25 @@ fn watch_punch(
                 exit = Some(JoinerExit { at_ms: now, status });
             }
         }
-        match source.recv_from(&mut buffer) {
+        let ended = match source.recv_from(&mut buffer) {
             Ok((len, from)) => {
                 let at_ms = source.now_ms();
-                if watch.saw(&buffer[..len], from, quic_port, at_ms) {
-                    if let Some(at) = watch.first_match_ms {
-                        if at >= deadline_ms {
-                            // Read only after the deadline: not a hit.
-                            watch.first_match_ms = None;
-                            watch.late_match_ms = Some(at);
-                            return (WatchEnd::Deadline, exit);
-                        }
-                    }
-                    let ended = if watch.matched() {
-                        WatchEnd::Matched
-                    } else {
-                        WatchEnd::BadPacket
-                    };
-                    return (ended, exit);
+                if !watch.saw(&buffer[..len], from, quic_port, at_ms) {
+                    None
+                } else if watch.first_match_ms.is_some_and(|at| at >= deadline_ms) {
+                    // Read only after the deadline: not a hit.
+                    watch.late_match_ms = watch.first_match_ms.take();
+                    Some(WatchEnd::Deadline)
+                } else if watch.matched() {
+                    Some(WatchEnd::Matched)
+                } else {
+                    Some(WatchEnd::BadPacket)
                 }
             }
-            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => watch.interrupted += 1,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {
+                watch.interrupted += 1;
+                None
+            }
             Err(error)
                 if matches!(
                     error.kind(),
@@ -2596,13 +2672,22 @@ fn watch_punch(
                 ) =>
             {
                 watch.empty_reads += 1;
-                let left = std::time::Duration::from_millis((deadline_ms - now) as u64);
-                source.wait_a_little(PUNCH_POLL.min(left));
+                // The read took time: what is left is taken after it.
+                let left = deadline_ms.saturating_sub(source.now_ms());
+                source.wait_a_little(PUNCH_POLL.min(std::time::Duration::from_millis(left as u64)));
+                None
             }
             Err(error) => {
-                watch.read_error = Some(error.to_string());
-                return (WatchEnd::ReadError, exit);
+                watch.read_error = Some(redact(&error.to_string()));
+                Some(WatchEnd::ReadError)
             }
+        };
+        if let Some(end) = ended {
+            return PunchWatched {
+                end,
+                exit,
+                deadline_ms,
+            };
         }
     }
 }
@@ -2662,7 +2747,10 @@ impl PunchRecord {
     }
 }
 
-/// The part of the receiver's end line after `selected [` and before `];`.
+/// The part of the receiver's end line after `selected [` and before `];`,
+/// read strictly: the whole list, every entry a well-formed target, the
+/// ports compared as numbers. Anything else decides nothing (plan of
+/// 2026-11-28, round 23, section C; review 22).
 fn punch_loop_record(receiver_err: &str, watched_port: u16) -> PunchRecord {
     const HEAD: &str = "[pair-diag] receiver punch loop ended: ";
     let Some(said) = receiver_err
@@ -2672,59 +2760,95 @@ fn punch_loop_record(receiver_err: &str, watched_port: u16) -> PunchRecord {
     else {
         return PunchRecord::NoEndLine;
     };
-    let selected = said
-        .split("selected [")
-        .nth(1)
-        .and_then(|rest| rest.split("];").next())
-        .unwrap_or_default();
+    let undecided = |why: String| PunchRecord::Undecided(why);
+    let Some(after) = said.split("selected [").nth(1) else {
+        return undecided("the end line names no `selected [` list".to_string());
+    };
+    // The list must be whole: its end delimiter is there.
+    let Some((selected, _)) = after.split_once("];") else {
+        return undecided(
+            "the end line is cut off inside the selected list, so its evidence is not whole"
+                .to_string(),
+        );
+    };
     let entries: Vec<&str> = selected
         .split(", ")
         .filter(|entry| !entry.is_empty())
         .collect();
-    let watched_port = watched_port.to_string();
-    let watched: Vec<&str> = entries
+    if entries.is_empty() {
+        return PunchRecord::NotSelected;
+    }
+    // Every entry is `port@tick/packets`: a decimal u16 and two decimal
+    // u32, written with digits only. A bad one beside the watched target
+    // makes the whole list undecidable.
+    let parsed: Vec<Option<(u16, u32, u32)>> = entries
         .iter()
-        .copied()
-        .filter(|entry| entry.split('@').next() == Some(watched_port.as_str()))
+        .map(|entry| parse_punch_entry(entry))
+        .collect();
+    let malformed = parsed.iter().filter(|entry| entry.is_none()).count();
+    if malformed > 0 {
+        return undecided(format!(
+            "{malformed} of the {} selected target(s) [{selected}] is not a well-formed \
+             target (port@tick/packets)",
+            entries.len()
+        ));
+    }
+    let ports: Vec<u16> = parsed
+        .iter()
+        .map(|entry| entry.expect("well-formed").0)
+        .collect();
+    let watched: Vec<usize> = ports
+        .iter()
+        .enumerate()
+        .filter(|(_, port)| **port == watched_port)
+        .map(|(index, _)| index)
         .collect();
     if watched.is_empty() {
         return PunchRecord::NotSelected;
     }
     if watched.len() > 1 {
-        return PunchRecord::Undecided(format!(
+        return undecided(format!(
             "the watched port is the port of {} of the {} selected target(s) \
              [{selected}], so one target cannot be named",
             watched.len(),
             entries.len()
         ));
     }
-    let entry = watched[0];
-    let undecided = |why: &str| {
-        PunchRecord::Undecided(format!("the watched port is selected [{entry}], but {why}"))
-    };
-    let Some((tick, packets)) = entry
-        .split_once('@')
-        .and_then(|(_, counts)| counts.split_once('/'))
-    else {
-        return undecided("a count is missing");
-    };
-    let (Ok(tick), Ok(packets)) = (tick.parse::<u32>(), packets.parse::<u32>()) else {
-        return undecided("a count is not a number or is out of range");
-    };
+    let index = watched[0];
+    let entry = entries[index];
+    let (_, tick, packets) = parsed[index].expect("well-formed");
     match (tick, packets) {
         (0, 0) => PunchRecord::NeverSent,
         (tick, packets) if tick > 0 && packets > 0 => PunchRecord::Sent {
-            index: entries
-                .iter()
-                .position(|other| *other == entry)
-                .unwrap_or(0)
-                + 1,
+            index: index + 1,
             of: entries.len(),
             tick,
             packets,
         },
-        _ => undecided("one count is zero and the other is not"),
+        _ => undecided(format!(
+            "the watched port is selected [{entry}], but one count is zero and the other is not"
+        )),
     }
+}
+
+/// One entry of a `selected […]` list: `port@tick/packets`.
+fn parse_punch_entry(entry: &str) -> Option<(u16, u32, u32)> {
+    let (port, counts) = entry.split_once('@')?;
+    let (tick, packets) = counts.split_once('/')?;
+    Some((decimal(port)?, decimal(tick)?, decimal(packets)?))
+}
+
+/// A decimal number as the CLI writes it: digits only — no sign, no
+/// leading zero — and `None` beyond the type's range.
+fn decimal<T: std::str::FromStr>(text: &str) -> Option<T> {
+    let bytes = text.as_bytes();
+    if bytes.is_empty()
+        || !bytes.iter().all(u8::is_ascii_digit)
+        || (bytes.len() > 1 && bytes[0] == b'0')
+    {
+        return None;
+    }
+    text.parse().ok()
 }
 
 /// Plan of 2026-11-28 (after review 22), section B: an error record is a
@@ -3281,7 +3405,20 @@ fn a_report_reads_the_last_lines_of_an_exited_process_once() {
     let chain = [("receiver", &receiver), ("sender", &sender)];
     let watch = PunchWatch::default();
     let text = panic_text(|| {
-        assert_punch_arrived(&watch, 53421, 300, 30_300, None, 41, "receiver", &chain)
+        assert_punch_arrived(
+            &PunchWatched {
+                end: WatchEnd::Deadline,
+                exit: None,
+                deadline_ms: 30_300,
+            },
+            &watch,
+            53421,
+            300,
+            30_300,
+            41,
+            "receiver",
+            &chain,
+        )
     });
     // In the summary …
     assert!(text.contains("first sent on tick 2, 3 packet(s)"), "{text}");
@@ -3308,6 +3445,167 @@ fn a_report_reads_the_last_lines_of_an_exited_process_once() {
     assert!(!before.contains("written after the copy"));
 }
 
+/// Plan of 2026-11-28 (after review 22), section C: a record's evidence is
+/// whole or it is none. A line cut off inside the list, an entry that is
+/// not a well-formed target beside the watched one, or the watched port
+/// twice — numerically — never reads as `Sent`.
+#[test]
+fn the_punch_record_takes_only_a_whole_list_of_well_formed_entries() {
+    let whole = |selected: &str| {
+        format!(
+            "[pair-diag] receiver punch loop ended: 9 candidate(s), 8 considered, \
+             selected [{selected}]; 80 packet(s) sent (48 low-TTL), 10 tick(s), \
+             stopped early: true, start delayed: false"
+        )
+    };
+    // Cut off inside the list: no `];`.
+    for cut in ["41@2/3", "41@2/3,", "41@2/", "41@", "4", ""] {
+        let line = format!(
+            "[pair-diag] receiver punch loop ended: 9 candidate(s), 8 considered, selected [{cut}"
+        );
+        let record = punch_loop_record(&line, 41);
+        assert!(
+            matches!(record, PunchRecord::Undecided(_)),
+            "{cut:?} cut off: {}",
+            record.describe()
+        );
+    }
+    // An entry that is not a well-formed target, beside the watched one.
+    for list in [
+        "41@2/3, 041@1/1",
+        "41@2/3, 42",
+        "41@2/3, x@1/1",
+        "41@2/3, 42@1/1/5",
+        "41@2/3, 42@1/4294967296",
+        "41@2/3, 65536@1/1",
+        "41@2/3, +42@1/1",
+        "41@2/3, 42@+1/1",
+        " 41@2/3",
+        "41@2/3,",
+    ] {
+        let record = punch_loop_record(&whole(list), 41);
+        assert!(
+            matches!(record, PunchRecord::Undecided(_)),
+            "{list:?}: {}",
+            record.describe()
+        );
+    }
+    // Well-formed: the index counts every entry.
+    assert_eq!(
+        punch_loop_record(&whole("40@1/2, 41@2/3"), 41),
+        PunchRecord::Sent {
+            index: 2,
+            of: 2,
+            tick: 2,
+            packets: 3
+        }
+    );
+}
+
+/// Plan of 2026-11-28 (after review 22), section C: after a read that finds
+/// nothing queued but takes time, the loop waits only what is left of its
+/// budget — never past its deadline.
+#[test]
+fn the_punch_loop_never_waits_past_its_deadline() {
+    const QUIC: u16 = 53421;
+    let mut socket = ScriptedSocket::new(vec![Step::Empty { after_ms: 95 }]);
+    let mut watch = PunchWatch::default();
+    let mut never = || None;
+    let watched = watch_punch(&mut socket, QUIC, 100, 5_000, &mut never, &mut watch);
+    assert_eq!(watched.end, WatchEnd::Deadline);
+    assert_eq!(watched.deadline_ms, 100, "the deadline it worked with");
+    assert_eq!(
+        socket.sleeps,
+        vec![std::time::Duration::from_millis(5)],
+        "only what was left after the read"
+    );
+    assert_eq!(socket.reads, 1);
+    assert!(
+        socket.clock_ms <= 100,
+        "the loop waited past its deadline: its clock stands at {}",
+        socket.clock_ms
+    );
+}
+
+/// Plan of 2026-11-28 (after review 22), section C: the whole failure report
+/// of test 1's assertion says how the watching ended — a socket that could
+/// not be switched, with the error's kind, and that nothing was read — and
+/// names the deadline the watching worked with, and where it came from.
+#[test]
+fn the_punch_report_names_how_the_watching_ended_and_its_deadline() {
+    const QUIC: u16 = 53421;
+    let chain = [(
+        "receiver",
+        &LineLog::synthetic("receiver", &[], &[], false, Watched::Running),
+    )];
+    let given = since_origin_ms() + 30_000;
+    // A socket that refuses the switch: nothing is read, and the report
+    // says so, with the kind of the error.
+    let mut socket = ScriptedSocket::new(vec![probe(1, QUIC)]);
+    socket.refuses_nonblocking = true;
+    let mut watch = PunchWatch::default();
+    let mut never = || None;
+    let watched = watch_punch(&mut socket, QUIC, given, 5_000, &mut never, &mut watch);
+    assert_eq!(socket.reads, 0);
+    let text = panic_text(|| {
+        assert_punch_arrived(&watched, &watch, QUIC, 0, given, 41, "receiver", &chain)
+    });
+    for said in [
+        "could not be switched to non-blocking reads",
+        "set phase",
+        "PermissionDenied",
+        "no datagram was read",
+        "0 read(s) found nothing queued",
+        "30 s after the sender's STUN line",
+    ] {
+        assert!(text.contains(said), "the report lacks {said:?}:\n{text}");
+    }
+    // The joiner's exit brings the deadline nearer: the report names the
+    // deadline it worked with, and why it is not the one given.
+    let mut socket = ScriptedSocket::new(vec![]);
+    socket.clock_ms = since_origin_ms();
+    let started = socket.clock_ms;
+    let mut watch = PunchWatch::default();
+    let mut joiner = || Some("exit code: 1".to_string());
+    let watched = watch_punch(
+        &mut socket,
+        QUIC,
+        started + 30_000,
+        3_000,
+        &mut joiner,
+        &mut watch,
+    );
+    assert_eq!(watched.deadline_ms, started + 3_000);
+    let text = panic_text(|| {
+        assert_punch_arrived(
+            &watched,
+            &watch,
+            QUIC,
+            0,
+            started + 30_000,
+            41,
+            "receiver",
+            &chain,
+        )
+    });
+    for said in [
+        "the punch grace after the joiner's exit",
+        "joiner exit status exit code: 1 at +",
+    ] {
+        assert!(text.contains(said), "the report lacks {said:?}:\n{text}");
+    }
+    let before = text
+        .split("before +")
+        .nth(1)
+        .and_then(|rest| rest.split(" ms").next())
+        .and_then(|number| number.parse::<u128>().ok())
+        .expect("the deadline in the report");
+    assert!(
+        (3_000..=3_002).contains(&before),
+        "the deadline it worked with, +{before} ms:\n{text}"
+    );
+}
+
 /// One read of a scripted watched socket.
 enum Step {
     /// A datagram from `from_port`, read `after_ms` later: probe-shaped or
@@ -3316,6 +3614,10 @@ enum Step {
         after_ms: u128,
         from_port: u16,
         probe: bool,
+    },
+    /// Nothing queued, after `after_ms`: the read itself took time.
+    Empty {
+        after_ms: u128,
     },
     Interrupted,
     /// A read error of this kind, other than "nothing queued".
@@ -3330,6 +3632,8 @@ struct ScriptedSocket {
     clock_ms: u128,
     reads: usize,
     refuses_nonblocking: bool,
+    /// What the loop asked it to wait, each time it found nothing queued.
+    sleeps: Vec<std::time::Duration>,
 }
 
 impl ScriptedSocket {
@@ -3339,6 +3643,7 @@ impl ScriptedSocket {
             clock_ms: 0,
             reads: 0,
             refuses_nonblocking: false,
+            sleeps: Vec::new(),
         }
     }
 }
@@ -3372,6 +3677,10 @@ impl DatagramSource for ScriptedSocket {
                     SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), from_port),
                 ))
             }
+            Some(Step::Empty { after_ms }) => {
+                self.clock_ms += after_ms;
+                Err(std::io::Error::from(std::io::ErrorKind::WouldBlock))
+            }
             Some(Step::Interrupted) => Err(std::io::Error::from(std::io::ErrorKind::Interrupted)),
             Some(Step::Error(kind)) => Err(std::io::Error::from(kind)),
             None => Err(std::io::Error::from(std::io::ErrorKind::WouldBlock)),
@@ -3383,6 +3692,7 @@ impl DatagramSource for ScriptedSocket {
     }
 
     fn wait_a_little(&mut self, at_most: std::time::Duration) {
+        self.sleeps.push(at_most);
         self.clock_ms += at_most.as_millis();
     }
 }
@@ -3406,7 +3716,7 @@ fn the_punch_loop_reads_only_what_its_budget_allows() {
         let mut socket = ScriptedSocket::new(steps);
         let mut watch = PunchWatch::default();
         let mut exit_status = || joiner.map(str::to_string);
-        let (ended, exit) = watch_punch(
+        let watched = watch_punch(
             &mut socket,
             QUIC,
             deadline_ms,
@@ -3415,16 +3725,18 @@ fn the_punch_loop_reads_only_what_its_budget_allows() {
             &mut watch,
         );
         (
-            ended,
-            exit.map(|exit| exit.status),
+            watched.end,
+            watched.exit.map(|exit| exit.status),
             socket.reads,
             socket.clock_ms,
+            watched.deadline_ms,
             watch,
+            socket.sleeps,
         )
     };
     // Another source at +3 ms, the match at +9 ms: two reads; the times
     // are those of the first packet from anywhere and of the match.
-    let (ended, exit, reads, _, watch) =
+    let (ended, exit, reads, _, _, watch, _) =
         run(vec![probe(3, 54000), probe(6, QUIC)], 30_000, 5_000, None);
     assert_eq!((ended, exit, reads), (WatchEnd::Matched, None, 2));
     assert_eq!(
@@ -3437,7 +3749,7 @@ fn the_punch_loop_reads_only_what_its_budget_allows() {
         (Some(3), Some(9), Some(9), 1)
     );
     // A datagram that is not a probe packet: one read, no match.
-    let (ended, _, reads, _, watch) = run(
+    let (ended, _, reads, _, _, watch, _) = run(
         vec![
             Step::Packet {
                 after_ms: 3,
@@ -3454,28 +3766,28 @@ fn the_punch_loop_reads_only_what_its_budget_allows() {
     assert!(!watch.matched());
     assert_eq!(watch.bad_packets, vec![(200, false)]);
     // The deadline already passed: not one read.
-    let (ended, _, reads, _, _) = run(vec![probe(1, QUIC)], 0, 5_000, None);
+    let (ended, _, reads, _, _, _, _) = run(vec![probe(1, QUIC)], 0, 5_000, None);
     assert_eq!((ended, reads), (WatchEnd::Deadline, 0));
     // A match already queued when the joiner's exit is seen: read.
-    let (ended, exit, reads, _, watch) =
+    let (ended, exit, reads, _, _, watch, _) =
         run(vec![probe(0, QUIC)], 30_000, 5_000, Some("exit code: 0"));
     assert_eq!(
         (ended, exit, reads, watch.matched()),
         (WatchEnd::Matched, Some("exit code: 0".to_string()), 1, true)
     );
     // An empty queue: asked every 10 ms until the deadline, never matched.
-    let (ended, _, reads, clock, watch) = run(vec![], 100, 5_000, None);
+    let (ended, _, reads, clock, _, watch, _) = run(vec![], 100, 5_000, None);
     assert_eq!((ended, reads, clock), (WatchEnd::Deadline, 10, 100));
     assert_eq!(watch.empty_reads, 10);
     assert!(!watch.matched());
     // Near the deadline: another source every millisecond does not keep
     // the loop reading past it.
     let near: Vec<Step> = (0..20).map(|_| probe(1, 54000)).collect();
-    let (ended, _, reads, _, watch) = run(near, 10, 5_000, None);
+    let (ended, _, reads, _, _, watch, _) = run(near, 10, 5_000, None);
     assert_eq!((ended, reads), (WatchEnd::Deadline, 10));
     assert_eq!(watch.other_source_probes, 10);
     // Interrupted reads are retried inside the same budget.
-    let (ended, _, reads, _, watch) = run(
+    let (ended, _, reads, _, _, watch, _) = run(
         vec![Step::Interrupted, Step::Interrupted, probe(1, QUIC)],
         30_000,
         5_000,
@@ -3486,8 +3798,9 @@ fn the_punch_loop_reads_only_what_its_budget_allows() {
         (reads, watch.interrupted, watch.first_match_ms),
         (3, 2, Some(1))
     );
-    // The joiner's exit shortens the deadline to the grace.
-    let (ended, exit, reads, clock, _) = run(
+    // The joiner's exit shortens the deadline to the grace; the loop
+    // works with that one, and waits only up to it.
+    let (ended, exit, reads, clock, deadline, watch, sleeps) = run(
         vec![
             probe(1_000, 54000),
             probe(1_000, 54000),
@@ -3501,8 +3814,15 @@ fn the_punch_loop_reads_only_what_its_budget_allows() {
     assert_eq!(ended, WatchEnd::Deadline);
     assert_eq!(exit.as_deref(), Some("exit code: 1"));
     assert_eq!((reads, clock), (3, 3_000));
+    assert_eq!(deadline, 3_000, "the deadline it worked with: the grace");
+    // The time went into the reads; nothing was waited.
+    assert!(
+        sleeps.is_empty(),
+        "three reads took the time, none was waited: {sleeps:?}"
+    );
+    assert!(!watch.matched());
     // A match read at or after the deadline is not a hit.
-    let (ended, _, reads, _, watch) = run(
+    let (ended, _, reads, _, _, watch, _) = run(
         vec![probe(5_000, 54000), probe(2_000, QUIC)],
         6_000,
         5_000,
@@ -3518,11 +3838,22 @@ fn the_punch_loop_reads_only_what_its_budget_allows() {
     socket.refuses_nonblocking = true;
     let mut watch = PunchWatch::default();
     let mut never = || None;
-    let (ended, _) = watch_punch(&mut socket, QUIC, 30_000, 5_000, &mut never, &mut watch);
-    assert!(matches!(ended, WatchEnd::Source(_)));
+    let watched = watch_punch(&mut socket, QUIC, 30_000, 5_000, &mut never, &mut watch);
+    assert_eq!(
+        watched.end,
+        WatchEnd::Source {
+            kind: std::io::ErrorKind::PermissionDenied,
+            os: None,
+        }
+    );
+    assert_eq!(watched.deadline_ms, 30_000, "the deadline it was given");
+    assert!(
+        socket.sleeps.is_empty(),
+        "nothing to wait for: nothing was read"
+    );
     assert_eq!(socket.reads, 0);
     // A hard read error ends the reading at once.
-    let (ended, _, reads, _, watch) = run(
+    let (ended, _, reads, _, _, watch, _) = run(
         vec![
             Step::Error(std::io::ErrorKind::ConnectionReset),
             probe(1, QUIC),
@@ -3550,7 +3881,7 @@ fn a_queued_probe_is_read_from_the_real_socket() {
     std::thread::sleep(std::time::Duration::from_millis(50));
     let mut watch = PunchWatch::default();
     let mut never = || None;
-    let (ended, _) = watch_punch(
+    let result = watch_punch(
         &mut watched,
         sender.local_addr().expect("sender address").port(),
         since_origin_ms() + 2_000,
@@ -3558,7 +3889,7 @@ fn a_queued_probe_is_read_from_the_real_socket() {
         &mut never,
         &mut watch,
     );
-    assert_eq!(ended, WatchEnd::Matched);
+    assert_eq!(result.end, WatchEnd::Matched);
     assert_eq!((watch.probes, watch.empty_reads), (1, 0));
 }
 

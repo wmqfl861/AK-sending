@@ -151,6 +151,8 @@ pub(crate) mod diag_test {
     pub(crate) enum Fault {
         /// `closing_line`: the line does not end with its tail.
         ClosingLine,
+        /// `clock_line`: the line does not end with its tail.
+        ClockLine,
         /// `nothing_private`: a line carries a full pairing id and the code.
         NothingPrivate,
         /// `Traced::the_one`: no line contains the needle.
@@ -159,30 +161,40 @@ pub(crate) mod diag_test {
         Before,
         /// `Traced::assert_lines`: the lines are not the expected ones.
         Lines,
+        /// `Traced::is_line`: the line is not the expected one.
+        IsLine,
         /// `Traced::starts_with`: the line does not start as expected.
         LineStart,
+        /// `Traced::ends_with`: the line does not end as expected.
+        LineEnd,
     }
 
     impl Fault {
         /// Every check, in the order the leak test runs them.
-        pub(crate) const ALL: [Fault; 6] = [
+        pub(crate) const ALL: [Fault; 9] = [
             Fault::ClosingLine,
+            Fault::ClockLine,
             Fault::NothingPrivate,
             Fault::TheOne,
             Fault::Before,
             Fault::Lines,
+            Fault::IsLine,
             Fault::LineStart,
+            Fault::LineEnd,
         ];
 
         /// The name under [`FAULT_VAR`].
         pub(crate) fn name(self) -> &'static str {
             match self {
                 Fault::ClosingLine => "closing-line",
+                Fault::ClockLine => "clock-line",
                 Fault::NothingPrivate => "nothing-private",
                 Fault::TheOne => "the-one",
                 Fault::Before => "before",
                 Fault::Lines => "lines",
+                Fault::IsLine => "is-line",
                 Fault::LineStart => "line-start",
+                Fault::LineEnd => "line-end",
             }
         }
     }

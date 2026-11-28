@@ -4635,6 +4635,16 @@ mod tests {
                         id_prefix(&PLANTED_ROUND)
                     ),
                 ),
+                Fault::ClockLine => clock_line(
+                    &traced,
+                    &captured[0],
+                    "redeemer: flow stopped with `pairing target unavailable (0x2101)` 1 ms after \
+                     it began, at ",
+                    &format!(
+                        "; after the commit, last stage started: wait PairReady, pairing {}",
+                        id_prefix(&PLANTED_ROUND)
+                    ),
+                ),
                 Fault::NothingPrivate => {
                     nothing_private(&traced, &PLANTED_ROUND, &planted_code());
                 }
@@ -4647,8 +4657,20 @@ mod tests {
                     );
                 }
                 Fault::Lines => traced.assert_lines(&["one line that was never written"]),
+                Fault::IsLine => {
+                    traced.is_line(&captured[0], "one line that is not this one");
+                }
                 Fault::LineStart => {
                     assert!(traced.starts_with(&captured[0], "owner: flow stopped with"));
+                }
+                Fault::LineEnd => {
+                    assert!(traced.ends_with(
+                        &captured[0],
+                        &format!(
+                            "; after the commit, last stage started: wait PairReady, pairing {}",
+                            id_prefix(&PLANTED_ROUND)
+                        )
+                    ));
                 }
             }
             panic!("the check did not fail under its fault");
@@ -4659,15 +4681,21 @@ mod tests {
         fn said_of(fault: Fault) -> (&'static str, &'static str) {
             match fault {
                 Fault::ClosingLine => ("closing line", "does not end with its tail"),
+                Fault::ClockLine => ("clock line", "does not end with its tail"),
                 Fault::NothingPrivate => ("nothing private", "a full pairing id"),
                 Fault::TheOne => ("exactly one line", "0 of 2 trace lines"),
                 Fault::Before => ("order", "no trace line contains the needle"),
                 Fault::Lines => ("lines", "2 lines were written, 1 expected"),
+                Fault::IsLine => (
+                    "the expected line",
+                    "the line differs from the expected one",
+                ),
                 Fault::LineStart => ("line start", "does not start as expected"),
+                Fault::LineEnd => ("line end", "does not end as expected"),
             }
         }
 
-        /// Review 23: the failure channel of a check. Each of six checks
+        /// Review 23: the failure channel of a check. Each of nine checks
         /// fails on purpose in an independent child, over a captured line
         /// that carries a full synthetic pairing id, a valid synthetic
         /// task code and an ordinary log line's marker. In the child's

@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use ed25519_dalek::{Signer, SigningKey, VerifyingKey};
-use rand::rngs::OsRng;
+use rand::{rand_core::UnwrapErr, rngs::SysRng};
 
 /// Byte length of an Ed25519 public key (the device identity itself).
 pub const PUBLIC_KEY_LEN: usize = 32;
@@ -165,7 +165,7 @@ impl DeviceKeyPair {
     /// Generate a fresh key pair from the OS RNG.
     pub fn generate() -> Self {
         Self {
-            signing: SigningKey::generate(&mut OsRng),
+            signing: SigningKey::generate(&mut UnwrapErr(SysRng)),
         }
     }
 

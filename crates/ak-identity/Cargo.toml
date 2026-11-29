@@ -9,7 +9,12 @@ description = "Device identity: Ed25519 keys, fingerprints, pairing codes, pinne
 ak-core = { workspace = true }
 blake3 = { workspace = true }
 ed25519-dalek = { workspace = true }
-rand = { workspace = true }
+# Not the workspace `rand = "0.8"`: ed25519-dalek 3's `SigningKey::generate`
+# takes a `rand_core 0.10` RNG, and this crate's other draws (invite codes,
+# pairing nonces and ids) keep the operating system as their entropy source
+# through `SysRng`. `rand 0.10` is already in the workspace graph, so this
+# moves an existing edge and adds no package.
+rand = { version = "0.10", default-features = false, features = ["sys_rng"] }
 rcgen = { workspace = true }
 # Already in the workspace graph via rcgen/rustls; needed for the
 # PrivatePkcs8KeyDer argument of rcgen::KeyPair::from_pkcs8_der_and_sign_algo.

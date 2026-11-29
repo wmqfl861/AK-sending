@@ -11,7 +11,7 @@
 //!
 //! | item | decision |
 //! |---|---|
-//! | randomness | 20 bytes from the OS CSPRNG (`OsRng`), 160 bit entropy |
+//! | randomness | 20 bytes from the OS CSPRNG (`SysRng`), 160 bit entropy |
 //! | encoding | Crockford Base32, 32 valid symbols |
 //! | alphabet | `0123456789ABCDEFGHJKMNPQRSTVWXYZ` |
 //! | display | `AKI1-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX` |
@@ -41,7 +41,7 @@
 
 use std::fmt;
 
-use rand::{rngs::OsRng, RngCore};
+use rand::{rand_core::UnwrapErr, rngs::SysRng, Rng};
 
 /// Byte length of the random invite-code secret (160 bit entropy).
 pub const INVITE_SECRET_LEN: usize = 20;
@@ -139,12 +139,12 @@ fn crockford_encode(secret: &[u8; INVITE_SECRET_LEN]) -> String {
 }
 
 impl InviteCode {
-    /// Generate a fresh invite code from the OS CSPRNG (`OsRng`), per plan
+    /// Generate a fresh invite code from the OS CSPRNG (`SysRng`), per plan
     /// A.2. The draw protects against guessing only; global uniqueness is
     /// decided by the authoritative registry `InviteClaim` transaction.
     pub fn generate() -> Self {
         let mut secret = [0u8; INVITE_SECRET_LEN];
-        OsRng.fill_bytes(&mut secret);
+        UnwrapErr(SysRng).fill_bytes(&mut secret);
         InviteCode { secret }
     }
 

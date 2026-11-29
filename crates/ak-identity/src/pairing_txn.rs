@@ -27,7 +27,7 @@
 //! paths, names, manifests, or transfer progress enter these types.
 
 use crate::{DeviceKeyPair, Fingerprint};
-use rand::{rngs::OsRng, RngCore};
+use rand::{rand_core::UnwrapErr, rngs::SysRng, Rng};
 
 /// Request id (CSPRNG, 16 bytes) — protocol-v2 type alias.
 pub type RequestId = [u8; 16];
@@ -395,14 +395,14 @@ impl VerifiedPairing {
 /// `unique_bytes`, which is clock/counter derived).
 pub fn random_nonce32() -> Nonce32 {
     let mut nonce = [0u8; 32];
-    OsRng.fill_bytes(&mut nonce);
+    UnwrapErr(SysRng).fill_bytes(&mut nonce);
     nonce
 }
 
 /// A fresh 16-byte CSPRNG id (request/pairing ids).
 pub fn random_id16() -> [u8; 16] {
     let mut id = [0u8; 16];
-    OsRng.fill_bytes(&mut id);
+    UnwrapErr(SysRng).fill_bytes(&mut id);
     id
 }
 

@@ -285,14 +285,12 @@ mod tests {
 
     #[tokio::test]
     async fn osrng_generated_key_passes_hello_verification() {
-        use ed25519_dalek::Signer;
-        let signing = ed25519_dalek::SigningKey::generate(&mut rand::rngs::OsRng);
-        let device_id = test_support::device(&signing);
+        // A key drawn from the real OS random source.
+        let key = DeviceKeyPair::generate();
+        let device_id = key.public_key();
         let name = "osrng";
         let timestamp = util::now_unix_ms();
-        let signature = signing
-            .sign(&hello_signing_bytes(1, &device_id, name, timestamp))
-            .to_bytes();
+        let signature = key.sign(&hello_signing_bytes(1, &device_id, name, timestamp));
         let hello = CtrlMessage::Hello {
             version: 1,
             device_id,

@@ -2840,7 +2840,7 @@ mod tests {
         use super::super::*;
         use super::{offered_redeem, orchestrator_on, registry, test_config};
         use crate::pairing::client::{ClientConfig, RegistryClient, STATUS_QUERIES};
-        use crate::pairing::diag_test::{self, Fault, Switch, Traced};
+        use crate::pairing::diag_test::{self, Fault, Planted, Switch, Traced};
         use ak_signal::client_v2::PairStatus;
         use ak_signal::protocol_v2::message::REDEEM_EXHAUSTED;
         use ak_signal::protocol_v2::{CtrlFrame, ErrorScope, PairingState, PAIR_UNAVAILABLE};
@@ -3815,6 +3815,13 @@ mod tests {
         /// all-zero error frame keeps the round the flow waited for. Goes
         /// red when that line changes shape or count, or when an all-zero
         /// error is taken without saying which flow and round took it.
+        ///
+        /// Review 24: its two checks of the line the flow took are the
+        /// trace's own — [`Traced::starts_with`] and [`Traced::ends_with`],
+        /// which fail without repeating the line — where two `assert!`s
+        /// printed it. The leak test of review 24 trips each on purpose,
+        /// and has a panic of another kind besides
+        /// ([`diag_test::Planted`]).
         #[tokio::test]
         async fn a_stop_before_the_commit_writes_one_line_without_a_stage() {
             let Some(traced) = diag_test::traced_process(BEFORE_COMMIT, Switch::On) else {
@@ -3852,17 +3859,17 @@ mod tests {
                 .expect("a pairing prefix in the line")
                 .to_string();
             let taken = traced.the_one("pairing error frame taken");
-            assert!(
-                taken.starts_with(
-                    "pairing error frame taken: code 0x2101, correlation all-zero, at "
-                ),
-                "{taken}"
+            // The faults of the leak test of review 24 are planted here;
+            // without one the line is the trace's own.
+            let taken = planted_line(taken);
+            // Taken by the flow, where it waited; the line is not repeated.
+            traced.starts_with(
+                &taken,
+                "pairing error frame taken: code 0x2101, correlation all-zero, at ",
             );
-            assert!(
-                taken.ends_with(&format!(
-                    "; flow: redeemer, waiting for: PairChallenge, pairing {prefix}"
-                )),
-                "the all-zero error keeps the round waited for: {taken}"
+            traced.ends_with(
+                &taken,
+                &format!("; flow: redeemer, waiting for: PairChallenge, pairing {prefix}"),
             );
             closing_line(
                 &traced,
@@ -4852,6 +4859,280 @@ mod tests {
                     &parent_said,
                     "0 passed, 1 failed",
                     &format!("{stage}: the parent names the child's tally"),
+                );
+            }
+        }
+
+        // ---- Review 24: what a failing check of a real test prints --------------
+
+        /// Review 24: the line a check of [`BEFORE_COMMIT`] reads, with what
+        /// is planted in it when the leak test named a fault
+        /// ([`diag_test::Planted`]): a full pairing id (in hex and as Debug),
+        /// a valid task code and the marker of an ordinary log line — which
+        /// is written as well, so the capture holds it too. The start fault
+        /// breaks the head the first check reads; the end fault keeps that
+        /// head and breaks the tail, so the first check passes; the third is
+        /// a panic that is not a check's, its message carrying the line.
+        /// Without a fault the line is the test's own, unchanged.
+        fn planted_line(taken: String) -> String {
+            let Some(fault) = diag_test::planted() else {
+                return taken;
+            };
+            let planted = format!(
+                "pairing {} {PLANTED_ROUND:?}, the code {}, {ORDINARY}",
+                hex(&PLANTED_ROUND),
+                planted_code()
+            );
+            log::info!("{ORDINARY}");
+            match fault {
+                Planted::LineStart => format!("{planted}; {taken}"),
+                Planted::LineEnd => format!("{taken}; {planted}"),
+                Planted::RawPanic => {
+                    panic!("the all-zero error keeps the round waited for: {planted}; {taken}")
+                }
+            }
+        }
+
+        /// The test that reads the planted faults.
+        const REAL_FAULTS_TEST: &str = "pairing::orchestrator::tests::diag::a_real_test_s_failing_checks_and_a_raw_panic_do_not_repeat_what_was_planted";
+
+        /// `text` says `needle`. Otherwise the test `test` fails with the
+        /// stage and how long the text is — never the text, which may carry
+        /// the leak.
+        fn says_in(test: &str, text: &str, needle: &str, stage: &str) {
+            if !text.contains(needle) {
+                panic!(
+                    "test `{test}`: stage {stage}: the output does not say what it must \
+                     (it is {} characters long)",
+                    text.chars().count()
+                );
+            }
+        }
+
+        /// `text` does not say `needle`. Otherwise the test `test` fails
+        /// with the stage and how long the text is — never the text.
+        fn does_not_say(test: &str, text: &str, needle: &str, stage: &str) {
+            if text.contains(needle) {
+                panic!(
+                    "test `{test}`: stage {stage}: the output says what it must not \
+                     (it is {} characters long)",
+                    text.chars().count()
+                );
+            }
+        }
+
+        /// Review 24: the failure channel of a real test's own checks and
+        /// of a panic that is not a check's. The two checks of
+        /// [`BEFORE_COMMIT`] that read the line the flow took are tripped on
+        /// purpose — first the head, then the tail with the head whole —
+        /// over a line that carries a full synthetic pairing id (in hex and
+        /// as Debug), a valid synthetic task code and the marker of an
+        /// ordinary log line, which is in the capture as well; a third run
+        /// panics with the line in its message, as an assertion of any test
+        /// would. Each fault runs that test alone, by its full name, in a
+        /// child, and once more in the parent's place. In the child's
+        /// stdout and stderr, and in the parent's, all three appear zero
+        /// times — while the failure is still told: the non-zero exit, one
+        /// case run, the test, the check that failed and why (for the panic
+        /// its fixed category alone), and what was captured; and the
+        /// parent's own last panic is the real summary of its child run.
+        ///
+        /// Goes red when any of the three reaches one of the four pipes (a
+        /// check printing the line it read, or the child's panic hook
+        /// printing a message it was handed); when the tail fault is told
+        /// as the head's; when a failing child no longer says what failed;
+        /// or when the parent does not go through its real summary. Its own
+        /// message says the fault, the pipe and the class, not the output.
+        #[test]
+        fn a_real_test_s_failing_checks_and_a_raw_panic_do_not_repeat_what_was_planted() {
+            let code = planted_code();
+            let round_hex = hex(&PLANTED_ROUND);
+            let round_debug = format!("{PLANTED_ROUND:?}");
+            let needles: [(&'static str, &str); 4] = [
+                ("a full pairing id", round_hex.as_str()),
+                ("a full pairing id", round_debug.as_str()),
+                ("a valid task code", code.as_str()),
+                ("an ordinary log marker", ORDINARY),
+            ];
+            // The scan is not blind: a text built here and never printed is
+            // found once per form.
+            let control = format!("{round_hex} {round_debug} {code} {ORDINARY}");
+            let found = diag_test::occurrences(&control, &needles);
+            assert!(
+                found
+                    == [
+                        ("a full pairing id", 2),
+                        ("a valid task code", 1),
+                        ("an ordinary log marker", 1)
+                    ],
+                "the scan of a text that carries all three: {found:?}"
+            );
+
+            for fault in diag_test::Planted::ALL {
+                let named = fault.name();
+                let stage = |what: &str| format!("fault `{named}`: {what}");
+
+                // The real test alone, in a child.
+                let child = diag_test::child_command(BEFORE_COMMIT, Switch::On)
+                    .env(diag_test::FAULT_VAR, named)
+                    .output()
+                    .expect("start the child of the real test");
+                // The real test in the parent's place. It has no stand-in
+                // switch: without the child variable it is the parent, its
+                // child fails under the fault, and its own last panic is
+                // the real summary of that run.
+                let parent = diag_test::test_command(BEFORE_COMMIT)
+                    .env(diag_test::FAULT_VAR, named)
+                    .env_remove(diag_test::CHILD_VAR)
+                    .output()
+                    .expect("start the parent");
+                let child_pipes = [
+                    String::from_utf8_lossy(&child.stdout).into_owned(),
+                    String::from_utf8_lossy(&child.stderr).into_owned(),
+                ];
+                let parent_pipes = [
+                    String::from_utf8_lossy(&parent.stdout).into_owned(),
+                    String::from_utf8_lossy(&parent.stderr).into_owned(),
+                ];
+                // Every pipe is read before any is judged, and all that was
+                // found is said at once: the parent's two first, so that a
+                // parent which repeats what the child printed is named
+                // beside the child's own leak, not instead of it.
+                let mut leaks = Vec::new();
+                for (what, text) in [
+                    ("the parent's stdout", &parent_pipes[0]),
+                    ("the parent's stderr", &parent_pipes[1]),
+                    ("the child's stdout", &child_pipes[0]),
+                    ("the child's stderr", &child_pipes[1]),
+                ] {
+                    if let Some(found) = carried(text, &needles) {
+                        leaks.push(format!("fault `{named}`, {what}: {found}"));
+                    }
+                }
+                if !leaks.is_empty() {
+                    panic!("test `{REAL_FAULTS_TEST}`: {}", leaks.join(" | "));
+                }
+
+                // … and the failure is still told.
+                let child_said = child_pipes.concat();
+                let parent_said = parent_pipes.concat();
+                assert!(
+                    !child.status.success() && !parent.status.success(),
+                    "{}",
+                    stage("both ended on a failure")
+                );
+                says_in(
+                    REAL_FAULTS_TEST,
+                    &child_pipes[0],
+                    "running 1 test",
+                    &stage("the child ran one case"),
+                );
+                says_in(
+                    REAL_FAULTS_TEST,
+                    &child_pipes[0],
+                    "test result: FAILED. 0 passed; 1 failed",
+                    &stage("the child's own summary"),
+                );
+                says_in(
+                    REAL_FAULTS_TEST,
+                    &child_pipes[1],
+                    &format!("the child run of `{BEFORE_COMMIT}` under `on` failed here"),
+                    &stage("the child's failure names the test"),
+                );
+                says_in(
+                    REAL_FAULTS_TEST,
+                    &child_pipes[1],
+                    "; captured so far: ",
+                    &stage("the child says how much it had captured"),
+                );
+                // The hook that was there before printed the message it
+                // was handed; this one hands it nothing.
+                does_not_say(
+                    REAL_FAULTS_TEST,
+                    &child_pipes[1],
+                    "panicked at",
+                    &stage(
+                        "no message of the child's panic reached the hook that was there before",
+                    ),
+                );
+                // What the child's failure still says: the check and why it
+                // failed, or — of a panic that is not a check's — its fixed
+                // category and no check.
+                let told = match fault {
+                    Planted::LineStart => {
+                        does_not_say(
+                            REAL_FAULTS_TEST,
+                            &child_said,
+                            "check `line end`",
+                            &stage("the end check was not reached"),
+                        );
+                        "check `line start` failed: the line does not start as expected"
+                    }
+                    Planted::LineEnd => {
+                        does_not_say(
+                            REAL_FAULTS_TEST,
+                            &child_said,
+                            "check `line start`",
+                            &stage("the start check passed first"),
+                        );
+                        "check `line end` failed: the line does not end as expected"
+                    }
+                    Planted::RawPanic => {
+                        does_not_say(
+                            REAL_FAULTS_TEST,
+                            &child_said,
+                            "check `",
+                            &stage("a panic that is not a check's names no check"),
+                        );
+                        diag_test::NOT_A_CHECK
+                    }
+                };
+                says_in(
+                    REAL_FAULTS_TEST,
+                    &child_pipes[1],
+                    told,
+                    &stage(
+                        "the check that failed and why, or the fixed category of a panic that \
+                         is not a check's",
+                    ),
+                );
+                if fault == Planted::RawPanic {
+                    // Of that panic nothing else is said: every line the
+                    // child wrote to stderr is the hook's one line.
+                    for line in child_pipes[1]
+                        .lines()
+                        .filter(|line| !line.trim().is_empty())
+                    {
+                        assert!(
+                            line.contains(diag_test::NOT_A_CHECK),
+                            "{}",
+                            stage("a line of the child's stderr that is not the hook's")
+                        );
+                    }
+                }
+                says_in(
+                    REAL_FAULTS_TEST,
+                    &parent_pipes[0],
+                    "running 1 test",
+                    &stage("the parent ran one case"),
+                );
+                says_in(
+                    REAL_FAULTS_TEST,
+                    &parent_said,
+                    &format!("test `{BEFORE_COMMIT}`: the child run under `on` did not pass"),
+                    &stage("the parent's own failure is the real summary"),
+                );
+                says_in(
+                    REAL_FAULTS_TEST,
+                    &parent_said,
+                    "exit code: 101",
+                    &stage("the parent names the child's exit"),
+                );
+                says_in(
+                    REAL_FAULTS_TEST,
+                    &parent_said,
+                    "0 passed, 1 failed",
+                    &stage("the parent names the child's tally"),
                 );
             }
         }

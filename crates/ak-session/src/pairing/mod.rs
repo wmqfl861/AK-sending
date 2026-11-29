@@ -136,7 +136,8 @@ pub(crate) mod diag_test {
     pub(crate) const CHILD_VAR: &str = "AK_SESSION_PAIR_DIAG_CHILD";
 
     /// Which check a child fails on purpose (review 23: the leak test of
-    /// the failure channel). Set by the parent of that child.
+    /// the failure channel; review 24: the checks of one real test, and a
+    /// panic that is not a check's). Set by the parent of that child.
     pub(crate) const FAULT_VAR: &str = "AK_SESSION_PAIR_DIAG_FAULT";
 
     /// Names the process that is to stand in as the parent of a child
@@ -224,6 +225,47 @@ pub(crate) mod diag_test {
             .expect("the parent names a check there is")
     }
 
+    /// The faults a leak test plants in the real test
+    /// `a_stop_before_the_commit_writes_one_line_without_a_stage` (review
+    /// 24), one per child run under [`FAULT_VAR`]: two trip a check of
+    /// that test itself, the third is a panic there that is not a check's.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum Planted {
+        /// The line the test's first check reads does not start as expected.
+        LineStart,
+        /// The line starts as expected — the first check passes — and does
+        /// not end as expected.
+        LineEnd,
+        /// A panic in the test that is not a check's, its message carrying
+        /// the line.
+        RawPanic,
+    }
+
+    impl Planted {
+        /// The three, in the order the test's checks read.
+        pub(crate) const ALL: [Planted; 3] =
+            [Planted::LineStart, Planted::LineEnd, Planted::RawPanic];
+
+        /// The name under [`FAULT_VAR`].
+        pub(crate) fn name(self) -> &'static str {
+            match self {
+                Planted::LineStart => "before-commit-line-start",
+                Planted::LineEnd => "before-commit-line-end",
+                Planted::RawPanic => "before-commit-raw-panic",
+            }
+        }
+    }
+
+    /// The fault the real test is planted with, as its parent named it;
+    /// `None` when the parent named none. A name there is no planted fault
+    /// of is refused, as [`fault`] refuses one.
+    pub(crate) fn planted() -> Option<Planted> {
+        let named = std::env::var(FAULT_VAR).ok()?;
+        let found = Planted::ALL.into_iter().find(|fault| fault.name() == named);
+        assert!(found.is_some(), "the parent names a planted fault there is");
+        found
+    }
+
     /// This test executable, set to run `test` alone with its output not
     /// held back, in a child of this process.
     pub(crate) fn test_command(test: &str) -> std::process::Command {
@@ -272,10 +314,9 @@ pub(crate) mod diag_test {
     }
 
     /// The switch a child process runs under, and the lines it captured.
+    /// A failure names the test — which the panic hook of [`traced_process`]
+    /// holds — and nothing of what was captured (review 23).
     pub(crate) struct Traced {
-        /// The test this process runs: a failure names it and nothing of
-        /// what was captured (review 23).
-        test: &'static str,
         pub(crate) switch: Switch,
         lines: Arc<StdMutex<Vec<String>>>,
         others: Arc<StdMutex<Vec<String>>>,
@@ -435,18 +476,45 @@ pub(crate) mod diag_test {
         /// line can carry a full pairing id or a code, which is what the
         /// failing check may have found. A failure is told by the test,
         /// the check, the reason and the counts.
+        ///
+        /// The panic carries [`Failed`] (review 24): the one payload the
+        /// child's hook repeats, made here and nowhere else. The reason is
+        /// what the callers give it, and they give counts and lengths.
         #[track_caller]
         pub(crate) fn fail(&self, check: &str, reason: impl std::fmt::Display) -> ! {
-            let counted =
-                |kept: &StdMutex<Vec<String>>| kept.lock().expect("captured lines lock").len();
-            panic!(
-                "test `{}`: check `{check}` failed: {reason}; captured: {} pairing trace lines, {} other info lines",
-                self.test,
-                counted(&self.lines),
-                counted(&self.others)
-            );
+            std::panic::panic_any(Failed {
+                check: check.to_string(),
+                reason: reason.to_string(),
+            });
         }
     }
+
+    /// What the panic of [`Traced::fail`] carries (review 24): the check and
+    /// the reason of a failure that was built safely — the two a reader
+    /// cannot have from anywhere else. A value of this type is made in this
+    /// module alone, so a payload of it went through `Traced::fail`; the
+    /// child's hook repeats it and no other payload. It is known by its
+    /// type, never by what a message happens to start with. The test and
+    /// the counts are not in it: the hook says them from what it holds
+    /// itself.
+    pub(crate) struct Failed {
+        check: String,
+        reason: String,
+    }
+
+    impl Failed {
+        /// The failure as it is told: the check and the reason, and nothing
+        /// else.
+        fn said(&self) -> String {
+            format!("check `{}` failed: {}", self.check, self.reason)
+        }
+    }
+
+    /// What the child's hook says of a panic that is not a failure of
+    /// [`Traced::fail`] (review 24): this fixed category, and nothing of
+    /// the payload.
+    pub(crate) const NOT_A_CHECK: &str =
+        "a panic that is not a check's failure: its message is not repeated";
 
     /// Keeps what it is shown: the lines of `ak_pair_diag` apart from what
     /// every other target says at `info` (the registry server's decisions,
@@ -504,6 +572,7 @@ pub(crate) mod diag_test {
     /// In the parent (no child variable): run this very test again in a
     /// child process under `switch` and require that exactly that one test
     /// passed there; `None`. In the child: install the logger of `switch`
+    /// and the panic hook that repeats a failure of [`Traced::fail`] alone,
     /// and hand back the lines it captures; `Some`.
     ///
     /// A wrong `test` name cannot pass by running nothing: the child's own
@@ -547,20 +616,27 @@ pub(crate) mod diag_test {
         );
         let lines = Arc::new(StdMutex::new(Vec::new()));
         let others = Arc::new(StdMutex::new(Vec::new()));
-        // Whatever fails in this process says after the panic message how
-        // much it had captured, and no more (review 23): the captured
-        // lines are not repeated — a failing check may have found one
-        // that carries a full pairing id or a code, and what the registry
-        // and the clients said is logged text as well. The counts show a
-        // reader that the capture was not empty.
+        // Whatever fails in this process is told by this hook alone, and
+        // only by what is known to be safe (review 23, review 24). The test
+        // and the counts come from what the hook holds itself. Of the
+        // payload, only a failure of `Traced::fail` is repeated — known by
+        // its type, this module's own `Failed`, never by what the payload
+        // says: its check and its reason. Any other panic, an assertion
+        // with a message of its own first of all, gets its fixed category:
+        // its message can carry a captured line, a path or an id. The hook
+        // that was here before is not called: that one prints the message,
+        // and handed a line it printed the line. The counts show a reader
+        // that the capture was not empty.
         let (trace, said) = (Arc::clone(&lines), Arc::clone(&others));
-        let previous = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
-            previous(info);
             let counted =
                 |kept: &StdMutex<Vec<String>>| kept.lock().expect("captured lines lock").len();
+            let told = match info.payload().downcast_ref::<Failed>() {
+                Some(failed) => failed.said(),
+                None => NOT_A_CHECK.to_string(),
+            };
             eprintln!(
-                "--- the child run of `{test}` under `{name}` failed here; captured so far: {} pairing trace lines, \
+                "--- the child run of `{test}` under `{name}` failed here; {told}; captured so far: {} pairing trace lines, \
                  {} other info lines; neither is repeated after a failure ---",
                 counted(&trace),
                 counted(&said)
@@ -576,7 +652,6 @@ pub(crate) mod diag_test {
         // so that case is refused by the target alone.
         log::set_max_level(log::LevelFilter::Info);
         Some(Traced {
-            test,
             switch,
             lines,
             others,

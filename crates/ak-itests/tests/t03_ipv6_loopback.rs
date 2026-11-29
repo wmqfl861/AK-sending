@@ -3487,6 +3487,7 @@ fn a_wait_stops_early_only_before_its_deadline() {
         let budget = Duration::from_nanos(budget_ns as u64);
         let base = Instant::now();
         let held = Arc::new(AtomicI64::new(0));
+        let reads = Arc::new(AtomicUsize::new(0));
         let waiting = LineLog::synthetic("waiting", &[], &[], false, Watched::Running);
         let other = LineLog::synthetic("other", &[], &[], false, Watched::Running);
         let (ended, ended_name) = if own {
@@ -3496,8 +3497,10 @@ fn a_wait_stops_early_only_before_its_deadline() {
         };
         let ended_exit = Arc::clone(ended.exit.as_ref().expect("a watched log"));
         let clock = Arc::clone(&held);
+        let read = Arc::clone(&reads);
         let waiter = std::thread::spawn(move || {
             let _held = hold_clock(move || {
+                let _ = read.fetch_add(1, Ordering::SeqCst);
                 base + Duration::from_nanos(clock.load(Ordering::SeqCst).max(0) as u64)
             });
             panic_text(|| {
@@ -3513,9 +3516,15 @@ fn a_wait_stops_early_only_before_its_deadline() {
                 }
             })
         });
-        // The bad end is first seen `offset` from the deadline: the clock is
-        // put there first, after the waiter had its look before it.
-        std::thread::sleep(Duration::from_millis(30));
+        // The bad end is first seen `offset` from the deadline. The waiter
+        // has its deadline (the first reading of the clock) and has looked
+        // once (the second) before the clock is put there and the end is
+        // set — a wait that starts late has a later deadline, and is not
+        // what these cases are about.
+        let by = Instant::now() + Duration::from_secs(5);
+        while reads.load(Ordering::SeqCst) < 2 && Instant::now() < by {
+            std::thread::sleep(Duration::from_millis(1));
+        }
         held.store(budget_ns as i64 + offset, Ordering::SeqCst);
         *ended_exit.lock().unwrap() = Watched::Exited(bad_exit);
         let text = waiter.join().expect("the wait ends");
@@ -4044,6 +4053,347 @@ fn a_registry_s_decisions_are_marked_or_listed_and_a_cursor_belongs_to_its_regis
             && said.contains("the deadline passed at +"),
         "{said}"
     );
+}
+
+/// A stand-in for the snapshot script: `body` is Python, written to a file
+/// of its own in `dir`; a snapshot runs it through the real interpreter
+/// with the real arguments.
+fn stand_in_script(dir: &std::path::Path, body: &str) -> std::path::PathBuf {
+    let script = dir.join("stand-in-snapshot.py");
+    std::fs::write(&script, body).expect("write the stand-in script");
+    script
+}
+
+/// Plan of 2026-11-30 (after review 23), the snapshot executor: the
+/// deadline is looked at before every start and when a start fails. A
+/// first interpreter that does not start, with no budget left by the time
+/// it fails, ends the read as late: the second one is not started. With
+/// budget left the next one is tried — by the snapshot and by the fixture
+/// that runs Python. The real executor, a real program that leaves a mark
+/// when it starts, and a clock this test holds for the first case.
+#[test]
+fn a_snapshot_starts_no_interpreter_once_its_deadline_has_passed() {
+    use common::report::{
+        hold_clock, hold_interpreters, registry_snapshot_about_until, run_python, SnapshotFailure,
+    };
+    use std::sync::atomic::{AtomicI64, Ordering};
+    use std::time::Duration;
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let none = dir.path().join("none.db");
+    let marker = dir.path().join("none.db.started");
+    let missing: Vec<std::ffi::OsString> = vec!["ak-no-such-interpreter-7f3a".into()];
+    // The real interpreter, running a stand-in that leaves a mark next to
+    // the database it is handed and says a good success object.
+    let python: std::ffi::OsString =
+        std::env::var_os("AK_T03_PYTHON").expect("the gates set the snapshot's interpreter");
+    let second = vec![python];
+    let script = stand_in_script(
+        dir.path(),
+        "import sys\nopen(sys.argv[1] + '.started', 'w').close()\n\
+         sys.stdout.buffer.write(b'{\"ok\":true}')\n",
+    );
+    let _script = common::report::hold_snapshot_script(script);
+    let mut wrong: Vec<String> = Vec::new();
+    // No budget left when the first start fails.
+    {
+        let base = Instant::now();
+        let reads = Arc::new(AtomicI64::new(0));
+        let count = Arc::clone(&reads);
+        let _held = hold_clock(move || {
+            // The first two readings are ten seconds before the deadline;
+            // the rest ten after it.
+            let read = count.fetch_add(1, Ordering::SeqCst);
+            base + if read < 2 {
+                Duration::ZERO
+            } else {
+                Duration::from_secs(20)
+            }
+        });
+        let _interpreters = hold_interpreters(vec![missing.clone(), second.clone()]);
+        let outcome = registry_snapshot_about_until(&none, &[], base + Duration::from_secs(10));
+        match outcome {
+            Err(SnapshotFailure::TimedOut { cleanup, stages }) => {
+                if !cleanup.is_zero() {
+                    wrong.push("late: something had to be cleaned up".to_string());
+                }
+                if stages.spawned.is_some() {
+                    wrong.push("late: an interpreter was started".to_string());
+                }
+            }
+            _ => wrong.push("no budget left: the read is not late".to_string()),
+        }
+        if marker.exists() {
+            wrong.push("the second interpreter was started after the deadline".to_string());
+        }
+    }
+    // Budget left: the next one is tried.
+    {
+        let _interpreters = hold_interpreters(vec![missing.clone(), second.clone()]);
+        let outcome =
+            registry_snapshot_about_until(&none, &[], Instant::now() + Duration::from_secs(30));
+        if !marker.exists() {
+            wrong.push("with budget left the second interpreter is not started".to_string());
+        }
+        if matches!(outcome, Err(SnapshotFailure::Interpreter(_))) {
+            wrong.push("with budget left the read ends on the first start".to_string());
+        }
+    }
+    // The fixture that runs Python tries the next one too.
+    {
+        let _interpreters = hold_interpreters(vec![missing, second]);
+        match run_python(&["-c", "print('made')"]) {
+            Ok(status) if status.success() => {}
+            _ => wrong.push("the fixture does not try the second interpreter".to_string()),
+        }
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+}
+
+/// Plan of 2026-11-30 (after review 23), the snapshot executor: a read is
+/// a success only for exit 0, valid UTF-8, one JSON object written
+/// strictly and nothing else, and exactly one `ok` at the top level that
+/// is `true`. `ok:false` in time is the database being unavailable. No
+/// `ok`, one that is not a boolean or is there twice, a literal that is
+/// none, a bad escape, a number by no grammar, a raw control character, a
+/// trailing comma or something behind the object: none of them is a
+/// success. A real interpreter runs a stand-in for each case. A failure
+/// names the case and what was made of it.
+#[test]
+fn a_snapshot_is_a_success_only_for_one_strict_object_saying_ok_true() {
+    use common::report::{hold_snapshot_script, registry_snapshot_about_until, SnapshotFailure};
+    // What the stand-in writes, as a Python bytes literal; then `taken`,
+    // `unavailable` or `invalid`.
+    let cases: [(&str, &str); 16] = [
+        (r#"b'{"ok":true}'"#, "taken"),
+        (
+            r#"b' {"ok": true, "n": [1, -2.5e3, null, false], "s": "a\\"b\\u0041\\n"} '"#,
+            "taken",
+        ),
+        (r#"b' {"ok": true, "s": "a"b"} '"#, "invalid"),
+        (
+            r#"b'{"ok":false,"error":"the database could not be read"}'"#,
+            "unavailable",
+        ),
+        (r#"b'{"n":1}'"#, "invalid"),
+        (r#"b'{"ok":1}'"#, "invalid"),
+        (r#"b'{"ok":"true"}'"#, "invalid"),
+        (r#"b'{"ok":true,"ok":false}'"#, "invalid"),
+        (r#"b'{"ok":tru}'"#, "invalid"),
+        (r#"b'{"ok":ZQMARKER}'"#, "invalid"),
+        (r#"b'{"ok":"\\q"}'"#, "invalid"),
+        (r#"b'{"ok":true} trailing'"#, "invalid"),
+        (r#"b'{"ok":true,}'"#, "invalid"),
+        (r#"b'{"ok":01}'"#, "invalid"),
+        (r#"b'[{"ok":true}]'"#, "invalid"),
+        (r#"b'\xff\xfe{"ok":true}'"#, "invalid"),
+    ];
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let none = dir.path().join("none.db");
+    let mut wrong: Vec<String> = Vec::new();
+    for (index, (said, expected)) in cases.iter().enumerate() {
+        let script = stand_in_script(
+            dir.path(),
+            &format!("import sys\nsys.stdout.buffer.write({said})\n"),
+        );
+        let _held = hold_snapshot_script(script);
+        let outcome = registry_snapshot_about_until(
+            &none,
+            &[],
+            Instant::now() + std::time::Duration::from_secs(30),
+        );
+        let made_of = match &outcome {
+            Ok(_) => "taken",
+            Err(SnapshotFailure::Unavailable(_, _)) => "unavailable",
+            Err(_) => "invalid",
+        };
+        if made_of != *expected {
+            wrong.push(format!("case {index}: {made_of}, not {expected}"));
+        }
+        if let Err(SnapshotFailure::Unavailable(text, _)) = &outcome {
+            if !text.contains("\"ok\"") {
+                wrong.push(format!("case {index}: the unavailable output is not kept"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+}
+
+/// Plan of 2026-11-30 (after review 23), the snapshot executor: a read
+/// that is not done by its deadline is late however far it got — started
+/// and never near the database; a connection really opened and never
+/// closed (the test's own write lock on the database fails while the
+/// stand-in holds one); done, and read in by the parent only after the
+/// deadline, although what it wrote is a good success object. A read that
+/// is done in time is taken. Every reader thread has ended after each.
+/// The real executor, the real interpreter, real pipes; the stands-in are
+/// scripts of the test's own.
+#[test]
+fn a_snapshot_that_is_not_done_by_its_deadline_is_late_however_far_it_got() {
+    use common::report::{
+        hold_snapshot_script, on_before_snapshot_collect, registry_snapshot_about_until,
+        run_python, snapshot_readers_alive, SnapshotFailure, SnapshotStages, TimedSnapshot,
+    };
+    type Outcome = Result<TimedSnapshot, SnapshotFailure>;
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let db = make_registry_db(dir.path(), "a5a5a5a5", "aborted");
+    let mut wrong: Vec<String> = Vec::new();
+    let late_stages = |outcome: &Outcome| match outcome {
+        Err(SnapshotFailure::TimedOut { stages, .. }) => Some((**stages).clone()),
+        _ => None,
+    };
+    let readers_alive = |what: &str| -> Option<String> {
+        let alive = snapshot_readers_alive();
+        (alive != 0).then(|| format!("{what}: {alive} reader thread(s) still running"))
+    };
+
+    // Started, and never near the database.
+    let script = stand_in_script(dir.path(), "import time\ntime.sleep(60)\n");
+    {
+        let _held = hold_snapshot_script(script);
+        let outcome = registry_snapshot_about_until(
+            &db,
+            &[],
+            Instant::now() + std::time::Duration::from_millis(400),
+        );
+        match late_stages(&outcome) {
+            Some(stages) => {
+                if stages.spawned.is_none() {
+                    wrong.push("never near the database: the start was not seen".to_string());
+                }
+                if stages.opening.is_some() || stages.closed.is_some() || stages.collected.is_some()
+                {
+                    wrong.push("never near the database: a later stage was observed".to_string());
+                }
+            }
+            None => wrong.push("never near the database: the read is not late".to_string()),
+        }
+    }
+    if let Some(found) = readers_alive("never near the database") {
+        wrong.push(found);
+    }
+
+    // A connection really opened, and never closed.
+    let script = stand_in_script(
+        dir.path(),
+        "import sqlite3, sys, time\nc = sqlite3.connect(sys.argv[1], timeout=0)\n\
+         c.execute('BEGIN EXCLUSIVE')\n\
+         sys.stderr.buffer.write(b'AK_SNAPSHOT_STAGE=opening\\n')\nsys.stderr.flush()\n\
+         time.sleep(60)\n",
+    );
+    // The handshake: the test's own write lock on the database fails for
+    // as long as the stand-in holds its connection.
+    let handshake_db = db.to_string_lossy().to_string();
+    let handshake = std::thread::spawn(move || {
+        let probe = "import sqlite3, sys\nc = sqlite3.connect(sys.argv[1], timeout=0)\n\
+                     c.execute('BEGIN EXCLUSIVE')\n";
+        let by = Instant::now() + std::time::Duration::from_secs(5);
+        while Instant::now() < by {
+            let locked = run_python(&["-c", probe, &handshake_db])
+                .map(|status| !status.success())
+                .unwrap_or(false);
+            if locked {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        false
+    });
+    {
+        let _held = hold_snapshot_script(script);
+        let outcome = registry_snapshot_about_until(
+            &db,
+            &[],
+            Instant::now() + std::time::Duration::from_secs(3),
+        );
+        match late_stages(&outcome) {
+            Some(stages) => {
+                if stages.opening.is_none() {
+                    wrong.push("opened, never closed: the opening was not observed".to_string());
+                }
+                if stages.closed.is_some() || stages.open_to_close.is_some() {
+                    wrong.push("opened, never closed: a closing was made up".to_string());
+                }
+            }
+            None => wrong.push("opened, never closed: the read is not late".to_string()),
+        }
+    }
+    if let Some(found) = readers_alive("opened, never closed") {
+        wrong.push(found);
+    }
+    match handshake.join() {
+        Ok(true) => {}
+        _ => wrong.push("opened, never closed: the handshake did not see the lock".to_string()),
+    }
+
+    // Done, and read in only after the deadline.
+    let script = stand_in_script(
+        dir.path(),
+        "import sys\nsys.stdout.buffer.write(b'{\"ok\":true,\"pairing_transactions\":{\"present\":false}}')\n",
+    );
+    {
+        let _held = hold_snapshot_script(script);
+        let _hook = on_before_snapshot_collect(|| {
+            std::thread::sleep(std::time::Duration::from_millis(700));
+        });
+        let outcome = registry_snapshot_about_until(
+            &db,
+            &[],
+            Instant::now() + std::time::Duration::from_millis(300),
+        );
+        match &outcome {
+            Err(SnapshotFailure::TimedOut { cleanup, stages }) => {
+                if !cleanup.is_zero() {
+                    wrong.push("collected late: something had to be cleaned up".to_string());
+                }
+                if stages.spawned.is_none()
+                    || stages.collected.is_none()
+                    || stages.checked.is_none()
+                {
+                    wrong.push("collected late: the stages it did reach are not kept".to_string());
+                }
+            }
+            _ => wrong
+                .push("collected late: a good success object read in late is taken".to_string()),
+        }
+    }
+    if let Some(found) = readers_alive("collected late") {
+        wrong.push(found);
+    }
+
+    // Done in time: taken, with every stage observed.
+    {
+        let outcome = registry_snapshot_about_until(
+            &db,
+            &[("pairing-attempt-1", [0xa5; 4])],
+            Instant::now() + std::time::Duration::from_secs(30),
+        );
+        let stages: SnapshotStages = match &outcome {
+            Ok(timed) => {
+                if !timed.text.contains("\"matches\"") || !timed.text.contains("\"ok\"") {
+                    wrong.push("in time: the lookups are not in the output".to_string());
+                }
+                timed.stages.clone()
+            }
+            Err(_) => {
+                wrong.push("in time: the read is not taken".to_string());
+                SnapshotStages::begun()
+            }
+        };
+        if stages.spawned.is_none()
+            || stages.opening.is_none()
+            || stages.closed.is_none()
+            || stages.open_to_close.is_none()
+            || stages.collected.is_none()
+            || stages.checked.is_none()
+            || stages.given_up.is_some()
+        {
+            wrong.push("in time: not every stage was observed".to_string());
+        }
+    }
+    if let Some(found) = readers_alive("in time") {
+        wrong.push(found);
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
 }
 
 /// An exit status as a real child produced it, for synthetic logs.

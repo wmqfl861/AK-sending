@@ -2375,6 +2375,270 @@ fn after_the_cut() {
     });
 }
 
+thread_local! {
+    /// The interpreters a snapshot or a fixture tries while a test holds
+    /// them; `None` are the usual ones.
+    static HELD_INTERPRETERS: std::cell::RefCell<Option<Vec<Vec<std::ffi::OsString>>>> =
+        const { std::cell::RefCell::new(None) };
+
+    /// The script a snapshot runs while a test holds it; `None` is the
+    /// repository's.
+    static HELD_SNAPSHOT_SCRIPT: std::cell::RefCell<Option<std::path::PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+
+    /// What this thread's next snapshots call once the interpreter has
+    /// ended and before its pipes are read in, while a test holds it;
+    /// `None` is nothing.
+    static BEFORE_SNAPSHOT_COLLECT: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Has the snapshots and the fixtures of this thread try `candidates`, in
+/// order, until the guard is dropped (a test's fixture).
+pub fn hold_interpreters(candidates: Vec<Vec<std::ffi::OsString>>) -> impl Drop {
+    struct Held;
+    impl Drop for Held {
+        fn drop(&mut self) {
+            HELD_INTERPRETERS.with(|slot| *slot.borrow_mut() = None);
+        }
+    }
+    HELD_INTERPRETERS.with(|slot| *slot.borrow_mut() = Some(candidates));
+    Held
+}
+
+/// Has the snapshots of this thread run `script` until the guard is
+/// dropped (a test's fixture).
+pub fn hold_snapshot_script(script: std::path::PathBuf) -> impl Drop {
+    struct Held;
+    impl Drop for Held {
+        fn drop(&mut self) {
+            HELD_SNAPSHOT_SCRIPT.with(|slot| *slot.borrow_mut() = None);
+        }
+    }
+    HELD_SNAPSHOT_SCRIPT.with(|slot| *slot.borrow_mut() = Some(script));
+    Held
+}
+
+/// Has the snapshots of this thread call `hook` once the interpreter has
+/// ended and before its pipes are read in, until the guard is dropped (a
+/// test's fixture: a parent that collects late).
+pub fn on_before_snapshot_collect(hook: impl FnMut() + 'static) -> impl Drop {
+    struct Set;
+    impl Drop for Set {
+        fn drop(&mut self) {
+            BEFORE_SNAPSHOT_COLLECT.with(|slot| *slot.borrow_mut() = None);
+        }
+    }
+    BEFORE_SNAPSHOT_COLLECT.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+    Set
+}
+
+fn before_snapshot_collect() {
+    BEFORE_SNAPSHOT_COLLECT.with(|slot| {
+        if let Some(hook) = slot.borrow_mut().as_mut() {
+            hook();
+        }
+    });
+}
+
+/// The top-level members of `text` as `(key, raw value)` when `text` is
+/// one JSON object and nothing else, written strictly: strings with JSON's
+/// escapes only and no raw control character, numbers by JSON's grammar,
+/// `true`, `false` and `null`, and no other whitespace than JSON's. `None`
+/// for anything else (review 23: what a snapshot hands over is judged by
+/// this, not by the lenient scan a report uses to show text).
+fn strict_object(text: &str) -> Option<Vec<(&str, &str)>> {
+    let bytes = text.as_bytes();
+    let mut at = 0;
+    fn space(bytes: &[u8], at: &mut usize) {
+        while matches!(bytes.get(*at), Some(b' ' | b'\t' | b'\n' | b'\r')) {
+            *at += 1;
+        }
+    }
+    fn string(bytes: &[u8], at: &mut usize) -> bool {
+        if bytes.get(*at) != Some(&b'"') {
+            return false;
+        }
+        *at += 1;
+        while let Some(&byte) = bytes.get(*at) {
+            match byte {
+                b'"' => {
+                    *at += 1;
+                    return true;
+                }
+                b'\\' => match bytes.get(*at + 1) {
+                    Some(b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't') => *at += 2,
+                    Some(b'u')
+                        if bytes
+                            .get(*at + 2..*at + 6)
+                            .is_some_and(|hex| hex.iter().all(u8::is_ascii_hexdigit)) =>
+                    {
+                        *at += 6
+                    }
+                    _ => return false,
+                },
+                0..=0x1f => return false,
+                _ => *at += 1,
+            }
+        }
+        false
+    }
+    fn number(bytes: &[u8], at: &mut usize) -> bool {
+        let start = *at;
+        if bytes.get(*at) == Some(&b'-') {
+            *at += 1;
+        }
+        match bytes.get(*at) {
+            Some(b'0') => *at += 1,
+            Some(b'1'..=b'9') => {
+                while bytes.get(*at).is_some_and(u8::is_ascii_digit) {
+                    *at += 1;
+                }
+            }
+            _ => return false,
+        }
+        if bytes.get(*at) == Some(&b'.') {
+            *at += 1;
+            if !bytes.get(*at).is_some_and(u8::is_ascii_digit) {
+                return false;
+            }
+            while bytes.get(*at).is_some_and(u8::is_ascii_digit) {
+                *at += 1;
+            }
+        }
+        if matches!(bytes.get(*at), Some(b'e' | b'E')) {
+            *at += 1;
+            if matches!(bytes.get(*at), Some(b'+' | b'-')) {
+                *at += 1;
+            }
+            if !bytes.get(*at).is_some_and(u8::is_ascii_digit) {
+                return false;
+            }
+            while bytes.get(*at).is_some_and(u8::is_ascii_digit) {
+                *at += 1;
+            }
+        }
+        *at > start
+    }
+    fn literal(bytes: &[u8], at: &mut usize, word: &[u8]) -> bool {
+        if bytes.get(*at..*at + word.len()) == Some(word) {
+            *at += word.len();
+            true
+        } else {
+            false
+        }
+    }
+    fn value(bytes: &[u8], at: &mut usize, depth: usize) -> bool {
+        if depth > 64 {
+            return false;
+        }
+        space(bytes, at);
+        match bytes.get(*at) {
+            Some(b'"') => string(bytes, at),
+            Some(b'{') => {
+                *at += 1;
+                space(bytes, at);
+                if bytes.get(*at) == Some(&b'}') {
+                    *at += 1;
+                    return true;
+                }
+                loop {
+                    space(bytes, at);
+                    if !string(bytes, at) {
+                        return false;
+                    }
+                    space(bytes, at);
+                    if bytes.get(*at) != Some(&b':') {
+                        return false;
+                    }
+                    *at += 1;
+                    if !value(bytes, at, depth + 1) {
+                        return false;
+                    }
+                    space(bytes, at);
+                    match bytes.get(*at) {
+                        Some(b',') => *at += 1,
+                        Some(b'}') => {
+                            *at += 1;
+                            return true;
+                        }
+                        _ => return false,
+                    }
+                }
+            }
+            Some(b'[') => {
+                *at += 1;
+                space(bytes, at);
+                if bytes.get(*at) == Some(&b']') {
+                    *at += 1;
+                    return true;
+                }
+                loop {
+                    if !value(bytes, at, depth + 1) {
+                        return false;
+                    }
+                    space(bytes, at);
+                    match bytes.get(*at) {
+                        Some(b',') => *at += 1,
+                        Some(b']') => {
+                            *at += 1;
+                            return true;
+                        }
+                        _ => return false,
+                    }
+                }
+            }
+            Some(b't') => literal(bytes, at, b"true"),
+            Some(b'f') => literal(bytes, at, b"false"),
+            Some(b'n') => literal(bytes, at, b"null"),
+            Some(b'-' | b'0'..=b'9') => number(bytes, at),
+            _ => false,
+        }
+    }
+    space(bytes, &mut at);
+    if bytes.get(at) != Some(&b'{') {
+        return None;
+    }
+    at += 1;
+    let mut members = Vec::new();
+    space(bytes, &mut at);
+    if bytes.get(at) == Some(&b'}') {
+        at += 1;
+    } else {
+        loop {
+            space(bytes, &mut at);
+            let key_from = at;
+            if !string(bytes, &mut at) {
+                return None;
+            }
+            // The key's content, between its quotes, as written.
+            let key = &text[key_from + 1..at - 1];
+            space(bytes, &mut at);
+            if bytes.get(at) != Some(&b':') {
+                return None;
+            }
+            at += 1;
+            space(bytes, &mut at);
+            let from = at;
+            if !value(bytes, &mut at, 1) {
+                return None;
+            }
+            members.push((key, &text[from..at]));
+            space(bytes, &mut at);
+            match bytes.get(at) {
+                Some(b',') => at += 1,
+                Some(b'}') => {
+                    at += 1;
+                    break;
+                }
+                _ => return None,
+            }
+        }
+    }
+    space(bytes, &mut at);
+    (at == bytes.len()).then_some(members)
+}
+
 #[derive(Clone)]
 struct Registry {
     log: LineLog,
@@ -2461,9 +2725,12 @@ pub fn set_decision_cursor(log: &LineLog, from: usize) {
     });
 }
 
-/// The interpreters a snapshot tries, in order: `AK_T03_PYTHON` when set;
-/// else the usual names from the PATH.
+/// The interpreters a snapshot tries, in order: the ones a test holds;
+/// else `AK_T03_PYTHON` when set; else the usual names from the PATH.
 fn interpreters() -> Vec<Vec<std::ffi::OsString>> {
+    if let Some(held) = HELD_INTERPRETERS.with(|slot| slot.borrow().clone()) {
+        return held;
+    }
     match std::env::var_os("AK_T03_PYTHON") {
         Some(python) => vec![vec![python]],
         None if cfg!(windows) => vec![
@@ -2475,15 +2742,25 @@ fn interpreters() -> Vec<Vec<std::ffi::OsString>> {
     }
 }
 
-/// For the tests of a snapshot: the first interpreter a snapshot would
-/// try, run with `-I` and `args`.
+/// For the tests of a snapshot: an interpreter run with `-I` and `args`,
+/// the first of [`interpreters`] that starts — the next is tried only
+/// when one does not start, as a snapshot does.
 pub fn run_python(args: &[&str]) -> std::io::Result<std::process::ExitStatus> {
-    let first = &interpreters()[0];
-    Command::new(&first[0])
-        .args(&first[1..])
-        .arg("-I")
-        .args(args)
-        .status()
+    let mut last = None;
+    for candidate in interpreters() {
+        match Command::new(&candidate[0])
+            .args(&candidate[1..])
+            .arg("-I")
+            .args(args)
+            .status()
+        {
+            Ok(status) => return Ok(status),
+            Err(error) => last = Some(error),
+        }
+    }
+    Err(last.unwrap_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::NotFound, "no interpreter was tried")
+    }))
 }
 
 /// One read of the registry database: the snapshot script's output, when
@@ -2669,8 +2946,51 @@ impl SnapshotFailure {
 }
 
 /// A pipe read to its end on a thread of its own: what it gave.
+/// The snapshot's reader threads that are running, by the thread that
+/// started their snapshot, for a test that checks its own were all joined.
+static SNAPSHOT_READERS: std::sync::Mutex<Vec<std::thread::ThreadId>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// How many of the snapshot's reader threads started by this thread have
+/// not ended.
+pub fn snapshot_readers_alive() -> usize {
+    let me = std::thread::current().id();
+    SNAPSHOT_READERS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .iter()
+        .filter(|thread| **thread == me)
+        .count()
+}
+
+/// Counts a snapshot's reader thread while it runs.
+struct Reading(std::thread::ThreadId);
+
+impl Reading {
+    fn start() -> Reading {
+        let me = std::thread::current().id();
+        SNAPSHOT_READERS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(me);
+        Reading(me)
+    }
+}
+
+impl Drop for Reading {
+    fn drop(&mut self) {
+        let mut readers = SNAPSHOT_READERS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(at) = readers.iter().position(|thread| *thread == self.0) {
+            readers.swap_remove(at);
+        }
+    }
+}
+
 fn read_all(pipe: Option<impl Read + Send + 'static>) -> std::thread::JoinHandle<Vec<u8>> {
     std::thread::spawn(move || {
+        let _reading = Reading::start();
         let mut bytes = Vec::new();
         if let Some(mut pipe) = pipe {
             let _ = pipe.read_to_end(&mut bytes);
@@ -2696,6 +3016,7 @@ struct ReadErr {
 
 fn read_stderr(pipe: impl Read + Send + 'static) -> std::thread::JoinHandle<ReadErr> {
     std::thread::spawn(move || {
+        let _reading = Reading::start();
         let mut reader = BufReader::new(pipe);
         let mut read = ReadErr::default();
         let mut raw = Vec::new();
@@ -2757,9 +3078,14 @@ pub fn registry_snapshot_about_until(
     deadline: Instant,
 ) -> Result<TimedSnapshot, SnapshotFailure> {
     count_snapshot_run();
-    let script = workspace_root()
-        .join("scripts")
-        .join("t03_pairing_snapshot.py");
+    // A test's stand-in script while one is held.
+    let script = HELD_SNAPSHOT_SCRIPT
+        .with(|slot| slot.borrow().clone())
+        .unwrap_or_else(|| {
+            workspace_root()
+                .join("scripts")
+                .join("t03_pairing_snapshot.py")
+        });
     let specs: Vec<String> = about
         .iter()
         .map(|(alias, prefix)| {
@@ -2769,7 +3095,7 @@ pub fn registry_snapshot_about_until(
         .collect();
     let candidates = interpreters();
     let mut stages = SnapshotStages::begun();
-    if Instant::now() >= deadline {
+    if clock_now() >= deadline {
         stages.given_up = Some((Instant::now(), std::time::Duration::ZERO));
         return Err(SnapshotFailure::TimedOut {
             cleanup: std::time::Duration::ZERO,
@@ -2778,6 +3104,14 @@ pub fn registry_snapshot_about_until(
     }
     let mut failure = SnapshotFailure::Interpreter("no interpreter was tried".to_string());
     for candidate in candidates {
+        // Before every start: a start needs budget.
+        if clock_now() >= deadline {
+            stages.given_up = Some((Instant::now(), std::time::Duration::ZERO));
+            return Err(SnapshotFailure::TimedOut {
+                cleanup: std::time::Duration::ZERO,
+                stages: Box::new(stages),
+            });
+        }
         let mut command = Command::new(&candidate[0]);
         command
             .args(&candidate[1..])
@@ -2797,7 +3131,15 @@ pub fn registry_snapshot_about_until(
                 child
             }
             Err(error) => {
-                failure = SnapshotFailure::Interpreter(error.to_string());
+                failure = SnapshotFailure::Interpreter(io_error_kept(&error));
+                // And when one fails: a start may have used up the budget.
+                if clock_now() >= deadline {
+                    stages.given_up = Some((Instant::now(), std::time::Duration::ZERO));
+                    return Err(SnapshotFailure::TimedOut {
+                        cleanup: std::time::Duration::ZERO,
+                        stages: Box::new(stages),
+                    });
+                }
                 continue;
             }
         };
@@ -2808,7 +3150,7 @@ pub fn registry_snapshot_about_until(
             match child.try_wait() {
                 Ok(Some(status)) => break Ok(status),
                 Ok(None) => {
-                    if Instant::now() >= deadline {
+                    if clock_now() >= deadline {
                         break Err(None);
                     }
                     std::thread::sleep(std::time::Duration::from_millis(10));
@@ -2830,6 +3172,9 @@ pub fn registry_snapshot_about_until(
                 stages: Box::new(stages),
             });
         }
+        // The interpreter is over; a test may hold the parent here before
+        // it reads the pipes in.
+        before_snapshot_collect();
         let stdout = stdout.join().unwrap_or_default();
         let read = stderr.join().unwrap_or_default();
         stages.collected = Some(Instant::now());
@@ -2862,21 +3207,54 @@ pub fn registry_snapshot_about_until(
                 stages: Box::new(stages),
             });
         }
-        let text = String::from_utf8_lossy(&stdout).trim().to_string();
-        if !is_json_object(&text) {
-            stages.checked = Some(Instant::now());
-            return Err(SnapshotFailure::InvalidOutput(
-                "not one JSON object".to_string(),
-                Box::new(stages),
-            ));
+        let text = match String::from_utf8(stdout) {
+            Ok(text) => text.trim().to_string(),
+            Err(_) => {
+                stages.checked = Some(Instant::now());
+                return Err(SnapshotFailure::InvalidOutput(
+                    "not UTF-8".to_string(),
+                    Box::new(stages),
+                ));
+            }
+        };
+        // A success is one JSON object, written strictly, with exactly one
+        // `ok` at the top level that is `true`. `ok:false` in time is the
+        // database being unavailable; anything else is no output to go by
+        // (review 23).
+        let ok = strict_object(&text).map(|members| {
+            members
+                .iter()
+                .filter(|(key, _)| *key == "ok")
+                .map(|(_, value)| *value)
+                .collect::<Vec<&str>>()
+        });
+        #[derive(PartialEq, Eq)]
+        enum Judged {
+            Taken,
+            Unavailable,
+            Invalid(&'static str),
         }
-        if json_member(&text, "ok") == Some("false") {
+        let judged = match ok.as_deref() {
+            None => Judged::Invalid("not one JSON object, written strictly"),
+            Some([]) => Judged::Invalid("no `ok` at the top level"),
+            Some([value]) if *value == "true" => Judged::Taken,
+            Some([value]) if *value == "false" => Judged::Unavailable,
+            Some([_]) => Judged::Invalid("`ok` is not a boolean"),
+            Some(_) => Judged::Invalid("`ok` more than once"),
+        };
+        if judged != Judged::Taken {
             stages.checked = Some(Instant::now());
-            return Err(SnapshotFailure::Unavailable(text, Box::new(stages)));
+            return Err(match judged {
+                Judged::Unavailable => SnapshotFailure::Unavailable(text, Box::new(stages)),
+                Judged::Invalid(why) => {
+                    SnapshotFailure::InvalidOutput(why.to_string(), Box::new(stages))
+                }
+                Judged::Taken => unreachable!("handled above"),
+            });
         }
         stages.checked = Some(Instant::now());
         // The deadline is absolute: read and checked after it is still late.
-        if Instant::now() >= deadline {
+        if clock_now() >= deadline {
             stages.given_up = Some((Instant::now(), std::time::Duration::ZERO));
             return Err(SnapshotFailure::TimedOut {
                 cleanup: std::time::Duration::ZERO,
@@ -2893,20 +3271,6 @@ pub fn registry_snapshot_about_until(
     Err(failure)
 }
 
-/// Whether `text` is one JSON object and nothing else.
-fn is_json_object(text: &str) -> bool {
-    let mut at = 0;
-    skip_json_space(text, &mut at);
-    if text.as_bytes().get(at) != Some(&b'{') {
-        return false;
-    }
-    if !json_skip(text, &mut at) {
-        return false;
-    }
-    skip_json_space(text, &mut at);
-    at == text.len()
-}
-
 /// Moves `*at` past one JSON value; `false` where it cannot.
 fn json_skip(text: &str, at: &mut usize) -> bool {
     skip_json_space(text, at);
@@ -2920,7 +3284,7 @@ fn json_skip(text: &str, at: &mut usize) -> bool {
         b'"' => return json_string(text, at).is_some(),
         b'{' => b'}',
         b'[' => b']',
-        _ => return !json_literal(text, at).is_empty(),
+        _ => return is_json_literal(json_literal(text, at)),
     };
     *at += 1;
     loop {

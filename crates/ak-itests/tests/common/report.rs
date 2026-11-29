@@ -1496,6 +1496,8 @@ pub struct Frozen {
     /// When the snapshot script was started and when it had ended.
     pub snapshot_from_ms: Option<u128>,
     pub snapshot_to_ms: Option<u128>,
+    /// What could be timed of that run of the script, when it ran.
+    pub stages: Option<SnapshotStages>,
 }
 
 /// The first four bytes of every pairing id that `lines` name where the
@@ -1594,8 +1596,10 @@ pub fn freeze(logs: &[(&str, &LineLog)]) -> Frozen {
         .collect();
     // The one read of the database: the lookups and the global snapshot
     // come out of it together.
+    let mut stages = None;
     let snapshot = registry.as_ref().map(|registry| {
         registry_snapshot_about_until(&registry.db, &about, Instant::now() + SNAPSHOT_BUDGET)
+            .inspect(|timed| stages = Some(timed.stages.clone()))
     });
     let (transactions, snapshot, snapshot_from_ms, snapshot_to_ms) = match snapshot {
         None => (None, SnapshotFailure::NoDatabase.report(), None, None),
@@ -1631,6 +1635,7 @@ pub fn freeze(logs: &[(&str, &LineLog)]) -> Frozen {
         snapshot,
         snapshot_from_ms,
         snapshot_to_ms,
+        stages,
     }
 }
 
@@ -1690,6 +1695,10 @@ impl Frozen {
             self.cut_at_ms.saturating_sub(self.origin),
             self.snapshot
         ));
+        if let Some(stages) = &self.stages {
+            report.push('\n');
+            report.push_str(&stages.describe());
+        }
         report
     }
 
@@ -2246,14 +2255,117 @@ pub fn run_python(args: &[&str]) -> std::io::Result<std::process::ExitStatus> {
         .status()
 }
 
-/// One read of the registry database: the snapshot script's output and
-/// when the read ran.
+/// One read of the registry database: the snapshot script's output, when
+/// the read ran, and what could be timed of it.
 #[derive(Debug, Clone)]
 pub struct TimedSnapshot {
     /// The script's output: one JSON object.
     pub text: String,
     pub started: Instant,
     pub ended: Instant,
+    /// What the parent could time of the run.
+    pub stages: SnapshotStages,
+}
+
+/// What the parent could time of one run of the snapshot script (plan of
+/// 2026-11-29, the second supplementary plan). Every moment is on the
+/// parent's monotonic clock, and the stages before the script opens the
+/// database — the interpreter's start, its imports, its being scheduled —
+/// are one stage: what the report calls the marker before opening is read
+/// when the parent reads that line. The script's two markers travel on its
+/// stderr, only when the parent turned them on for that one child. A marker
+/// that did not arrive is `None`: not observed, which is all a report may
+/// say of it.
+#[derive(Debug, Clone)]
+pub struct SnapshotStages {
+    /// The call began.
+    pub started: Instant,
+    /// The interpreter was started; `None` when none could be.
+    pub spawned: Option<Instant>,
+    /// The script's marker before it opened the database was read.
+    pub opening: Option<Instant>,
+    /// The script's marker after it closed the database was read.
+    pub closed: Option<Instant>,
+    /// The script's own measure, from its opening marker to its closing
+    /// marker.
+    pub open_to_close: Option<std::time::Duration>,
+    /// Both pipes were read to their end.
+    pub collected: Option<Instant>,
+    /// The exit, the output and its being one JSON object were checked.
+    pub checked: Option<Instant>,
+    /// The deadline passed: when the parent decided so, and how long taking
+    /// the interpreter back took (nothing, when it was already over).
+    pub given_up: Option<(Instant, std::time::Duration)>,
+}
+
+impl SnapshotStages {
+    /// The record of a call that begins now.
+    pub fn begun() -> SnapshotStages {
+        SnapshotStages::nothing_at(Instant::now())
+    }
+
+    /// A record begun at `started` in which nothing was observed: for a
+    /// test that states a snapshot by hand.
+    pub fn nothing_at(started: Instant) -> SnapshotStages {
+        SnapshotStages {
+            started,
+            spawned: None,
+            opening: None,
+            closed: None,
+            open_to_close: None,
+            collected: None,
+            checked: None,
+            given_up: None,
+        }
+    }
+
+    fn ms(&self, at: Instant) -> u128 {
+        at.saturating_duration_since(self.started).as_millis()
+    }
+
+    /// The stages as a report prints them: each from the start of the call,
+    /// in whole milliseconds; what was not observed says so.
+    pub fn describe(&self) -> String {
+        let at = |moment: Option<Instant>| {
+            moment.map_or("not observed".to_string(), |at| {
+                format!("+{} ms", self.ms(at))
+            })
+        };
+        let mut text = format!(
+            "stages of the snapshot, each from the start of the call: the interpreter started {}; \
+             the script's marker before opening the database was read {}; the marker after \
+             closing it was read {}",
+            at(self.spawned),
+            at(self.opening),
+            at(self.closed)
+        );
+        if let Some(open_to_close) = self.open_to_close {
+            // The script's clock moves in steps (on Windows of Python 3.12
+            // they are tens of milliseconds): a read shorter than a step
+            // reads 0, which is a measure, not a missing one.
+            text.push_str(&format!(
+                " (the script's own measure from opening to closing: {} ms{})",
+                open_to_close.as_millis(),
+                if open_to_close.is_zero() {
+                    " — shorter than one step of the script's clock"
+                } else {
+                    ""
+                }
+            ));
+        }
+        text.push_str(&format!(
+            "; both pipes were read {}; the output was checked {}",
+            at(self.collected),
+            at(self.checked)
+        ));
+        if let Some((moment, cleanup)) = self.given_up {
+            text.push_str(&format!(
+                "; the deadline passed at +{} ms and taking the interpreter back took {cleanup:?}",
+                self.ms(moment)
+            ));
+        }
+        text
+    }
 }
 
 /// Why the registry database could not be read. None of these says "no
@@ -2265,43 +2377,63 @@ pub enum SnapshotFailure {
     NoDatabase,
     /// No interpreter could be started; the last start error.
     Interpreter(String),
-    /// The deadline passed; the interpreter was killed, and how long
-    /// taking it back took.
-    TimedOut { cleanup: std::time::Duration },
+    /// The deadline passed; the interpreter was killed, how long taking it
+    /// back took, and what was timed before.
+    TimedOut {
+        cleanup: std::time::Duration,
+        stages: Box<SnapshotStages>,
+    },
     /// The interpreter exited with a status that is not success.
     Exited {
         status: std::process::ExitStatus,
         stderr: String,
+        stages: Box<SnapshotStages>,
     },
     /// It exited well, but the output is not what was asked for.
-    InvalidOutput(String),
+    InvalidOutput(String, Box<SnapshotStages>),
     /// One JSON object with `ok: false`: the database could not be read.
-    Unavailable(String),
+    Unavailable(String, Box<SnapshotStages>),
 }
 
 impl SnapshotFailure {
-    /// The reason as a report prints it.
-    pub fn report(&self) -> String {
+    /// What was timed of the run, when an interpreter was run.
+    pub fn stages(&self) -> Option<&SnapshotStages> {
         match self {
+            SnapshotFailure::TimedOut { stages, .. }
+            | SnapshotFailure::Exited { stages, .. }
+            | SnapshotFailure::InvalidOutput(_, stages)
+            | SnapshotFailure::Unavailable(_, stages) => Some(stages),
+            SnapshotFailure::NoDatabase | SnapshotFailure::Interpreter(_) => None,
+        }
+    }
+
+    /// The reason as a report prints it, with what was timed of the run.
+    pub fn report(&self) -> String {
+        let mut text = match self {
             SnapshotFailure::NoDatabase => {
                 "not taken: no registry database was registered on this thread".to_string()
             }
             SnapshotFailure::Interpreter(error) => {
                 format!("not taken: cannot start the interpreter ({error})")
             }
-            SnapshotFailure::TimedOut { cleanup } => format!(
+            SnapshotFailure::TimedOut { cleanup, .. } => format!(
                 "not taken: the snapshot did not end within its budget (taking the interpreter back took {cleanup:?})"
             ),
-            SnapshotFailure::Exited { status, stderr } => {
+            SnapshotFailure::Exited { status, stderr, .. } => {
                 format!("not taken: exit status {status}; stderr: {stderr}")
             }
-            SnapshotFailure::InvalidOutput(why) => {
+            SnapshotFailure::InvalidOutput(why, _) => {
                 format!("not taken: the snapshot's output is not usable ({why})")
             }
-            SnapshotFailure::Unavailable(output) => {
+            SnapshotFailure::Unavailable(output, _) => {
                 format!("not taken: the database could not be read: {output}")
             }
+        };
+        if let Some(stages) = self.stages() {
+            text.push_str("; ");
+            text.push_str(&stages.describe());
         }
+        text
     }
 }
 
@@ -2316,6 +2448,64 @@ fn read_all(pipe: Option<impl Read + Send + 'static>) -> std::thread::JoinHandle
     })
 }
 
+/// The environment variable that turns the snapshot script's two stage
+/// markers on: set by the parent for that one child only.
+const STAGE_ENV: &str = "AK_SNAPSHOT_STAGES";
+
+/// How each of the script's stage markers begins.
+const STAGE_MARK: &str = "AK_SNAPSHOT_STAGE=";
+
+/// An interpreter's stderr, read on a thread of its own: what it gave, and
+/// when each line of it was read.
+#[derive(Default)]
+struct ReadErr {
+    text: Vec<u8>,
+    lines: Vec<(Instant, String)>,
+}
+
+fn read_stderr(pipe: impl Read + Send + 'static) -> std::thread::JoinHandle<ReadErr> {
+    std::thread::spawn(move || {
+        let mut reader = BufReader::new(pipe);
+        let mut read = ReadErr::default();
+        let mut raw = Vec::new();
+        loop {
+            raw.clear();
+            match reader.read_until(b'\n', &mut raw) {
+                Ok(0) => break,
+                Ok(_) => {
+                    let at = Instant::now();
+                    read.text.extend_from_slice(&raw);
+                    read.lines
+                        .push((at, String::from_utf8_lossy(&raw).trim_end().to_string()));
+                }
+                Err(_) => break,
+            }
+        }
+        read
+    })
+}
+
+/// The script's stage markers, as read: the first of each is the one.
+fn stage_marks(lines: &[(Instant, String)], stages: &mut SnapshotStages) {
+    for (at, line) in lines {
+        let Some(mark) = line.trim_start().strip_prefix(STAGE_MARK) else {
+            continue;
+        };
+        if mark == "opening" {
+            if stages.opening.is_none() {
+                stages.opening = Some(*at);
+            }
+        } else if let Some(nanos) = mark.strip_prefix("closed:") {
+            if stages.closed.is_none() {
+                if let Ok(nanos) = nanos.trim().parse::<u64>() {
+                    stages.closed = Some(*at);
+                    stages.open_to_close = Some(std::time::Duration::from_nanos(nanos));
+                }
+            }
+        }
+    }
+}
+
 /// `scripts/t03_pairing_snapshot.py` on the registry database once, within
 /// `deadline`: the global snapshot, and under `about` the transactions
 /// whose pairing ids start with given four bytes, each under its alias —
@@ -2323,9 +2513,13 @@ fn read_all(pipe: Option<impl Read + Send + 'static>) -> std::thread::JoinHandle
 /// read; the bytes looked up are never printed. The interpreter is
 /// `AK_T03_PYTHON` when set; else the usual names are tried from the PATH
 /// in turn (`python`, `python3`, `py -3` on Windows; `python3`, `python`
-/// elsewhere) and the first that starts is used. Reading both pipes,
-/// checking the exit and the output all count against the deadline; when it
-/// passes, the interpreter is killed and waited for.
+/// elsewhere) and the first that starts is used. The deadline is absolute:
+/// it is looked at before anything is started, while the interpreter runs,
+/// and again once both pipes are read and the output checked — a result the
+/// parent only holds after it does not count. When it passes while the
+/// interpreter runs, the interpreter is killed and waited for. What could
+/// be timed of the run is kept with the outcome, be it a snapshot or the
+/// reason there is none.
 pub fn registry_snapshot_about_until(
     db: &std::path::Path,
     about: &[(&str, [u8; 4])],
@@ -2343,7 +2537,14 @@ pub fn registry_snapshot_about_until(
         })
         .collect();
     let candidates = interpreters();
-    let started = Instant::now();
+    let mut stages = SnapshotStages::begun();
+    if Instant::now() >= deadline {
+        stages.given_up = Some((Instant::now(), std::time::Duration::ZERO));
+        return Err(SnapshotFailure::TimedOut {
+            cleanup: std::time::Duration::ZERO,
+            stages: Box::new(stages),
+        });
+    }
     let mut failure = SnapshotFailure::Interpreter("no interpreter was tried".to_string());
     for candidate in candidates {
         let mut command = Command::new(&candidate[0]);
@@ -2352,6 +2553,7 @@ pub fn registry_snapshot_about_until(
             .arg("-I")
             .arg(&script)
             .arg(db)
+            .env(STAGE_ENV, "1")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -2359,13 +2561,17 @@ pub fn registry_snapshot_about_until(
             command.arg("--about").arg(spec);
         }
         let mut child = match command.spawn() {
-            Ok(child) => child,
+            Ok(child) => {
+                stages.spawned = Some(Instant::now());
+                child
+            }
             Err(error) => {
                 failure = SnapshotFailure::Interpreter(error.to_string());
                 continue;
             }
         };
-        let readers = (read_all(child.stdout.take()), read_all(child.stderr.take()));
+        let stdout = read_all(child.stdout.take());
+        let stderr = read_stderr(child.stderr.take().expect("stderr piped"));
         // `None` for the error: the deadline passed.
         let outcome: Result<std::process::ExitStatus, Option<std::io::Error>> = loop {
             match child.try_wait() {
@@ -2381,66 +2587,79 @@ pub fn registry_snapshot_about_until(
         };
         let timed_out = matches!(outcome, Err(None));
         if timed_out {
-            let cleanup = Instant::now();
+            let given_up = Instant::now();
             let _ = child.kill();
             let _ = child.wait();
             // The pipes close with the interpreter: the readers end.
-            let _ = readers.0.join();
-            let _ = readers.1.join();
+            let _ = stdout.join();
+            stage_marks(&stderr.join().unwrap_or_default().lines, &mut stages);
+            stages.given_up = Some((given_up, given_up.elapsed()));
             return Err(SnapshotFailure::TimedOut {
-                cleanup: cleanup.elapsed(),
+                cleanup: given_up.elapsed(),
+                stages: Box::new(stages),
             });
         }
-        let (stdout, stderr) = (
-            readers.0.join().unwrap_or_default(),
-            readers.1.join().unwrap_or_default(),
+        let stdout = stdout.join().unwrap_or_default();
+        let read = stderr.join().unwrap_or_default();
+        stages.collected = Some(Instant::now());
+        stage_marks(&read.lines, &mut stages);
+        // What the interpreter said of itself is not for the report.
+        let stderr = redact(
+            &read
+                .lines
+                .iter()
+                .filter(|(_, line)| !line.starts_with(STAGE_MARK))
+                .map(|(_, line)| line.as_str())
+                .collect::<Vec<_>>()
+                .join("\n"),
         );
-        let stderr = redact(&String::from_utf8_lossy(&stderr));
         let status = match outcome {
             Ok(status) => status,
             Err(Some(error)) => {
-                return Err(SnapshotFailure::Unavailable(format!(
-                    "the interpreter could not be waited for: {error}; stderr: {stderr}"
-                )))
+                return Err(SnapshotFailure::Unavailable(
+                    format!("the interpreter could not be waited for: {error}; stderr: {stderr}"),
+                    Box::new(stages),
+                ));
             }
             Err(None) => unreachable!("a timeout returned above"),
         };
         if !status.success() {
-            return Err(SnapshotFailure::Exited { status, stderr });
+            stages.checked = Some(Instant::now());
+            return Err(SnapshotFailure::Exited {
+                status,
+                stderr,
+                stages: Box::new(stages),
+            });
         }
         let text = String::from_utf8_lossy(&stdout).trim().to_string();
         if !is_json_object(&text) {
+            stages.checked = Some(Instant::now());
             return Err(SnapshotFailure::InvalidOutput(
                 "not one JSON object".to_string(),
+                Box::new(stages),
             ));
         }
         if json_member(&text, "ok") == Some("false") {
-            return Err(SnapshotFailure::Unavailable(text));
+            stages.checked = Some(Instant::now());
+            return Err(SnapshotFailure::Unavailable(text, Box::new(stages)));
+        }
+        stages.checked = Some(Instant::now());
+        // The deadline is absolute: read and checked after it is still late.
+        if Instant::now() >= deadline {
+            stages.given_up = Some((Instant::now(), std::time::Duration::ZERO));
+            return Err(SnapshotFailure::TimedOut {
+                cleanup: std::time::Duration::ZERO,
+                stages: Box::new(stages),
+            });
         }
         return Ok(TimedSnapshot {
             text,
-            started,
-            ended: Instant::now(),
+            started: stages.started,
+            ended: stages.checked.unwrap_or_else(Instant::now),
+            stages,
         });
     }
     Err(failure)
-}
-
-/// `scripts/t03_pairing_snapshot.py` on the registry database of this
-/// thread, or the reason it was not taken.
-pub fn registry_snapshot() -> String {
-    match REGISTRY.with(|slot| slot.borrow().as_ref().map(|registry| registry.db.clone())) {
-        None => SnapshotFailure::NoDatabase.report(),
-        Some(db) => registry_snapshot_about(&db, &[]),
-    }
-}
-
-/// The same snapshot with the transactions whose pairing ids start with
-/// given four bytes under an alias, or the reason it was not taken.
-pub fn registry_snapshot_about(db: &std::path::Path, about: &[(&str, [u8; 4])]) -> String {
-    registry_snapshot_about_until(db, about, Instant::now() + SNAPSHOT_BUDGET)
-        .map(|snapshot| snapshot.text)
-        .unwrap_or_else(|failure| failure.report())
 }
 
 /// Whether `text` is one JSON object and nothing else.

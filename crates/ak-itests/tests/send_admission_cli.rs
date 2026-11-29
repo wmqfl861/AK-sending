@@ -49,7 +49,7 @@ mod common;
 use common::report::{
     counts, freeze, frozen_live, frozen_live_with, hold, json_elements, json_members, live_report,
     redact, registry_snapshot_about_until, settle, Frozen, LineLog, Proc, RegistryProc,
-    SnapshotFailure, StopFailure, Stream, TimedLine, TimedSnapshot, Watched,
+    SnapshotFailure, SnapshotStages, StopFailure, Stream, TimedLine, TimedSnapshot, Watched,
 };
 
 // ---- process plumbing -------------------------------------------------------
@@ -1083,12 +1083,26 @@ fn zero_row_lookup(
             _ => format!("{} lookups for the alias {alias:?}", mine.len()),
         });
     };
-    for (key, value) in json_members(mine).expect("a lookup is an object") {
-        match key.as_str() {
-            "matches" if value != "0" => return Err(format!("the lookup names {value} row(s)")),
-            "row" if value != "null" => return Err("the lookup prints a row".to_string()),
-            _ => {}
+    let fields = json_members(mine).expect("a lookup is an object");
+    let field = |name: &str| {
+        fields
+            .iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.as_str())
+    };
+    // Both have to be said: a lookup that is silent on either is no
+    // zero-row lookup (plan of 2026-11-29, the second supplementary plan).
+    match field("matches") {
+        Some("0") => {}
+        Some(value) => return Err(format!("the lookup names {value} row(s)")),
+        None => {
+            return Err("the lookup does not say how many rows it names".to_string());
         }
+    }
+    match field("row") {
+        Some("null") => {}
+        Some(_) => return Err("the lookup prints a row".to_string()),
+        None => return Err("the lookup does not say whether it prints a row".to_string()),
     }
     Ok(())
 }
@@ -1203,7 +1217,9 @@ impl Calibration {
         }
         if let Some(seen) = &self.snapshot {
             let said = match &seen.value {
-                Ok(snapshot) => snapshot.text.clone(),
+                Ok(snapshot) => {
+                    format!("{}\n{}", snapshot.text, snapshot.stages.describe())
+                }
                 Err(failure) => failure.report(),
             };
             text.push_str(&format!("the database said: {}\n", redact(&said)));
@@ -1442,6 +1458,7 @@ fn the_calibration_is_red_without_any_of_its_four_parts() {
             text: text.to_string(),
             started: at(150),
             ended: at(250),
+            stages: SnapshotStages::nothing_at(at(150)),
         }),
         at: at(250),
     };
@@ -1606,6 +1623,10 @@ fn the_calibration_is_red_without_any_of_its_four_parts() {
         "\"matches\": 1, \"row\": {\"state\": \"aborted\"}",
         1,
     );
+    // A lookup silent on either half is no zero-row lookup (plan of
+    // 2026-11-29, the second supplementary plan): both have to be said.
+    let no_count = ZERO_ROWS.replacen("\"matches\": 0, \"row\": null", "\"row\": null", 1);
+    let no_row = ZERO_ROWS.replacen("\"matches\": 0, \"row\": null", "\"matches\": 0", 1);
     let cases: Vec<(&str, &str, &str)> = vec![
         ("the database could not be read", "{\"ok\": false, \"error_kind\": \"missing\"}", "`ok` is false"),
         ("the transactions table is not there", "{\"ok\": true, \"pairing_transactions\": {\"present\": false}}", "the transactions table is not there to look in"),
@@ -1613,6 +1634,8 @@ fn the_calibration_is_red_without_any_of_its_four_parts() {
         ("another alias", "{\"ok\": true, \"pairing_transactions\": {\"rows\": 0}, \"about\": [{\"alias\": \"other\", \"matches\": 0, \"row\": null}]}", "no lookup for the alias \"calibration\""),
         ("one row", &one_row, "the lookup names 1 row(s)"),
         ("two lookups", "{\"ok\": true, \"pairing_transactions\": {\"rows\": 0}, \"about\": [{\"alias\": \"calibration\", \"matches\": 0, \"row\": null}, {\"alias\": \"calibration\", \"matches\": 0, \"row\": null}]}", "2 lookups for the alias \"calibration\""),
+        ("the lookup does not say how many rows", &no_count, "the lookup does not say how many rows it names"),
+        ("the lookup does not say whether it prints a row", &no_row, "the lookup does not say whether it prints a row"),
         ("not one object", "not json", "the output is not one JSON object"),
     ];
     for (name, text, why) in cases {
@@ -1624,19 +1647,38 @@ fn the_calibration_is_red_without_any_of_its_four_parts() {
             "{name}"
         );
     }
-    // A read that could not run to an end.
+    // A read that could not run to an end: its failure says why, and what
+    // was timed before it was given up.
     let mut broken = whole.clone();
+    let mut stages = SnapshotStages::begun();
+    stages.spawned = Some(stages.started + Duration::from_millis(3));
+    stages.opening = Some(stages.started + Duration::from_millis(4_000));
+    stages.given_up = Some((
+        stages.started + Duration::from_secs(10),
+        Duration::from_millis(117),
+    ));
     broken.snapshot = Some(Seen {
         value: Err(SnapshotFailure::TimedOut {
-            cleanup: Duration::ZERO,
+            cleanup: Duration::from_millis(117),
+            stages: Box::new(stages),
         }),
         at: at(200),
     });
+    let said = verdict(&broken).unwrap_err().to_string();
     assert!(
-        matches!(verdict(&broken), Err(CalibrationFailure { missing }) if matches!(&missing[..], [Missing::Lookup(why)] if why.contains("within its budget"))),
-        "{}",
-        verdict(&broken).unwrap_err()
+        said.contains("within its budget"),
+        "the read's failure is the verdict's: {said}"
     );
+    for seen in [
+        "the interpreter started +3 ms",
+        "the script's marker before opening the database was read +4000 ms",
+        "the marker after closing it was read not observed",
+        "both pipes were read not observed",
+        "the deadline passed at +10000 ms",
+        "took 117ms",
+    ] {
+        assert!(said.contains(seen), "{seen:?} is not in:\n{said}");
+    }
     // The failure reads, and names what cannot count.
     let mut broken = whole.clone();
     broken.decision = None;
@@ -1666,12 +1708,15 @@ async fn the_calibration_on_a_real_registry_is_red_without_its_debug_lines() {
     let window = Window::open(CALIBRATION_WINDOW);
     let before = counts();
     let calibration = collect_calibration(&registry, window).await;
+    let own = cost(before, counts());
+    // A step that failed comes first: then nothing was read, and that is not
+    // a count to check (seen in the baseline of 2026-11-29 on S).
+    assert!(calibration.stage.is_none(), "{}", calibration.describe());
     assert_eq!(
-        cost(before, counts()),
+        own,
         (0, 0, 1),
         "the calibration itself settles nothing, freezes nothing and reads the database once"
     );
-    assert!(calibration.stage.is_none(), "{}", calibration.describe());
     assert!(
         calibration
             .taken
@@ -1698,6 +1743,9 @@ async fn the_calibration_on_a_real_registry_is_red_without_its_debug_lines() {
         "{}",
         calibration.describe()
     );
+    if let Ok(read) = &calibration.snapshot.as_ref().expect("read").value {
+        eprintln!("t03 calibration (DEBUG off): {}", read.stages.describe());
+    }
 }
 
 /// …and green on a real registry that writes its DEBUG lines: the four
@@ -1744,6 +1792,20 @@ async fn the_calibration_on_a_real_registry_passes_inside_one_window() {
         window.since(decided_at),
         (window.deadline - window.started).as_millis()
     );
+    // What could be timed of that one read of the database (plan of
+    // 2026-11-29): the two markers were read on a real run.
+    let read = match &calibration.snapshot.as_ref().expect("read").value {
+        Ok(snapshot) => snapshot,
+        Err(failure) => panic!("{}", failure.report()),
+    };
+    assert!(
+        read.stages.opening.is_some()
+            && read.stages.closed.is_some()
+            && read.stages.open_to_close.is_some(),
+        "{}",
+        read.stages.describe()
+    );
+    eprintln!("t03 calibration: {}", read.stages.describe());
 }
 
 /// Plan of 2026-11-28 (round 23, section F): a Prepared that cannot be
@@ -2391,6 +2453,14 @@ fn section<'a>(text: &'a str, name: &str) -> &'a str {
     &rest[..to]
 }
 
+/// How many lines of one process's part of a report state its exit.
+fn exit_status_lines(section: &str) -> usize {
+    section
+        .lines()
+        .filter(|line| line.starts_with("exit status:"))
+        .count()
+}
+
 /// Plan of 2026-11-28 (round 23, sections A and F, and the supplementary
 /// plan of the same day): the chain's failure exits — a send that failed, a
 /// create that ended badly, a create that ended well and named no code, a
@@ -2622,13 +2692,32 @@ fn the_chain_s_failure_exits_print_the_whole_chain_and_no_secret() {
             "{heading} in the send's failure:\n{send}"
         );
     }
-    // The real one-shot: both pipes, one exit status, to its last line.
+    // The real one-shot: both pipes, one line that states its exit, to its
+    // last line. The exit is counted by lines that start with `exit
+    // status:`: what the platform writes after the colon is its own
+    // (`exit code: 1` on Windows, `exit status: 1` on Linux), so counting
+    // the words would count Linux's twice (CI run 46262202130, Ubuntu).
     let own = section(&send, "late-send");
     assert!(
         own.contains(" out: ") && own.contains(" err: "),
         "both pipes of the one-shot:\n{own}"
     );
-    assert_eq!(own.matches("exit status: ").count(), 1, "{own}");
+    assert_eq!(exit_status_lines(own), 1, "{own}");
+    let without = own
+        .lines()
+        .filter(|line| !line.starts_with("exit status:"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let exit_line = own
+        .lines()
+        .find(|line| line.starts_with("exit status:"))
+        .expect("the line that states the exit");
+    assert_eq!(exit_status_lines(&without), 0, "no line, no exit");
+    assert_eq!(
+        exit_status_lines(&format!("{own}\n{exit_line}")),
+        2,
+        "the same line twice is two"
+    );
     let last = failed_send
         .log
         .lines_of(Stream::Stderr)
@@ -2815,26 +2904,42 @@ fn one_failure_freezes_once_however_its_processes_are_listed() {
     );
 }
 
-/// Plan of 2026-11-28 (supplementary): a test that fails while another of
-/// its threads still holds its chain — with a one-shot of the chain in
-/// flight — leaves no process of the chain behind. The roles are synthetic
-/// and the processes are real: four `ak-cli stun-server` and one one-shot
-/// in flight, all started through the list and the guard the three matrix
-/// tests use. "Ended" is read on the five original handles: a handle
-/// answers `try_wait` with a status once its process is gone. A launch
-/// that arrives after the chain ended must start nothing. The test brings
-/// every process down itself, red or green: nothing of it outlives it. The
+/// Plan of 2026-11-28 (supplementary), corrected on 2026-11-29: a test that
+/// fails while another of its threads still holds its chain — with a
+/// one-shot of the chain in flight — leaves no process of the chain behind.
+/// The roles are synthetic and the processes are real: four `ak-cli
+/// stun-server` and one one-shot in flight, all started through the list
+/// and the guard the three matrix tests use. "Ended" is read on the five
+/// original handles: a handle answers `try_wait` with a status once its
+/// process is gone. The thread that plays the failing test thread is let to
+/// fail only after the outer thread has read the five handles (CI run
+/// 46262202130, Ubuntu: the outer thread read them after the guard had
+/// already stopped the chain). Whatever the outer thread saw, it first
+/// brings the chain down and waits for every thread, and asserts after
+/// that. A launch that arrives after the chain ended must start nothing. The
 /// failing thread fails through a real failure exit, so the order is
 /// observed too: the diagnostics are frozen before anything is stopped;
-/// then the list closes, the processes end, the threads are waited for,
-/// and the chain goes last.
+/// then the list closes, the processes end, the threads are waited for, and
+/// the chain goes last.
 #[test]
 fn matrix_guard_reaps_children_while_a_worker_holds_the_chain() {
     use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc::TryRecvError;
     const MARKER: &str = "the test failed on purpose (marker 6d1c)";
     const WAIT: Duration = Duration::from_secs(60);
     const STAND_IN: [&str; 5] = ["stun-server", "--bind", "127.0.0.1", "--port", "0"];
     type Child = Arc<Mutex<std::process::Child>>;
+    /// What the outer thread collects before anything is brought down: the
+    /// five handles as read before the failure was let loose, the failure's
+    /// text, whether the holder still held the chain at that moment, the
+    /// five as read after, and the launch that arrived late.
+    type Seen = (
+        Vec<&'static str>,
+        String,
+        bool,
+        Vec<&'static str>,
+        (RunOutcome, u32),
+    );
     /// Sets its flag when it goes, also on a panic: what a waiting thread
     /// is released by.
     struct Release(Arc<AtomicBool>);
@@ -2870,14 +2975,19 @@ fn matrix_guard_reaps_children_while_a_worker_holds_the_chain() {
     let holder_go = Arc::new(AtomicBool::new(false));
     let late_go = Arc::new(AtomicBool::new(false));
     let (ready_tx, ready_rx) = std::sync::mpsc::channel::<(Vec<Child>, Sends)>();
+    // The outer thread's "now": the player fails only once it has this.
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
     let (holder_ready_tx, holder_ready_rx) = std::sync::mpsc::channel::<()>();
     let (holder_done_tx, holder_done_rx) = std::sync::mpsc::channel::<()>();
     let (gone_tx, gone_rx) = std::sync::mpsc::channel::<String>();
     let (late_tx, late_rx) = std::sync::mpsc::channel::<(RunOutcome, u32)>();
     let began = Instant::now();
+    let mut handles: Vec<Child> = Vec::new();
     // The chain's list, kept past the chain: how the chain ended is read
     // in it once every thread is done.
     let mut ended = None;
+    let mut ready_after = None;
+    let mut gone_after = None;
     std::thread::scope(|scope| {
         let _holder_goes = Release(Arc::clone(&holder_go));
         let _late_goes = Release(Arc::clone(&late_go));
@@ -2946,6 +3056,11 @@ fn matrix_guard_reaps_children_while_a_worker_holds_the_chain() {
             ready_tx
                 .send((handles, chain.sends.clone()))
                 .expect("heard");
+            // The outer thread reads the five handles first; only its
+            // "now" lets this one fail.
+            release_rx
+                .recv_timeout(WAIT)
+                .expect("let to fail by the outer thread");
             // The test thread fails through a real failure exit — its
             // diagnostics are frozen first — and the guard goes with it.
             let chain_of_the_failure = Arc::clone(&chain);
@@ -2960,51 +3075,70 @@ fn matrix_guard_reaps_children_while_a_worker_holds_the_chain() {
             });
             gone_tx.send(text).expect("heard");
         });
-        // The list outlives the chain: it is read once every thread is done.
-        let (handles, list) = ready_rx
-            .recv_timeout(WAIT)
-            .expect("the player reports its five");
-        ended = Some(list);
-        let ready_after = began.elapsed();
-        let before: Vec<&str> = handles.iter().map(state).collect();
-        let gone = gone_rx.recv_timeout(WAIT);
-        let gone_after = began.elapsed();
-        // The holder was not let go: it still holds the chain.
-        let holder_still_holds = holder_done_rx.try_recv().is_err();
-        let after: Vec<&str> = handles.iter().map(state).collect();
-        // A launch that arrives now, with the chain ended.
-        late_go.store(true, Ordering::SeqCst);
-        let late = late_rx.recv_timeout(WAIT);
-        // The fallback, red or green: nothing of this test outlives it.
+
+        // What was seen is collected first, each step with its own reason
+        // to fail; nothing here asserts.
+        let seen = (|| -> Result<Seen, String> {
+            let (five, list) = ready_rx
+                .recv_timeout(WAIT)
+                .map_err(|_| "the player did not report its five in time".to_string())?;
+            handles = five;
+            ended = Some(list);
+            ready_after = Some(began.elapsed());
+            let before = handles.iter().map(state).collect::<Vec<_>>();
+            // The holder was not let go: it still holds the chain. An empty
+            // channel says so; a closed one would not.
+            let holder_still_holds = matches!(holder_done_rx.try_recv(), Err(TryRecvError::Empty));
+            release_tx
+                .send(())
+                .map_err(|_| "the player was gone before it was let to fail".to_string())?;
+            let gone = gone_rx
+                .recv_timeout(WAIT)
+                .map_err(|_| "the failing test thread did not report in time".to_string())?;
+            gone_after = Some(began.elapsed());
+            let after = handles.iter().map(state).collect::<Vec<_>>();
+            // A launch that arrives now, with the chain ended.
+            late_go.store(true, Ordering::SeqCst);
+            let late = late_rx
+                .recv_timeout(WAIT)
+                .map_err(|_| "the late launch was not reported".to_string())?;
+            Ok((before, gone, holder_still_holds, after, late))
+        })();
+        // The fallback, whatever was seen: nothing of this test outlives it.
         for child in &handles {
             let _ = Proc::stop_child(child);
         }
+        // Every waiter is let go, also when the steps above stopped halfway.
+        let _ = release_tx.send(());
         holder_go.store(true, Ordering::SeqCst);
+        late_go.store(true, Ordering::SeqCst);
         let holder_dropped = holder_done_rx.recv_timeout(WAIT);
         let played = player.join();
-        let late = late.unwrap_or_else(|_| {
+
+        let (before, gone, holder_still_holds, after, late) = seen.unwrap_or_else(|why| {
             panic!(
-                "the late launch was not reported (the five were ready {ready_after:?} after \
-                 the test began, the failing test thread was gone {gone_after:?} after it)"
+                "{why} (the five were reported {ready_after:?} after the test began; the failing \
+                 thread was gone {gone_after:?} after it)"
             )
         });
         eprintln!(
-            "observations: the five were ready {ready_after:?} after the test began and the \
-             failing test thread was gone {gone_after:?} after it; on their handles before \
-             {before:?}, after {after:?}; through the list {} one-shot(s) were ever started",
+            "observations: the five were reported {ready_after:?} after the test began and the \
+             failing test thread was gone {gone_after:?} after it; on their handles before it was \
+             let to fail {before:?}, after it was gone {after:?}; through the list {} one-shot(s) \
+             were ever started",
             late.1
         );
         assert!(
             before.iter().all(|state| *state == "running"),
-            "the five were running before: {before:?}"
+            "the five were running before the failing thread was let to fail: {before:?}"
         );
         assert!(
-            gone.as_deref().is_ok_and(|text| text.contains(MARKER)),
+            gone.contains(MARKER),
             "the test thread failed with its marker: {gone:?}"
         );
         assert!(
             holder_still_holds,
-            "the holder had let go before the five were read again"
+            "the holder had let go before the five were read"
         );
         assert_eq!(
             after, ["ended"; 5],
@@ -3026,7 +3160,10 @@ fn matrix_guard_reaps_children_while_a_worker_holds_the_chain() {
     // the diagnostics are frozen, the list closes first, the threads are
     // waited for after the processes, and the chain goes last.
     let (steps, freezes) = ended.expect("the player reported").in_order();
-    eprintln!("observations: the chain ended in the order {steps:?}, with {freezes:?} report(s) frozen before its list closed");
+    eprintln!(
+        "observations: the chain ended in the order {steps:?}, with {freezes:?} report(s) frozen \
+         before its list closed"
+    );
     assert_eq!(
         steps,
         [

@@ -3145,6 +3145,29 @@ c.commit()\n";
         "{snapshot}"
     );
     assert!(snapshot.contains("\"pairing_transactions\""), "{snapshot}");
+    // What could be timed of that one read (plan of 2026-11-29, the second
+    // supplementary plan): on a real run the script's two markers were read
+    // and the report says so, after the JSON, from the frozen copy alone.
+    let stages = frozen.stages.as_ref().expect("the database was read");
+    assert!(
+        stages.spawned.is_some()
+            && stages.opening.is_some()
+            && stages.closed.is_some()
+            && stages.open_to_close.is_some()
+            && stages.collected.is_some()
+            && stages.checked.is_some()
+            && stages.given_up.is_none(),
+        "{}",
+        stages.describe()
+    );
+    assert!(
+        first.contains("stages of the snapshot, each from the start of the call"),
+        "{first}"
+    );
+    assert!(
+        !first.contains("AK_SNAPSHOT_STAGE"),
+        "the markers themselves are not for the report:\n{first}"
+    );
 }
 
 /// Plan of 2026-11-28 (after review 22), section B: with no cursor a
@@ -3218,20 +3241,31 @@ fn a_registry_s_decisions_are_marked_or_listed_and_a_cursor_belongs_to_its_regis
             .contains("[decision]"),
         "the cursor of another registry reached this one"
     );
-    // The failures, each its own.
+    // The failures, each its own, each with what was timed of its run.
     let failure = registry_snapshot_about_until(
         &missing,
         &[("a", [0; 4])],
         std::time::Instant::now() + SNAPSHOT_BUDGET,
     );
     assert!(
-        matches!(failure, Err(SnapshotFailure::Unavailable(_))),
+        matches!(failure, Err(SnapshotFailure::Unavailable { .. })),
         "{failure:?}"
     );
+    // A deadline already passed when the call is made: nothing is started.
     let failure = registry_snapshot_about_until(&missing, &[], std::time::Instant::now());
     assert!(
-        matches!(failure, Err(SnapshotFailure::TimedOut { .. })),
+        matches!(
+            &failure,
+            Err(SnapshotFailure::TimedOut { cleanup, stages })
+                if cleanup.is_zero() && stages.spawned.is_none()
+        ),
         "{failure:?}"
+    );
+    let said = failure.unwrap_err().report();
+    assert!(
+        said.contains("the interpreter started not observed")
+            && said.contains("the deadline passed at +"),
+        "{said}"
     );
 }
 

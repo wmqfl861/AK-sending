@@ -394,54 +394,121 @@ fn panic_text(run: impl FnOnce()) -> String {
 fn redaction_covers_the_word_shapes_review_21_found() {
     let (code, ungrouped) = synthetic_code();
     let long_hex = "f".repeat(32);
-    let cases: Vec<(String, String)> = vec![
-        ("（说明）".into(), "（说明）".into()),
-        ("（192.0.2.7:41）".into(), "（<addr>:41）".into()),
-        ("under “Alpha,Beta”".into(), "under “<name>”".into()),
+    let cases: Vec<(&str, String, String)> = vec![
         (
+            "a note in full-width brackets",
+            "（说明）".into(),
+            "（说明）".into(),
+        ),
+        (
+            "an address in full-width brackets",
+            "（192.0.2.7:41）".into(),
+            "（<addr>:41）".into(),
+        ),
+        (
+            "a name in curly quotes",
+            "under “Alpha,Beta”".into(),
+            "under “<name>”".into(),
+        ),
+        (
+            "an address behind a parenthesis",
             "no candidate accepted the connection (192.0.2.7:41: permission denied)".into(),
             "no candidate accepted the connection (<addr>:41: permission denied)".into(),
         ),
-        (format!("{code}q"), "AKI1-<code>q".into()),
-        (format!("{ungrouped}-suffix"), "AKI1-<code>-suffix".into()),
         (
+            "a code with a tail letter",
+            format!("{code}q"),
+            "AKI1-<code>q".into(),
+        ),
+        (
+            "an ungrouped code with a suffix",
+            format!("{ungrouped}-suffix"),
+            "AKI1-<code>-suffix".into(),
+        ),
+        (
+            "a lower-case code with a tail",
             format!("{}abc", code.to_ascii_lowercase()),
             "AKI1-<code>abc".into(),
         ),
-        (format!("face{code}"), "faceAKI1-<code>".into()),
-        (format!("{long_hex}{code}"), "<hex>AKI1-<code>".into()),
-        ("under \"Alpha,Beta\"".into(), "under \"<name>\"".into()),
         (
+            "a code behind a word",
+            format!("face{code}"),
+            "faceAKI1-<code>".into(),
+        ),
+        (
+            "a code behind a long hex run",
+            format!("{long_hex}{code}"),
+            "<hex>AKI1-<code>".into(),
+        ),
+        (
+            "a name in straight quotes",
+            "under \"Alpha,Beta\"".into(),
+            "under \"<name>\"".into(),
+        ),
+        (
+            "a name, then a word",
             "under \"Alpha, Beta\", failed".into(),
             "under \"<name>\", failed".into(),
         ),
-        ("open \"/lab/Alpha,Beta\"".into(), "open \"<path>\"".into()),
-        ("in /private".into(), "in <path>".into()),
         (
+            "a quoted path",
+            "open \"/lab/Alpha,Beta\"".into(),
+            "open \"<path>\"".into(),
+        ),
+        ("a bare directory", "in /private".into(), "in <path>".into()),
+        (
+            "a path with spaces",
             "in /var/cache/x permission denied".into(),
             "in <path> permission denied".into(),
         ),
         (
+            "a path with spaces, a cause and an OS code",
             "in /lab/a b Permission denied (os error 13)".into(),
             "in <path> Permission denied (os error 13)".into(),
         ),
         (
+            "a path, a cause, and a path again",
             "in /lab/a permission denied/leaf".into(),
             "in <path>".into(),
         ),
-        ("in /lab/a unclassified words".into(), "in <path>".into()),
+        (
+            "a path and unclassified words",
+            "in /lab/a unclassified words".into(),
+            "in <path>".into(),
+        ),
     ];
+    check_redaction_cases("the word shapes review 21 found", &cases, 4);
+}
+
+/// Whether a validator is made to fail on purpose: a child copy of this
+/// program asks for it (`a_failing_validator_prints_the_case_and_not_its_texts`),
+/// so that what a failing validator prints can be scanned.
+fn validator_fault() -> bool {
+    std::env::var_os("AK_T03_VALIDATOR_FAULT_CHILD").is_some()
+}
+
+/// Every case of a redaction table, redacted on its own. A failure is
+/// collected per case and reported by the table, the case's number and name
+/// and how it went wrong — it panicked, or what came out differs. The
+/// input, the expected and the actual text are never printed: the cases are
+/// built of secrets, and a failing validator must not be the leak (review
+/// 23). With a fault asked for, case `fault` is made to differ on purpose.
+fn check_redaction_cases(table: &str, cases: &[(&str, String, String)], fault: usize) {
     let mut wrong = Vec::new();
-    for (input, expected) in &cases {
+    for (index, (name, input, expected)) in cases.iter().enumerate() {
+        let expected = if validator_fault() && index == fault {
+            "made to differ on purpose"
+        } else {
+            expected.as_str()
+        };
         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| redact(input))) {
-            Ok(actual) if actual == *expected => {}
-            Ok(actual) => wrong.push(format!("{input:?}: expected {expected:?}, got {actual:?}")),
-            Err(_) => wrong.push(format!("{input:?}: panicked")),
+            Ok(actual) if actual == expected => {}
+            Ok(_) => wrong.push(format!("{table}, case {index} ({name}): differs")),
+            Err(_) => wrong.push(format!("{table}, case {index} ({name}): panicked")),
         }
     }
     assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
 }
-
 /// Plan of 2026-11-28 (after review 22), section A: the exits the redaction
 /// still had — a code behind a path's comma or a closing quote, a name in
 /// a Debug string, a daemon's event line, a path with a file name in a
@@ -462,55 +529,77 @@ fn redaction_covers_the_exits_review_22_found() {
                            \"fingerprint\":\"<hex>\",\"name\":\"<name>\",\"mdns\":true,\
                            \"candidates\":[\"<addr>:41661\",\"127.0.0.1:41661\",\"<addr>:41661\",\
                            \"::ffff:127.0.0.1\",\"<addr>\",\"[::1]:41661\"]}";
-    let cases: Vec<(String, String)> = vec![
+    let cases: Vec<(&str, String, String)> = vec![
         // A legal code right behind a path's comma.
-        (format!("in /lab/x,{code}"), "in <path>,AKI1-<code>".into()),
-        (format!("in /lab/x,{ungrouped}"), "in <path>,AKI1-<code>".into()),
         (
+            "a code right behind a path's comma",
+            format!("in /lab/x,{code}"),
+            "in <path>,AKI1-<code>".into(),
+        ),
+        (
+            "an ungrouped code behind a path's comma",
+            format!("in /lab/x,{ungrouped}"),
+            "in <path>,AKI1-<code>".into(),
+        ),
+        (
+            "a lower-case code behind a path's comma",
             format!("in /lab/x,{}", code.to_ascii_lowercase()),
             "in <path>,AKI1-<code>".into(),
         ),
         (
+            "a long hex run and a code behind a path's comma",
             format!("in /lab/x,{long_hex}{code}"),
             "in <path>,<hex>AKI1-<code>".into(),
         ),
         // A code and a path behind a closing quote and a comma (a quoted
         // word after `open` is a name, as before).
         (
+            "a code behind a closing quote and a comma",
             format!("open \"a\",\"{code}\""),
             "open \"<name>\",\"AKI1-<code>\"".into(),
         ),
         (
+            "a path behind a closing quote and a comma",
             "open \"a\",\"C:\\\\Private Dir\\\\leaf\"".to_string(),
             "open \"<name>\",\"<path>\"".to_string(),
         ),
         (
+            "an unquoted path behind a comma",
             "open \"a\",C:\\x y\\id".to_string(),
             "open \"<name>\",<path>".to_string(),
         ),
         // A name in a Debug string (`under {root:?}`): starting like an
         // address, with an escaped quote, a path, never closed.
         (
+            "a Debug name that starts like an address",
             "under \"192.0.2.7 Tailword\"".to_string(),
             "under \"<name>\"".to_string(),
         ),
-        ("under \"a b\\\"c d\"".into(), "under \"<name>\"".into()),
         (
+            "a Debug name with an escaped quote",
+            "under \"a b\\\"c d\"".into(),
+            "under \"<name>\"".into(),
+        ),
+        (
+            "a Debug path",
             "under \"C:\\\\Private Dir\\\\leaf\"".to_string(),
             "under \"<path>\"".to_string(),
         ),
         (
+            "a Debug string never closed",
             "under \"never closed".to_string(),
             "under \"<unterminated>".to_string(),
         ),
         // A daemon's event line: the type, ports, loopback and unspecified
         // addresses stay; other addresses, the fingerprint and the name go.
-        (listening.clone(), listening_shown.to_string()),
+        ("a daemon's listening event", listening.clone(), listening_shown.to_string()),
         (
+            "a daemon's event behind a stream tag",
             format!("out: {listening}"),
             format!("out: {listening_shown}"),
         ),
         (
+            "a daemon's job_done event",
             format!(
                 "{{\"type\":\"job_done\",\"id\":\"{peer}\",\"files\":1,\"bytes\":4194304,\
                  \"duration_ms\":182,\"resumed\":0,\"peer\":\"{peer}\"}}"
@@ -520,6 +609,7 @@ fn redaction_covers_the_exits_review_22_found() {
                 .to_string(),
         ),
         (
+            "a daemon's job_started event with nulls",
             "{\"type\":\"job_started\",\"peer\":null,\"id\":null}".to_string(),
             "{\"type\":\"job_started\",\"peer\":null,\"id\":null}".to_string(),
         ),
@@ -527,48 +617,113 @@ fn redaction_covers_the_exits_review_22_found() {
         // (the word before the colon goes with the path: a free word
         // behind a path with spaces cannot be told from a part of it).
         (
+            "an address inside a message",
             "{\"type\":\"error\",\"message\":\"no candidate accepted the connection (10.1.0.43:41: permission denied)\"}".to_string(),
             "{\"type\":\"error\",\"message\":\"no candidate accepted the connection (<addr>:41: permission denied)\"}".to_string(),
         ),
         (
+            "a path inside an escaped message",
             "{\"type\":\"error\",\"message\":\"invite redeem C:\\\\Private Dir\\\\a b failed: the peer went away\"}".to_string(),
             "{\"type\":\"error\",\"message\":\"invite redeem <path>: the peer went away\"}".to_string(),
         ),
         (
+            "a name with an escaped quote",
             "{\"type\":\"listening\",\"name\":\"a\\\"b\"}".to_string(),
             "{\"type\":\"listening\",\"name\":\"<name>\"}".to_string(),
         ),
         // Cut off: what parsed is shown, the rest is one placeholder.
         (
+            "an event cut off",
             "{\"type\":\"listening\",\"addr\":\"10.1.0.43:41661\",\"por".to_string(),
             "{\"type\":\"listening\",\"addr\":\"<addr>:41661\",<unparsed>".to_string(),
         ),
         // A path with spaces can have a file name in a middle part.
         (
+            "a path with a file name in a middle part, a cause and an OS code",
             "in /lab/cache.zip Private Tail/leaf permission denied (os error 13)".to_string(),
             "in <path> permission denied (os error 13)".to_string(),
         ),
         (
+            "the same path and unclassified words",
             "in /lab/cache.zip Private Tail/leaf something went wrong".to_string(),
             "in <path>".to_string(),
         ),
         // The control: a path that ends in a file name is complete.
         (
+            "the control: a path that ends in a file name",
             "wrote the journal to src/main.rs and continued".to_string(),
             "wrote the journal to <path> and continued".to_string(),
         ),
     ];
-    let mut wrong = Vec::new();
-    for (input, expected) in &cases {
-        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| redact(input))) {
-            Ok(actual) if actual == *expected => {}
-            Ok(actual) => wrong.push(format!("{input:?}: expected {expected:?}, got {actual:?}")),
-            Err(_) => wrong.push(format!("{input:?}: panicked")),
-        }
-    }
-    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+    check_redaction_cases("the exits review 22 found", &cases, 1);
 }
 
+/// Plan of 2026-11-30 (after review 23), section A: the validator itself
+/// made to fail, in a child copy of this program, so that what is scanned
+/// is the real stderr and stdout — the hook's panic and the harness's own
+/// listing of the failure. It names the table, the case and how it went
+/// wrong; none of the secrets the cases are built of reaches the output.
+#[test]
+fn a_failing_validator_prints_the_case_and_not_its_texts() {
+    const CHILD: &str = "AK_T03_VALIDATOR_FAULT_CHILD";
+    const TEST: &str = "a_failing_validator_prints_the_case_and_not_its_texts";
+    if std::env::var_os(CHILD).is_some() {
+        // The child: both tables with one case of each made to differ on
+        // purpose (see `check_redaction_cases`); the hook writes each
+        // panic out; then this test fails as the child's own failure.
+        for table in [
+            redaction_covers_the_word_shapes_review_21_found as fn(),
+            redaction_covers_the_exits_review_22_found as fn(),
+        ] {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(table));
+        }
+        panic!("the child fails on purpose");
+    }
+    let mut command = std::process::Command::new(std::env::current_exe().expect("this program"));
+    command.args(["--exact", TEST, "--nocapture", "--test-threads=1"]);
+    command.env(CHILD, "1");
+    let output = command.output().expect("start the child test process");
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stderr),
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert!(!output.status.success(), "the child must fail");
+    assert!(
+        text.contains("test result: FAILED. 0 passed; 1 failed"),
+        "the child must have run this one test"
+    );
+    // The two failures by name, and nothing else of the cases.
+    for named in [
+        "the word shapes review 21 found, case 4 (a code with a tail letter): differs",
+        "the exits review 22 found, case 1 (an ungrouped code behind a path's comma): differs",
+    ] {
+        assert!(
+            text.contains(named),
+            "the child's output lacks a failure's name"
+        );
+    }
+    let secrets: Vec<(&'static str, String)> = review_22_secrets()
+        .into_iter()
+        .chain([
+            ("a long hex run", "f".repeat(32)),
+            ("a peer's hex", "e9".repeat(16)),
+        ])
+        .collect();
+    // The control: a text that holds every secret is found to hold them all.
+    let all = secrets
+        .iter()
+        .map(|(_, secret)| secret.as_str())
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert_eq!(
+        shown_categories(&all, &secrets).len(),
+        secrets.len(),
+        "the scan's control"
+    );
+    let shown = shown_categories(&text, &secrets);
+    assert!(shown.is_empty(), "the child's output shows: {shown:?}");
+}
 /// Plan of 2026-11-28, section A: a failing assertion on an external
 /// address shows the reason and nothing raw — neither the address nor the
 /// `left` / `right` an `assert_eq!` adds by itself.
@@ -591,18 +746,25 @@ fn a_failing_assertion_on_an_external_address_shows_nothing_raw() {
             assert_reflexive_is_loopback(external_v6, reflexive_line, "the reflexive address")
         }),
     ];
+    // A failure names what was found or lost, never the text: the text is
+    // what was to be checked for raw values (review 23).
     for text in &texts {
         for raw in ["192.0.2.7", "2001:db8::7", "left:", "right:"] {
-            assert!(!text.contains(raw), "the panic text shows {raw:?}:\n{text}");
+            assert!(!text.contains(raw), "the panic text shows {raw:?}");
         }
     }
-    assert!(texts[0].contains("genuinely advertised"), "{}", texts[0]);
+    assert!(
+        texts[0].contains("genuinely advertised"),
+        "the assertion on an advertised external address lost its reason"
+    );
     assert!(
         texts[2].contains("fake or the punch-revealed"),
-        "{}",
-        texts[2]
+        "the assertion on a fake or a punch-revealed address lost its reason"
     );
-    assert!(texts[3].contains("the reflexive address"), "{}", texts[3]);
+    assert!(
+        texts[3].contains("the reflexive address"),
+        "the assertion on a reflexive address lost its reason"
+    );
 }
 
 /// Plan of 2026-11-28, section A: the whole panic text of test 1's UDP
@@ -651,6 +813,13 @@ fn the_udp_failure_report_hides_secrets_and_keeps_the_cause() {
         at_ms: since_origin_ms(),
         status: "exit code: 1".to_string(),
     };
+    // The start of the watching is given on the report's clock (review 23):
+    // the chain's first line is the report's zero, 317 ms before the start.
+    let origin = [&receiver, &sender, &registry]
+        .into_iter()
+        .filter_map(|log| log.earliest_ms())
+        .min()
+        .unwrap_or_default();
     let text = panic_text(|| {
         assert_punch_arrived(
             &PunchWatched {
@@ -660,21 +829,23 @@ fn the_udp_failure_report_hides_secrets_and_keeps_the_cause() {
             },
             &PunchWatch::default(),
             53421,
-            317,
+            origin + 317,
             since_origin_ms() + 30_000,
             64169,
             "receiver",
             &chain,
         )
     });
-    for raw in [
-        code,
-        fingerprint.as_str(),
-        "Public User",
-        "192.0.2.7",
-        "char boundary",
+    // A failure names the category found or what was lost, never the raw
+    // value and never the text (review 23).
+    for (category, raw) in [
+        ("the task code", code),
+        ("a fingerprint", fingerprint.as_str()),
+        ("a name", "Public User"),
+        ("an external address", "192.0.2.7"),
+        ("an unparsed phrase", "char boundary"),
     ] {
-        assert!(!text.contains(raw), "the report shows {raw:?}:\n{text}");
+        assert!(!text.contains(raw), "the punch report shows {category}");
     }
     for kept in [
         "系统找不到指定的文件",
@@ -682,22 +853,30 @@ fn the_udp_failure_report_hides_secrets_and_keeps_the_cause() {
         "watching from +317 ms",
         "no end line yet",
     ] {
-        assert!(text.contains(kept), "the report lost {kept:?}:\n{text}");
+        assert!(text.contains(kept), "the punch report lost {kept:?}");
     }
     for placeholder in ["<addr>:53421", "<path>", "AKI1-<code>", "<hex>"] {
         assert!(
             text.contains(placeholder),
-            "the report lacks {placeholder:?}:\n{text}"
+            "the punch report lacks {placeholder:?}"
         );
     }
     // Each process once.
     for heading in ["--- receiver (", "--- sender (", "--- registry ("] {
-        assert_eq!(text.matches(heading).count(), 1, "{heading} in:\n{text}");
+        assert_eq!(
+            text.matches(heading).count(),
+            1,
+            "{heading} not exactly once in the punch report"
+        );
     }
 }
 
+/// A synthetic pairing id, whole, as a log that printed one would carry it.
+const SYNTHETIC_PAIRING: &str = "0badf00dc0ffee0badcacafebabebabe";
+
 /// What must not reach a report through the exits below, by category: the
-/// secrets review 22 found in the retained reports.
+/// secrets review 22 found in the retained reports, and a whole pairing id
+/// (the scan list of review 23).
 fn review_22_secrets() -> Vec<(&'static str, String)> {
     let (code, ungrouped) = synthetic_code();
     vec![
@@ -710,6 +889,7 @@ fn review_22_secrets() -> Vec<(&'static str, String)> {
         ("an escaped name's tail", "ce dee".to_string()),
         ("a private directory", "Private Dir".to_string()),
         ("a fingerprint", "9f".repeat(32)),
+        ("a pairing id", SYNTHETIC_PAIRING.to_string()),
     ]
 }
 
@@ -726,7 +906,7 @@ fn shown_categories(text: &str, secrets: &[(&'static str, String)]) -> Vec<&'sta
 
 /// A chain whose logs carry the secrets review 22 found: a daemon's event
 /// line, a Debug name with an escaped quote, a path with a file name in a
-/// middle part, codes behind a path and a comma.
+/// middle part, codes behind a path and a comma, and a whole pairing id.
 fn review_22_chain() -> (LineLog, LineLog, LineLog) {
     let (code, ungrouped) = synthetic_code();
     let listening = format!(
@@ -746,6 +926,7 @@ fn review_22_chain() -> (LineLog, LineLog, LineLog) {
             "in /lab/cache.zip Private Tail/leaf permission denied (os error 13)".to_string(),
             format!("in /lab/x,{ungrouped}"),
             format!("[send] trying {code} at 192.0.2.7:41"),
+            format!("[task] paired as {SYNTHETIC_PAIRING} with the peer"),
         ],
         &[
             format!("Error: invite redeem C:\\Private Dir\\{ungrouped}"),
@@ -788,7 +969,10 @@ fn the_wait_and_punch_exits_show_none_of_the_review_22_secrets() {
         receiver.wait_for_stream(
             Stream::Stdout,
             "never on stdout",
-            std::time::Duration::ZERO,
+            // Budget left when the receiver is seen to be over: the wait
+            // stops early. A zero budget is the deadline, and then the wait
+            // has run out in time (review 23).
+            std::time::Duration::from_secs(30),
             &chain[1..],
         );
     });
@@ -903,6 +1087,230 @@ fn a_failing_child_process_prints_none_of_the_review_22_secrets() {
     );
     let shown = shown_categories(&text, &review_22_secrets());
     assert!(shown.is_empty(), "the child's output shows: {shown:?}");
+}
+
+/// Plan of 2026-11-30 (after review 23), section A: the exits of a report
+/// that showed what they were handed — the text of a pipe's read error and
+/// of the watcher's error, a process's name in a report's heading, the words
+/// a wait looked for, the names of the processes it stopped for, a JSON key,
+/// the value under `type`, `phase` and `reason`, and a bare literal that is
+/// none — each handed a different synthetic marker, through the functions
+/// that write a report. What comes out keeps the error's kind and OS code,
+/// the known values and the ports; the marker is not in it. A lone `(`
+/// does not panic the scanner. A failure names the exit and the check,
+/// never the text.
+#[test]
+fn the_report_exits_review_23_found_show_a_category_not_the_text() {
+    const MARKERS: [&str; 6] = [
+        "ZQMARKERERROR",
+        "ZQMARKERNEEDLE",
+        "ZQMARKERNAME",
+        "ZQMARKERVALUE",
+        "ZQMARKERKEY",
+        "ZQMARKERLITERAL",
+    ];
+    let [error, needle, name, value, key, literal] = MARKERS;
+    let private = |tail: &str| format!("C:\\Private Dir\\{tail}\\leaf");
+    let mut wrong: Vec<String> = Vec::new();
+    let mut texts: Vec<(&'static str, String)> = Vec::new();
+    let process =
+        |out_end: Option<(u128, Option<String>)>, exit: Watched| common::report::FrozenProcess {
+            name: "owner".to_string(),
+            out: Vec::new(),
+            err: Vec::new(),
+            out_end,
+            err_end: None,
+            exit,
+        };
+
+    // A pipe lost on a read error, and the watcher's error: the kind and
+    // the OS code stay, the free words do not.
+    for (index, (given, kept)) in [
+        (
+            format!("BrokenPipe {error} (os error 109)"),
+            "BrokenPipe (os error 109)".to_string(),
+        ),
+        (
+            format!("{error} (os error 232)"),
+            "os error 232".to_string(),
+        ),
+        (error.to_string(), "an error".to_string()),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let text = process(Some((5, Some(given.clone()))), Watched::Running)
+            .timeline(0)
+            .join("\n");
+        if !text.contains(&kept) {
+            wrong.push(format!(
+                "a pipe's read error, case {index}: lost what it had to keep"
+            ));
+        }
+        texts.push(("a pipe's read error", text));
+        let text = process(None, Watched::Unwatched(given))
+            .timeline(0)
+            .join("\n");
+        if !text.contains(&format!("could not poll the child: {kept}")) {
+            wrong.push(format!(
+                "the watcher's error, case {index}: lost what it had to keep"
+            ));
+        }
+        texts.push(("the watcher's error", text));
+    }
+
+    // A process's name in a report's heading: a path, a code, an address
+    // and a fingerprint in it are hidden — looked for by category, as the
+    // secrets are valid shapes; the heading is still there.
+    let (code, _) = synthetic_code();
+    for (index, label) in [
+        "owner C:\\Private Dir\\leaf".to_string(),
+        format!("owner {code}"),
+        "owner 100.64.164.2:41".to_string(),
+        format!("owner {}", "9f".repeat(32)),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let log = LineLog::synthetic(
+            &label,
+            &["listening".to_string()],
+            &[],
+            true,
+            Watched::Exited(exit_status(0)),
+        );
+        let text = freeze(&[(&label, &log)]).render();
+        if !text.lines().any(|line| {
+            line.starts_with("--- ")
+                && line.ends_with("(milliseconds since the first line of this report):")
+        }) {
+            wrong.push(format!(
+                "a report's heading, case {index}: the heading is missing"
+            ));
+        }
+        let shown = shown_categories(&text, &review_22_secrets());
+        if !shown.is_empty() {
+            wrong.push(format!(
+                "a report's heading, case {index}: shows {} secret category(ies)",
+                shown.len()
+            ));
+        }
+    }
+
+    // The words a wait looked for, and the names of the processes it
+    // stopped for, in a wait that gives up.
+    {
+        let ended_label = format!("sender {}", private(name));
+        let ended = LineLog::synthetic(
+            &ended_label,
+            &[],
+            &[],
+            true,
+            Watched::Exited(exit_status(1)),
+        );
+        let waiting = LineLog::synthetic("receiver", &[], &[], false, Watched::Running);
+        let text = panic_text(|| {
+            waiting.wait_for_stream(
+                Stream::Stdout,
+                &format!("the peer wants to send under {}", private(needle)),
+                // Budget left when the one that ended is seen: the wait
+                // stops early (section B: a zero budget is the deadline).
+                std::time::Duration::from_secs(30),
+                &[(&ended_label, &ended)],
+            );
+        });
+        for kept in [
+            "no line of the stdout containing",
+            "stopped early:",
+            "had already ended without success",
+        ] {
+            if !text.contains(kept) {
+                wrong.push(format!("a wait's report: lost {kept:?}"));
+            }
+        }
+        texts.push(("a wait's report", text));
+    }
+
+    // JSON: a key, the value under `type`, `phase` and `reason`, and a bare
+    // literal that is none.
+    for (index, (given, expected)) in [
+        (
+            format!("{{\"type\":\"{value}\"}}"),
+            "{\"type\":\"<value>\"}".to_string(),
+        ),
+        (
+            format!("{{\"type\":\"starting\",\"phase\":\"{value}\"}}"),
+            "{\"type\":\"starting\",\"phase\":\"<value>\"}".to_string(),
+        ),
+        (
+            format!("{{\"type\":\"stopped\",\"reason\":\"{value}\"}}"),
+            "{\"type\":\"stopped\",\"reason\":\"<value>\"}".to_string(),
+        ),
+        (
+            format!("{{\"{key}\":\"x\"}}"),
+            "{\"<key>\":\"x\"}".to_string(),
+        ),
+        (
+            format!("{{\"type\":\"listening\",\"port\":{literal}}}"),
+            "{\"type\":\"listening\",\"port\":<literal>}".to_string(),
+        ),
+        (
+            format!("{{\"type\":\"listening\",\"port\":41{literal}}}"),
+            "{\"type\":\"listening\",\"port\":<literal>}".to_string(),
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let shown = redact(&given);
+        if shown != expected {
+            wrong.push(format!("a JSON exit, case {index}: differs"));
+        }
+        texts.push(("a JSON exit", shown));
+    }
+    // The control: a known type and phase stay as they are.
+    let control = redact("{\"type\":\"starting\",\"phase\":\"paired\"}");
+    if control != "{\"type\":\"starting\",\"phase\":\"paired\"}" {
+        wrong.push("the control: a known value was changed".to_string());
+    }
+
+    // A lone `(` does not panic the scanner.
+    for (index, given) in ["(", "((", "x ( y", "((192.0.2.7:41)"]
+        .into_iter()
+        .enumerate()
+    {
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| redact(given))) {
+            Ok(shown) => {
+                if shown.contains("192.0.2.7") {
+                    wrong.push(format!("a lone opener, case {index}: shows an address"));
+                }
+                texts.push(("a lone opener", shown));
+            }
+            Err(_) => wrong.push(format!("a lone opener, case {index}: panicked")),
+        }
+    }
+
+    // Every text is scanned for every marker. The control first: a text
+    // that holds all the markers is found to hold them all.
+    let all = MARKERS.join(" ");
+    if MARKERS
+        .iter()
+        .filter(|marker| all.contains(**marker))
+        .count()
+        != MARKERS.len()
+    {
+        wrong.push("the scan: its control did not find the markers".to_string());
+    }
+    for (exit, text) in &texts {
+        let found = MARKERS
+            .iter()
+            .filter(|marker| text.contains(**marker))
+            .count();
+        if found > 0 {
+            wrong.push(format!("{exit}: shows {found} marker(s)"));
+        }
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
 }
 
 /// One end-to-end task-code chain: a `task code-recv` process (optionally
@@ -1937,8 +2345,10 @@ fn assert_observed_head_is_fake_or_real(
 
 /// Test 1's assertion that the receiver's punch arrived inside its budget,
 /// as a function: its failure text comes from [`punch_failure`]. `watched`
-/// is what the watching ended with, `watch` what it saw; `deadline_ms` is
-/// the deadline it was given, 30 s after the sender's STUN line.
+/// is what the watching ended with, `watch` what it saw; `watching_from_ms`
+/// is when the watching began and `deadline_ms` the deadline it was given
+/// (30 s after the sender's STUN line), both on the report's clock, as the
+/// processes' lines are timed.
 #[allow(clippy::too_many_arguments)] // what the failure text names
 fn assert_punch_arrived(
     watched: &PunchWatched,
@@ -2038,13 +2448,14 @@ fn punch_failure(
     };
     format!(
         "the receiver's punch must arrive from its bound QUIC port {quic_port} before +{deadline} ms \
-         ({deadline_from}; watching from +{watching_from_ms} ms){}: probe-shaped packets seen {} \
+         ({deadline_from}; watching from +{} ms){}: probe-shaped packets seen {} \
          ({} from other source ports), the first from any source at +{} ms, \
          the first from the QUIC port at +{} ms, the last at +{} ms{}; \
          {} read(s) found nothing queued, {} interrupted, \
          {} datagram(s) that were not a probe packet, read error {:?}; \
          joiner exit status {joiner}; receiver punch loop start line seen: {}, \
          receiver {receiver_exit}; receiver punch loop: {}{}",
+        since_origin(frozen.origin, Some(watching_from_ms)),
         how_it_ended(&watched.end),
         watch.probes,
         watch.other_source_probes,
@@ -2337,13 +2748,10 @@ fn receiver_punch_reaches_the_sender_advertised_reflexive_port() {
             ("sender", &sender.stdout),
             ("registry", &registry.proc.stdout),
         ];
-        let origin = chain
-            .iter()
-            .filter_map(|(_, log)| log.earliest_ms())
-            .min()
-            .unwrap_or_else(since_origin_ms);
-        let watching_from_ms = since_origin_ms().saturating_sub(origin);
-        let deadline_ms = since_origin_ms() + 30_000;
+        // The start of the watching is taken once, on the report's clock;
+        // the failure text counts it from the report's first line (review 23).
+        let watching_from_ms = since_origin_ms();
+        let deadline_ms = watching_from_ms + 30_000;
         let mut watch = PunchWatch::default();
         let joiner = &mut || sender.exit_status().map(|status| status.to_string());
         let watched = watch_punch(
@@ -2672,9 +3080,15 @@ fn watch_punch(
                 ) =>
             {
                 watch.empty_reads += 1;
-                // The read took time: what is left is taken after it.
+                // The read took time: what is left is taken after it, and
+                // with nothing left nothing more is asked of the socket —
+                // not even a wait of nothing (review 23).
                 let left = deadline_ms.saturating_sub(source.now_ms());
-                source.wait_a_little(PUNCH_POLL.min(std::time::Duration::from_millis(left as u64)));
+                if left > 0 {
+                    source.wait_a_little(
+                        PUNCH_POLL.min(std::time::Duration::from_millis(left as u64)),
+                    );
+                }
                 None
             }
             Err(error) => {
@@ -2704,9 +3118,10 @@ enum PunchRecord {
     NotSelected,
     /// Selected, and no send to it succeeded (`@0/0`).
     NeverSent,
-    /// Selected, but the evidence does not decide: the port is that of
-    /// several targets, or a count is missing, zero on one side only, not
-    /// a number, or out of range.
+    /// Selected, but the evidence does not decide: an item of the list is
+    /// not a well-formed target or has one count zero and the other not —
+    /// anywhere in the list —, or the watched port is that of several
+    /// targets. What is said is the category, the position and the count.
     Undecided(String),
     /// Selected alone: target `index` of `of`, first sent on tick `tick`
     /// (1-based), `packets` sent in all.
@@ -2748,9 +3163,10 @@ impl PunchRecord {
 }
 
 /// The part of the receiver's end line after `selected [` and before `];`,
-/// read strictly: the whole list, every entry a well-formed target, the
-/// ports compared as numbers. Anything else decides nothing (plan of
-/// 2026-11-28, round 23, section C; review 22).
+/// read strictly: the whole list, every entry a well-formed target with a
+/// pair of counts, the ports compared as numbers. Anything else decides
+/// nothing, and nothing of the list is repeated then (plan of 2026-11-28,
+/// round 23, section C; reviews 22 and 23).
 fn punch_loop_record(receiver_err: &str, watched_port: u16) -> PunchRecord {
     const HEAD: &str = "[pair-diag] receiver punch loop ended: ";
     let Some(said) = receiver_err
@@ -2771,36 +3187,46 @@ fn punch_loop_record(receiver_err: &str, watched_port: u16) -> PunchRecord {
                 .to_string(),
         );
     };
-    let entries: Vec<&str> = selected
-        .split(", ")
-        .filter(|entry| !entry.is_empty())
-        .collect();
-    if entries.is_empty() {
+    // The legal empty table.
+    if selected.is_empty() {
         return PunchRecord::NotSelected;
     }
+    // The whole list, cut on its one separator: nothing is dropped, so an
+    // empty item anywhere is seen (review 23).
+    let entries: Vec<&str> = selected.split(", ").collect();
     // Every entry is `port@tick/packets`: a decimal u16 and two decimal
-    // u32, written with digits only. A bad one beside the watched target
-    // makes the whole list undecidable.
-    let parsed: Vec<Option<(u16, u32, u32)>> = entries
-        .iter()
-        .map(|entry| parse_punch_entry(entry))
-        .collect();
-    let malformed = parsed.iter().filter(|entry| entry.is_none()).count();
-    if malformed > 0 {
-        return undecided(format!(
-            "{malformed} of the {} selected target(s) [{selected}] is not a well-formed \
-             target (port@tick/packets)",
-            entries.len()
-        ));
+    // u32, written with digits only. A bad one anywhere — beside the
+    // watched target or not — makes the whole list undecidable; what is
+    // said of it is its position and the count, never the list, whose items
+    // may be made to carry anything.
+    for (index, entry) in entries.iter().enumerate() {
+        if parse_punch_entry(entry).is_none() {
+            return undecided(format!(
+                "selected target {} of {} is not a well-formed target",
+                index + 1,
+                entries.len()
+            ));
+        }
     }
-    let ports: Vec<u16> = parsed
+    let parsed: Vec<(u16, u32, u32)> = entries
         .iter()
-        .map(|entry| entry.expect("well-formed").0)
+        .map(|entry| parse_punch_entry(entry).expect("well-formed"))
         .collect();
-    let watched: Vec<usize> = ports
+    // Every target's counts are a pair — both zero, or both positive: a
+    // target with one count zero and the other not is not evidence.
+    for (index, (_, tick, packets)) in parsed.iter().enumerate() {
+        if (*tick == 0) != (*packets == 0) {
+            return undecided(format!(
+                "selected target {} of {} has one count zero and the other not",
+                index + 1,
+                entries.len()
+            ));
+        }
+    }
+    let watched: Vec<usize> = parsed
         .iter()
         .enumerate()
-        .filter(|(_, port)| **port == watched_port)
+        .filter(|(_, (port, _, _))| *port == watched_port)
         .map(|(index, _)| index)
         .collect();
     if watched.is_empty() {
@@ -2808,26 +3234,22 @@ fn punch_loop_record(receiver_err: &str, watched_port: u16) -> PunchRecord {
     }
     if watched.len() > 1 {
         return undecided(format!(
-            "the watched port is the port of {} of the {} selected target(s) \
-             [{selected}], so one target cannot be named",
+            "the watched port is the port of {} of the {} selected target(s), \
+             so one target cannot be named",
             watched.len(),
             entries.len()
         ));
     }
     let index = watched[0];
-    let entry = entries[index];
-    let (_, tick, packets) = parsed[index].expect("well-formed");
+    let (_, tick, packets) = parsed[index];
     match (tick, packets) {
         (0, 0) => PunchRecord::NeverSent,
-        (tick, packets) if tick > 0 && packets > 0 => PunchRecord::Sent {
+        (_, _) => PunchRecord::Sent {
             index: index + 1,
             of: entries.len(),
             tick,
             packets,
         },
-        _ => undecided(format!(
-            "the watched port is selected [{entry}], but one count is zero and the other is not"
-        )),
     }
 }
 
@@ -2872,6 +3294,37 @@ fn an_error_record_is_a_line_shape_not_a_word_inside_a_name() {
         "words inside a name and a message are not error records"
     );
     assert!(!clean.ended_with_error());
+    // The same shape on stdout, from a process that exited 0 with both
+    // pipes ended, is text: the CLI's errors and a panic's header go to
+    // stderr (review 23).
+    let loud = LineLog::synthetic(
+        "loud",
+        &["Error: written to stdout by a process that ended well".to_string()],
+        &[],
+        true,
+        Watched::Exited(exit_status(0)),
+    );
+    assert!(
+        !loud.has_error_line(),
+        "a line of stdout is not an error record"
+    );
+    assert!(
+        !loud.ended_with_error(),
+        "a process that ended well is not over badly"
+    );
+    let waited = LineLog::synthetic("waited", &[], &[], false, Watched::Running);
+    let text = panic_text(|| {
+        waited.wait_for_stream(
+            Stream::Stdout,
+            "never comes",
+            std::time::Duration::from_millis(120),
+            &[("loud", &loud)],
+        );
+    });
+    assert!(
+        text.contains("waited the full"),
+        "a wait does not stop for text on stdout"
+    );
     for record in [
         "Error: invite redeem C:\\x",
         "thread 'main' panicked at src/main.rs:1:2:",
@@ -2941,6 +3394,18 @@ fn prefixes_follow_the_registry_s_grammar_and_take_only_eight_hex_digits() {
         "pairingdeadbeef x",
         "thepairing 0badf00d x",
         "pairing ",
+        // The right side closes the shape: a bracket of its own, or a
+        // space with a field behind it (review 23).
+        "pairing 0badf00d_ x",
+        "pairing 0badf00dzz x",
+        "pairing 0badf00dT x",
+        "pairing 0badf00d, x",
+        "(pairing 0badf00d",
+        "(pairing 0badf00d x",
+        "sweep: pairing 0badf00d",
+        "pairing 0badf00d ",
+        "x(pairing 0badf00d)",
+        "pairing 0badf00d甲 x",
     ] {
         let found = std::panic::catch_unwind(|| pairing_prefixes_in([line]));
         assert!(
@@ -2986,6 +3451,154 @@ fn a_line_counts_only_when_it_was_read_strictly_before_the_deadline() {
     let log = LineLog::synthetic("p", &["in time".to_string()], &[], false, Watched::Running);
     let found = log.wait_for_stream(Stream::Stdout, "in time", Duration::ZERO, &[]);
     assert_eq!(found, "in time");
+}
+
+/// Plan of 2026-11-30 (after review 23), section B: why a wait stopped is
+/// decided once, and the deadline decides first. A bad end first seen one
+/// nanosecond before the deadline stops the wait early; first seen at the
+/// deadline, or one nanosecond after it, the wait has run out in time,
+/// whatever else is true then — with a zero budget too. A line read one
+/// nanosecond before the deadline is taken when the wait looks after it.
+/// The waits are the real ones, on a clock this test holds; a failure
+/// names the case and the reason that was taken.
+#[test]
+fn a_wait_stops_early_only_before_its_deadline() {
+    use common::report::hold_clock;
+    use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+    use std::time::Duration;
+    const SECOND: u128 = 1_000_000_000;
+    // (the wait looks on a stream and at others, the budget, the bad end's
+    // distance from the deadline in nanoseconds, whether the bad end is the
+    // waited process's own, the reason that must be taken)
+    let cases: [(bool, u128, i64, bool, &str); 8] = [
+        (true, 10 * SECOND, -1, false, "early"),
+        (true, 10 * SECOND, 0, false, "deadline"),
+        (true, 10 * SECOND, 1, false, "deadline"),
+        (false, 10 * SECOND, -1, true, "early"),
+        (false, 10 * SECOND, 0, true, "deadline"),
+        (false, 10 * SECOND, 1, true, "deadline"),
+        // The control of a zero budget: its deadline is now.
+        (true, 0, 1, false, "deadline"),
+        (false, 0, 1, true, "deadline"),
+    ];
+    let bad_exit = exit_status(1);
+    let mut wrong: Vec<String> = Vec::new();
+    for (index, (stream, budget_ns, offset, own, reason)) in cases.into_iter().enumerate() {
+        let budget = Duration::from_nanos(budget_ns as u64);
+        let base = Instant::now();
+        let held = Arc::new(AtomicI64::new(0));
+        let waiting = LineLog::synthetic("waiting", &[], &[], false, Watched::Running);
+        let other = LineLog::synthetic("other", &[], &[], false, Watched::Running);
+        let (ended, ended_name) = if own {
+            (waiting.clone(), "waiting")
+        } else {
+            (other.clone(), "other")
+        };
+        let ended_exit = Arc::clone(ended.exit.as_ref().expect("a watched log"));
+        let clock = Arc::clone(&held);
+        let waiter = std::thread::spawn(move || {
+            let _held = hold_clock(move || {
+                base + Duration::from_nanos(clock.load(Ordering::SeqCst).max(0) as u64)
+            });
+            panic_text(|| {
+                if stream {
+                    waiting.wait_for_stream(
+                        Stream::Stdout,
+                        "never comes",
+                        budget,
+                        &[("other", &other)],
+                    );
+                } else {
+                    waiting.wait_count("never comes", 1, budget);
+                }
+            })
+        });
+        // The bad end is first seen `offset` from the deadline: the clock is
+        // put there first, after the waiter had its look before it.
+        std::thread::sleep(Duration::from_millis(30));
+        held.store(budget_ns as i64 + offset, Ordering::SeqCst);
+        *ended_exit.lock().unwrap() = Watched::Exited(bad_exit);
+        let text = waiter.join().expect("the wait ends");
+        let early = text.contains("stopped early:") && !text.contains("waited the full");
+        let on_time = text.contains(&format!("waited the full {budget:?}"))
+            && !text.contains("stopped early:");
+        let taken = match (early, on_time) {
+            (true, false) => "early",
+            (false, true) => "deadline",
+            _ => "neither",
+        };
+        if taken != reason {
+            wrong.push(format!(
+                "case {index}: the reason taken is {taken}, not {reason}"
+            ));
+        }
+        if reason == "early"
+            && !text.contains(&format!("stopped early: {ended_name} had already ended"))
+        {
+            wrong.push(format!(
+                "case {index}: the early stop does not name {ended_name}"
+            ));
+        }
+    }
+    // A line read one nanosecond before the deadline is taken when the wait
+    // looks after it. The waiter has its deadline and has looked once
+    // before the line is put into the buffer and the clock is moved: the
+    // order of the two is the safe one — a look between them still finds
+    // the line.
+    let budget = Duration::from_secs(10);
+    let base = Instant::now();
+    let held = Arc::new(AtomicI64::new(0));
+    let clock_reads = Arc::new(AtomicUsize::new(0));
+    let log = LineLog::synthetic("p", &[], &[], false, Watched::Running);
+    let lines = Arc::clone(&log.state);
+    let clock = Arc::clone(&held);
+    let read = Arc::clone(&clock_reads);
+    let waiter = std::thread::spawn(move || {
+        let _held = hold_clock(move || {
+            let _ = read.fetch_add(1, Ordering::SeqCst);
+            base + Duration::from_nanos(clock.load(Ordering::SeqCst).max(0) as u64)
+        });
+        log.wait_for_stream(Stream::Stdout, "in time", budget, &[])
+    });
+    while clock_reads.load(Ordering::SeqCst) < 2 {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    lines.lock().unwrap().lines.push(TimedLine::read_at(
+        base + Duration::from_nanos(budget.as_nanos() as u64 - 1),
+        "in time".to_string(),
+    ));
+    held.store(budget.as_nanos() as i64 + 1, Ordering::SeqCst);
+    match waiter.join() {
+        Ok(found) if found == "in time" => {}
+        Ok(_) => wrong.push("the buffered line: another line was taken".to_string()),
+        Err(_) => wrong.push("the buffered line: the wait gave up".to_string()),
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+}
+
+/// A registry database with one transaction whose pairing id starts with
+/// `prefix` (eight hex digits) and is in `state`; the other tables a
+/// registry has are absent.
+fn make_registry_db(dir: &std::path::Path, prefix: &str, state: &str) -> std::path::PathBuf {
+    let db = dir.join(format!("registry-{prefix}.db"));
+    const MAKE_DB: &str = "import sqlite3, sys\n\
+c = sqlite3.connect(sys.argv[1])\n\
+c.execute('CREATE TABLE pairing_transactions (pairing_id BLOB, state TEXT, created_unix_ms INTEGER, \
+updated_unix_ms INTEGER, deadline_unix_ms INTEGER, code_revision INTEGER, owner_proof_mac BLOB, \
+redeemer_proof_mac BLOB, owner_prepared_signature BLOB, redeemer_prepared_signature BLOB, \
+commit_revision INTEGER, owner_applied_signature BLOB, redeemer_applied_signature BLOB, \
+owner_endpoint BLOB, redeemer_endpoint BLOB)')\n\
+c.execute('INSERT INTO pairing_transactions (pairing_id, state, created_unix_ms, updated_unix_ms, \
+deadline_unix_ms, code_revision, redeemer_proof_mac) VALUES (?, ?, 1000, 2000, 90000, 1, ?)', \
+(bytes.fromhex(sys.argv[2] + '11' * 12), sys.argv[3], b'\\x00'))\n\
+c.commit()\n";
+    let status = common::report::run_python(&["-c", MAKE_DB, &db.to_string_lossy(), prefix, state])
+        .expect("the snapshot's interpreter");
+    assert!(
+        status.success(),
+        "the interpreter could not make the database"
+    );
+    db
 }
 
 /// Plan of 2026-11-28 (after review 22), section B: a wait for a child's
@@ -3051,25 +3664,8 @@ fn a_report_reads_the_registry_once() {
     use common::report::{counts, register_registry, set_decision_cursor};
     // A registry database with one transaction, aborted, whose pairing id
     // starts with a5a5a5a5; the other tables a registry has are absent.
-    const MAKE_DB: &str = "import sqlite3, sys\n\
-c = sqlite3.connect(sys.argv[1])\n\
-c.execute('CREATE TABLE pairing_transactions (pairing_id BLOB, state TEXT, created_unix_ms INTEGER, \
-updated_unix_ms INTEGER, deadline_unix_ms INTEGER, code_revision INTEGER, owner_proof_mac BLOB, \
-redeemer_proof_mac BLOB, owner_prepared_signature BLOB, redeemer_prepared_signature BLOB, \
-commit_revision INTEGER, owner_applied_signature BLOB, redeemer_applied_signature BLOB, \
-owner_endpoint BLOB, redeemer_endpoint BLOB)')\n\
-c.execute('INSERT INTO pairing_transactions (pairing_id, state, created_unix_ms, updated_unix_ms, \
-deadline_unix_ms, code_revision, redeemer_proof_mac) VALUES (?, ?, 1000, 2000, 90000, 1, ?)', \
-(bytes.fromhex('a5a5a5a5' + '11' * 12), 'aborted', b'\\x00'))\n\
-c.commit()\n";
     let dir = tempfile::tempdir().expect("a temporary directory");
-    let db = dir.path().join("registry.db");
-    let status = common::report::run_python(&["-c", MAKE_DB, &db.to_string_lossy()])
-        .expect("the snapshot's interpreter");
-    assert!(
-        status.success(),
-        "the interpreter could not make the database"
-    );
+    let db = make_registry_db(dir.path(), "a5a5a5a5", "aborted");
     let registry = LineLog::synthetic(
         "registry",
         &["v2 pairing registry on tls 127.0.0.1:41661 (db <path>)".to_string()],
@@ -3089,24 +3685,119 @@ c.commit()\n";
         false,
         Watched::Running,
     );
-    register_registry(&registry, db);
-    set_decision_cursor(&registry, 1);
-    let chain = [("redeemer", &redeemer), ("registry", &registry)];
-    let before = counts();
-    let frozen = freeze(&chain);
-    let after = counts();
+    // The freeze runs on the thread that started the registry (its reports
+    // are that thread's). A two-way barrier stands between the cut and what
+    // is read off it: the freezing thread waits there, the registry writes a
+    // decision into its live stderr on this side, then the freeze goes on
+    // (review 23).
+    let (at_cut_tx, at_cut_rx) = std::sync::mpsc::channel::<()>();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let stderr = Arc::clone(registry.stderr.as_ref().expect("the registry's stderr"));
+    let logs = (redeemer.clone(), registry.clone());
+    let freezing = std::thread::spawn(move || {
+        let (redeemer, registry) = logs;
+        register_registry(&registry, db);
+        set_decision_cursor(&registry, 1);
+        let chain = [("redeemer", &redeemer), ("registry", &registry)];
+        let before = counts();
+        let frozen = {
+            let _hook = common::report::on_after_the_cut(move || {
+                at_cut_tx.send(()).expect("the test is waiting at the cut");
+                release_rx
+                    .recv_timeout(std::time::Duration::from_secs(30))
+                    .expect("the test releases the freeze");
+            });
+            freeze(&chain)
+        };
+        let middle = counts();
+        let later = freeze(&chain);
+        let after = counts();
+        let shown = counts();
+        for _ in 0..3 {
+            frozen.render();
+        }
+        let shown_after = counts();
+        (
+            frozen,
+            later,
+            (
+                middle.0 - before.0,
+                middle.1 - before.1,
+                middle.2 - before.2,
+            ),
+            (after.0 - middle.0, after.1 - middle.1, after.2 - middle.2),
+            (
+                shown_after.0 - shown.0,
+                shown_after.1 - shown.1,
+                shown_after.2 - shown.2,
+            ),
+        )
+    });
+    at_cut_rx
+        .recv_timeout(std::time::Duration::from_secs(30))
+        .expect("the freeze reached the cut");
+    // The registry writes a decision now: after the cut, before anything is
+    // read off it.
+    stderr.lock().unwrap().lines.push(TimedLine::now(
+        "pairing cafebabe aborted by an explicit request from 1a2b3c4d".to_string(),
+    ));
+    release_tx
+        .send(())
+        .expect("the freeze is waiting at the cut");
+    let (frozen, later, first_counts, second_counts, renders) =
+        freezing.join().expect("the freezing thread");
     assert_eq!(
-        (after.0 - before.0, after.1 - before.1, after.2 - before.2),
+        first_counts,
         (1, 1, 1),
         "one settle, one freeze, one run of the script"
     );
+    assert_eq!(
+        second_counts,
+        (1, 1, 1),
+        "the next freeze reads the database once more"
+    );
+    assert_eq!(renders, (0, 0, 0), "rendering reads nothing");
     let first = frozen.render();
     assert_eq!(frozen.render(), first, "rendering reads nothing");
-    // A line the registry writes after the cut is in no rendering.
-    registry.state.lock().unwrap().lines.push(TimedLine::now(
-        "pairing cafebabe aborted by an explicit request from 1a2b3c4d".to_string(),
-    ));
-    assert_eq!(frozen.render(), first);
+    // The decision written after the cut is in nothing of the first report:
+    // not in its timeline, its decisions or its lookups.
+    assert!(
+        !first.contains("cafebabe"),
+        "a decision written after the cut reached the first report"
+    );
+    assert!(
+        !frozen
+            .decisions
+            .iter()
+            .any(|line| line.contains("cafebabe")),
+        "a decision written after the cut is among the first report's decisions"
+    );
+    assert_eq!(
+        frozen
+            .transactions
+            .as_deref()
+            .unwrap_or("")
+            .matches("pairing-attempt-")
+            .count(),
+        2,
+        "the first report's lookups name the two pairings decided before the cut"
+    );
+    // The next freeze has it.
+    let second = later.render();
+    assert!(
+        second.contains("pairing cafebabe aborted"),
+        "the next freeze lacks the decision written after the cut"
+    );
+    assert_eq!(
+        later
+            .transactions
+            .as_deref()
+            .unwrap_or("")
+            .matches("pairing-attempt-")
+            .count(),
+        3,
+        "the next freeze's lookups name the three pairings"
+    );
     // The decisions since the cursor: the line before it is not among them.
     let section = first
         .split("registry decisions and notices from its stderr line 1 on")
@@ -3172,8 +3863,9 @@ c.commit()\n";
 
 /// Plan of 2026-11-28 (after review 22), section B: with no cursor a
 /// registry's decisions are marked where they stand and not listed twice;
-/// with one they are listed from it; a cursor belongs to its registry; a
-/// database that cannot be read says so and is never a zero row.
+/// with one they are listed from it; a cursor belongs to its registry, and
+/// so do its decisions and its database's rows; a database that cannot be
+/// read says so and is never a zero row.
 #[test]
 fn a_registry_s_decisions_are_marked_or_listed_and_a_cursor_belongs_to_its_registry() {
     use common::report::{
@@ -3182,6 +3874,10 @@ fn a_registry_s_decisions_are_marked_or_listed_and_a_cursor_belongs_to_its_regis
     };
     let dir = tempfile::tempdir().expect("a temporary directory");
     let missing = dir.path().join("missing.db");
+    // Two registries of the same name, on different pipes, with two
+    // databases that can be told apart by their one row (review 23).
+    let db_a = make_registry_db(dir.path(), "a5a5a5a5", "aborted");
+    let db_b = make_registry_db(dir.path(), "cafebabe", "ready");
     let registry = LineLog::synthetic(
         "registry",
         &[],
@@ -3192,46 +3888,116 @@ fn a_registry_s_decisions_are_marked_or_listed_and_a_cursor_belongs_to_its_regis
         false,
         Watched::Running,
     );
-    register_registry(&registry, missing.clone());
-    // No cursor: the decision is marked where it stands, not listed again.
-    let text = freeze(&[("registry", &registry)]).render();
+    register_registry(&registry, db_a.clone());
+    let lookups = |frozen: &common::report::Frozen| frozen.transactions.clone().unwrap_or_default();
+    // No cursor: the decision is marked where it stands, not listed again,
+    // and its lookup reads the first database.
+    let frozen = freeze(&[("registry", &registry)]);
+    let text = frozen.render();
     assert!(
         text.contains("err: [decision] pairing a5a5a5a5 aborted"),
-        "{text}"
+        "with no cursor the decision is not marked"
     );
-    assert!(!text.contains("[decision] v2 registry server"), "{text}");
+    assert!(
+        !text.contains("[decision] v2 registry server"),
+        "with no cursor a line that decides nothing is marked"
+    );
     assert_eq!(
         text.matches("pairing a5a5a5a5 aborted").count(),
         1,
-        "{text}"
+        "with no cursor the decision is listed a second time"
     );
     assert!(
-        text.contains("not taken: the database could not be read"),
-        "{text}"
+        !text.contains("from its stderr line"),
+        "with no cursor the decisions are listed from a cursor"
     );
-    assert!(!text.contains("matches"), "{text}");
-    // The cursor: from it on, listed; nothing marked.
+    let first = lookups(&frozen);
+    assert!(
+        first.contains("\"alias\": \"pairing-attempt-1\", \"matches\": 1, \"row\": {")
+            && first.contains("\"state\": \"aborted\"")
+            && !first.contains("ready"),
+        "the lookups did not read the first database"
+    );
+    // The cursor at line 0, said out loud: every line from it on is
+    // listed, nothing is marked.
+    set_decision_cursor(&registry, 0);
+    let text = freeze(&[("registry", &registry)]).render();
+    assert!(
+        text.contains("from its stderr line 0 on"),
+        "a cursor at line 0 is not honoured"
+    );
+    assert!(
+        !text.contains("[decision]"),
+        "with a cursor nothing is marked"
+    );
+    let listed = text
+        .split("from its stderr line 0 on")
+        .nth(1)
+        .unwrap_or("")
+        .split("the transactions those decisions name")
+        .next()
+        .unwrap_or("");
+    assert!(
+        listed.contains("v2 registry server listening")
+            && listed.contains("pairing a5a5a5a5 aborted"),
+        "the listing does not start at line 0"
+    );
+    // The cursor at line 1: the decision only.
     set_decision_cursor(&registry, 1);
     let text = freeze(&[("registry", &registry)]).render();
-    assert!(!text.contains("[decision]"), "{text}");
-    assert!(text.contains("from its stderr line 1 on"), "{text}");
-    // Another registry under the same name: no cursor of the old one, and
-    // none of its decisions.
+    assert!(
+        !text.contains("[decision]"),
+        "with a cursor nothing is marked"
+    );
+    assert!(
+        text.contains("from its stderr line 1 on"),
+        "a cursor at line 1 is not honoured"
+    );
+    let listed = text
+        .split("from its stderr line 1 on")
+        .nth(1)
+        .unwrap_or("")
+        .split("the transactions those decisions name")
+        .next()
+        .unwrap_or("");
+    assert!(
+        !listed.contains("v2 registry server listening")
+            && listed.contains("pairing a5a5a5a5 aborted"),
+        "the listing does not start at line 1"
+    );
+    // Another registry under the same name, on another pipe, with the other
+    // database: no cursor of the one before, none of its decisions, and its
+    // own row.
     let other = LineLog::synthetic(
         "registry",
         &[],
         &[
-            "redeem from 1a2b3c4d begun under code revision 1, 89999 ms before its deadline (pairing 0badf00d)".to_string(),
+            "redeem from 1a2b3c4d begun under code revision 1, 89999 ms before its deadline (pairing cafebabe)".to_string(),
         ],
         false,
         Watched::Running,
     );
-    register_registry(&other, missing.clone());
-    let text = freeze(&[("registry", &other)]).render();
-    assert!(!text.contains("a5a5a5a5"), "{text}");
+    register_registry(&other, db_b.clone());
+    let frozen = freeze(&[("registry", &other)]);
+    let text = frozen.render();
+    assert!(
+        !text.contains("a5a5a5a5"),
+        "a decision of the registry before is in this report"
+    );
     assert!(
         text.contains("err: [decision] redeem from 1a2b3c4d begun"),
-        "{text}"
+        "the cursor of the registry before reached this one: its decision is not marked"
+    );
+    assert!(
+        !text.contains("from its stderr line"),
+        "the cursor of the registry before reached this one: its decisions are listed"
+    );
+    let second = lookups(&frozen);
+    assert!(
+        second.contains("\"alias\": \"pairing-attempt-1\", \"matches\": 1, \"row\": {")
+            && second.contains("\"state\": \"ready\"")
+            && !second.contains("aborted"),
+        "the lookups did not read the second database"
     );
     // A cursor set on another registry's log does not reach this one.
     set_decision_cursor(&registry, 1);
@@ -3240,6 +4006,17 @@ fn a_registry_s_decisions_are_marked_or_listed_and_a_cursor_belongs_to_its_regis
             .render()
             .contains("[decision]"),
         "the cursor of another registry reached this one"
+    );
+    // A database that cannot be read says so and is never a zero row.
+    register_registry(&other, missing.clone());
+    let text = freeze(&[("registry", &other)]).render();
+    assert!(
+        text.contains("not taken: the database could not be read"),
+        "a database that cannot be be read does not say so"
+    );
+    assert!(
+        !text.contains("matches"),
+        "a database that cannot be read is a zero row"
     );
     // The failures, each its own, each with what was timed of its run.
     let failure = registry_snapshot_about_until(
@@ -3565,6 +4342,8 @@ fn the_punch_loop_never_waits_past_its_deadline() {
 /// of test 1's assertion says how the watching ended — a socket that could
 /// not be switched, with the error's kind, and that nothing was read — and
 /// names the deadline the watching worked with, and where it came from.
+/// Plan of 2026-11-30 (after review 23), section C: the start of the
+/// watching is named on the report's clock too, from its first line.
 #[test]
 fn the_punch_report_names_how_the_watching_ended_and_its_deadline() {
     const QUIC: u16 = 53421;
@@ -3606,63 +4385,87 @@ fn the_punch_report_names_how_the_watching_ended_and_its_deadline() {
     ] {
         assert!(text.contains(said), "the report lacks {said:?}:\n{text}");
     }
-    // The joiner's exit brings the deadline nearer: the report names the
-    // deadline it worked with, and why it is not the one given.
-    let mut socket = ScriptedSocket::new(vec![]);
-    socket.clock_ms = since_origin_ms();
-    let started = socket.clock_ms;
+    // The joiner's exit brings the deadline nearer, and every time the
+    // report names is counted from the report's first line — the start of
+    // the watching, the exit and the deadline alike (review 23). A chain
+    // whose first line is at 1000 ms; the watching begun at 1200; a probe
+    // from another source read at 1400, which is when the joiner's exit is
+    // first seen; a grace of 3000: the deadline worked with is 4400.
+    let receiver = LineLog::synthetic(
+        "receiver",
+        &["starting".to_string()],
+        &[],
+        false,
+        Watched::Running,
+    );
+    receiver.state.lock().unwrap().lines[0].at_ms = 1_000;
+    let chain = [("receiver", &receiver)];
+    let mut socket = ScriptedSocket::new(vec![probe(200, 54000)]);
+    socket.clock_ms = 1_200;
+    let mut asked = 0;
+    let mut joiner = || {
+        asked += 1;
+        (asked > 1).then(|| "exit code: 1".to_string())
+    };
     let mut watch = PunchWatch::default();
-    let mut joiner = || Some("exit code: 1".to_string());
     let watched = watch_punch(
         &mut socket,
         QUIC,
-        started + 30_000,
+        1_200 + 30_000,
         3_000,
         &mut joiner,
         &mut watch,
     );
-    assert!(
-        (3_000..=3_002).contains(&(watched.deadline_ms - started)),
-        "the deadline the watching worked with: {}",
-        watched.deadline_ms - started
+    assert_eq!(
+        (
+            &watched.end,
+            watched.deadline_ms,
+            watched.exit.as_ref().map(|exit| exit.at_ms)
+        ),
+        (&WatchEnd::Deadline, 4_400, Some(1_400)),
+        "the deadline worked with and when the exit was seen"
     );
+    // The start of the watching is given on the report's clock, as the
+    // deadline is; the report counts both from its first line.
     let text = panic_text(|| {
         assert_punch_arrived(
             &watched,
             &watch,
             QUIC,
-            started,
-            started + 30_000,
+            1_200,
+            1_200 + 30_000,
             41,
             "receiver",
             &chain,
         )
     });
-    for said in [
-        "the punch grace after the joiner's exit",
-        "joiner exit status exit code: 1 at +",
-    ] {
-        assert!(text.contains(said), "the report lacks {said:?}:\n{text}");
-    }
-    // The deadline in the report is the joiner's exit plus the grace, both
-    // counted from the report's first line — which need not be where the
-    // watching began. The first form of this check compared the deadline
-    // with a plain 3000 and read +2999 ms for a deadline that was right
-    // (the gates of 2026-11-29 on `e195b0f`).
     let number_after = |marker: &str| -> u128 {
         text.split(marker)
             .nth(1)
             .and_then(|rest| rest.split(" ms").next())
             .and_then(|number| number.trim_start_matches('+').parse::<u128>().ok())
-            .unwrap_or_else(|| panic!("no number after {marker:?} in:\n{text}"))
+            .unwrap_or_else(|| panic!("no number after {marker:?}"))
     };
-    let before = number_after("before +");
+    let watching = number_after("watching from +");
     let exit_at = number_after("joiner exit status exit code: 1 at +");
+    let before = number_after("before +");
     assert_eq!(
-        before,
-        exit_at + 3_000,
-        "the deadline the watching worked with, +{before} ms:\n{text}"
+        (watching, exit_at, before),
+        (200, 400, 3_400),
+        "the start of the watching, the exit and the deadline, each from the first line: \
+         +{watching} ms, +{exit_at} ms, +{before} ms"
     );
+    assert_eq!(
+        before - exit_at,
+        3_000,
+        "from the exit to the deadline is the grace"
+    );
+    for said in [
+        "the punch grace after the joiner's exit",
+        "nearer than the +30200 ms that is 30 s after the sender's STUN line",
+    ] {
+        assert!(text.contains(said), "the report lacks {said:?}");
+    }
 }
 
 /// One read of a scripted watched socket.
@@ -3691,6 +4494,9 @@ struct ScriptedSocket {
     clock_ms: u128,
     reads: usize,
     refuses_nonblocking: bool,
+    /// Refuse the switch with a real OS error of this code, as a socket
+    /// that is not a socket would (review 23).
+    refusal_os: Option<i32>,
     /// What the loop asked it to wait, each time it found nothing queued.
     sleeps: Vec<std::time::Duration>,
 }
@@ -3702,6 +4508,7 @@ impl ScriptedSocket {
             clock_ms: 0,
             reads: 0,
             refuses_nonblocking: false,
+            refusal_os: None,
             sleeps: Vec::new(),
         }
     }
@@ -3709,7 +4516,9 @@ impl ScriptedSocket {
 
 impl DatagramSource for ScriptedSocket {
     fn set_nonblocking(&mut self, _on: bool) -> std::io::Result<()> {
-        if self.refuses_nonblocking {
+        if let Some(code) = self.refusal_os {
+            Err(std::io::Error::from_raw_os_error(code))
+        } else if self.refuses_nonblocking {
             Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
         } else {
             Ok(())
@@ -3839,6 +4648,21 @@ fn the_punch_loop_reads_only_what_its_budget_allows() {
     assert_eq!((ended, reads, clock), (WatchEnd::Deadline, 10, 100));
     assert_eq!(watch.empty_reads, 10);
     assert!(!watch.matched());
+    // An empty read that takes exactly what was left: nothing is asked of
+    // the socket after it, not even a wait of nothing (review 23).
+    let (ended, _, reads, clock, _, watch, sleeps) =
+        run(vec![Step::Empty { after_ms: 100 }], 100, 5_000, None);
+    assert_eq!((ended, reads, clock), (WatchEnd::Deadline, 1, 100));
+    assert_eq!(watch.empty_reads, 1);
+    assert!(
+        sleeps.is_empty(),
+        "an empty read that used the whole budget is not waited after: {sleeps:?}"
+    );
+    // An empty read that leaves less than the poll: the rest is waited, once.
+    let (ended, _, _, clock, _, _, sleeps) =
+        run(vec![Step::Empty { after_ms: 95 }], 100, 5_000, None);
+    assert_eq!((ended, clock), (WatchEnd::Deadline, 100));
+    assert_eq!(sleeps, vec![std::time::Duration::from_millis(5)]);
     // Near the deadline: another source every millisecond does not keep
     // the loop reading past it.
     let near: Vec<Step> = (0..20).map(|_| probe(1, 54000)).collect();
@@ -3911,6 +4735,31 @@ fn the_punch_loop_reads_only_what_its_budget_allows() {
         "nothing to wait for: nothing was read"
     );
     assert_eq!(socket.reads, 0);
+    // The switch refused with a real OS error: the end carries the kind that
+    // error has on this platform and its OS code; nothing is read (review 23).
+    let code = if cfg!(windows) { 6 } else { 9 };
+    let error = std::io::Error::from_raw_os_error(code);
+    let mut socket = ScriptedSocket::new(vec![probe(1, QUIC)]);
+    socket.refusal_os = Some(code);
+    let mut watch = PunchWatch::default();
+    let watched = watch_punch(&mut socket, QUIC, 30_000, 5_000, &mut never, &mut watch);
+    assert_eq!(
+        watched.end,
+        WatchEnd::Source {
+            kind: error.kind(),
+            os: Some(code)
+        },
+        "the end of the watching on a real OS error"
+    );
+    assert_eq!((socket.reads, socket.sleeps.len()), (0, 0));
+    let said = how_it_ended(&watched.end);
+    for kept in [
+        "set phase".to_string(),
+        format!("{:?}", error.kind()),
+        format!("os error {code}"),
+    ] {
+        assert!(said.contains(&kept), "the end lacks {kept:?}");
+    }
     // A hard read error ends the reading at once.
     let (ended, _, reads, _, _, watch, _) = run(
         vec![
@@ -4019,4 +4868,167 @@ fn the_punch_record_decides_only_on_a_unique_target_with_positive_counts() {
             "{undecidable:?} gave {record:?}"
         );
     }
+    // Review 23: the whole list decides. A neighbour with one count zero, an
+    // empty item at the front, in the middle or at the end, an item that is
+    // not a target, a number beyond its range — none of them gives a
+    // first-send conclusion, wherever it stands and however well formed the
+    // watched port's own item looks.
+    for undecidable in [
+        "41@2/3, 42@0/1",
+        "42@0/1, 41@2/3",
+        "41@2/3, 42@1/0",
+        "41@2/3, ",
+        ", 41@2/3",
+        "41@2/3, , 42@1/1",
+        "41@2/3, 42@x/1",
+        "70000@1/1, 41@2/3",
+        "41@2/3, 42@1/4294967296",
+    ] {
+        let record = punch_loop_record(&said(undecidable), 41);
+        assert!(
+            matches!(record, PunchRecord::Undecided(_)),
+            "{undecidable:?} is not a list that decides: {record:?}"
+        );
+    }
+    // What an undecided record says: the category, the position and the
+    // count — never the list, whose items may be made to carry anything
+    // (review 23).
+    for (selected, named) in [
+        (
+            "41@2/3, 42@x/1",
+            "target 2 of 2 is not a well-formed target",
+        ),
+        (
+            "41@x/1, 42@1/1",
+            "target 1 of 2 is not a well-formed target",
+        ),
+        (
+            "41@2/3, 42@0/1",
+            "target 2 of 2 has one count zero and the other not",
+        ),
+        (
+            "41@1/1, 41@2/3",
+            "the port of 2 of the 2 selected target(s)",
+        ),
+    ] {
+        let PunchRecord::Undecided(why) = punch_loop_record(&said(selected), 41) else {
+            panic!("{selected:?} is not undecided");
+        };
+        assert!(why.contains(named), "{selected:?} says: {why}");
+        for not_shown in ["[", "]", "@", "/"] {
+            assert!(
+                !why.contains(not_shown),
+                "{selected:?} shows text of the list: {why}"
+            );
+        }
+    }
+}
+
+/// Plan of 2026-11-30 (after review 23), section C: a selected list that is
+/// not a list of well-formed targets goes through test 1's real failure
+/// exit — `assert_punch_arrived` → `punch_failure`. The summary says that
+/// the evidence does not decide and why, by category, position and count;
+/// neither it nor the frozen receiver stderr behind it shows a secret an
+/// item of the list was made to carry. A failure names the case only.
+#[test]
+fn a_bad_selected_list_reports_its_shape_and_not_its_text() {
+    const QUIC: u16 = 53421;
+    const END: &str =
+        "[pair-diag] receiver punch loop ended: 9 candidate(s), 8 considered, selected [";
+    let (code, _) = synthetic_code();
+    let fingerprint = "9f".repeat(32);
+    let not_a_target = "is not a well-formed target";
+    let mut wrong: Vec<String> = Vec::new();
+    let cases: [(String, &str); 4] = [
+        (
+            format!("41@2/3, 42@{fingerprint}/1"),
+            &format!("target 2 of 2 {not_a_target}"),
+        ),
+        (
+            "41@2/3, 42@1/C:\\Private Dir\\leaf".to_string(),
+            &format!("target 2 of 2 {not_a_target}"),
+        ),
+        (
+            format!("{code}, 41@2/3"),
+            &format!("target 1 of 2 {not_a_target}"),
+        ),
+        (
+            format!("41@2/3, 41@{fingerprint}/1"),
+            &format!("target 2 of 2 {not_a_target}"),
+        ),
+    ];
+    let secrets: [(&str, &str); 3] = [
+        ("a fingerprint", fingerprint.as_str()),
+        ("a private directory", "Private Dir"),
+        ("the task code", code),
+    ];
+    // The kinds of secret a text shows.
+    let shown = |text: &str| -> Vec<&str> {
+        secrets
+            .iter()
+            .filter(|(_, secret)| text.contains(*secret))
+            .map(|(kind, _)| *kind)
+            .collect()
+    };
+    // The control: a text that holds all three is found to hold them.
+    let all = secrets
+        .iter()
+        .map(|(_, secret)| *secret)
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert_eq!(shown(&all).len(), 3, "the scan's control");
+    for (index, (selected, named)) in cases.into_iter().enumerate() {
+        let end_line = format!(
+            "{END}{selected}]; 80 packet(s) sent (48 low-TTL), 10 tick(s), \
+             stopped early: true, start delayed: false"
+        );
+        let receiver = LineLog::synthetic(
+            "receiver",
+            &["[task] punching the sender's advertised address".to_string()],
+            &[end_line],
+            true,
+            Watched::Exited(exit_status(0)),
+        );
+        let chain = [("receiver", &receiver)];
+        let now = since_origin_ms();
+        let watched = PunchWatched {
+            end: WatchEnd::Deadline,
+            exit: None,
+            deadline_ms: now,
+        };
+        let text = panic_text(|| {
+            assert_punch_arrived(
+                &watched,
+                &PunchWatch::default(),
+                QUIC,
+                now,
+                now,
+                41,
+                "receiver",
+                &chain,
+            )
+        });
+        let (summary, _) = text.split_once("\n--- ").unwrap_or((text.as_str(), ""));
+        if !summary.contains("the evidence does not decide") {
+            wrong.push(format!(
+                "case {index}: the summary does not say the evidence is undecided"
+            ));
+        }
+        if !summary.contains(named) {
+            wrong.push(format!(
+                "case {index}: the summary does not name the category, the position and the count"
+            ));
+        }
+        if summary.contains("selected [") || summary.contains('@') {
+            wrong.push(format!("case {index}: the summary shows text of the list"));
+        }
+        let carries = shown(&text);
+        if !carries.is_empty() {
+            wrong.push(format!(
+                "case {index}: the report shows {}",
+                carries.join(", ")
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
 }

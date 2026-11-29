@@ -684,6 +684,16 @@ fn show_unit(
         };
     }
 
+    // Openers only (`(` on its own, or before the line ends): the first is
+    // shown as it is and takes one character, so that the step takes input
+    // and nothing is asked of an empty body (review 23).
+    if body.is_empty() {
+        return match lead.chars().next() {
+            Some(opener) => Unit::plain(opener.to_string(), opener.len_utf8()),
+            None => Unit::plain(String::new(), 0),
+        };
+    }
+
     // An address behind punctuation that opens the word (`(192.0.2.7:41:`).
     if !lead.is_empty() {
         if let Some(address) = address_prefix(body) {
@@ -962,18 +972,73 @@ fn json_value(text: &str, at: &mut usize, key: &str, shown: &mut String) {
                 }
             }
         }
-        _ => shown.push_str(json_literal(text, at)),
+        _ => {
+            let literal = json_literal(text, at);
+            shown.push_str(if is_json_literal(literal) {
+                literal
+            } else {
+                "<literal>"
+            });
+        }
     }
 }
 
-/// Whether `text` is a plain identifier: what an event type, a phase, a
-/// reason or a key is made of.
-fn is_identifier(text: &str) -> bool {
-    !text.is_empty()
-        && text
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+/// Whether `text` is a JSON literal: `true`, `false`, `null` or a number.
+/// Anything else a bare word there is not shown as it stands (review 23).
+fn is_json_literal(text: &str) -> bool {
+    if matches!(text, "true" | "false" | "null") {
+        return true;
+    }
+    let unsigned = text.strip_prefix('-').unwrap_or(text);
+    let (mantissa, exponent) = match unsigned.split_once(['e', 'E']) {
+        Some((mantissa, exponent)) => (mantissa, Some(exponent)),
+        None => (unsigned, None),
+    };
+    let (whole, fraction, had_dot) = match mantissa.split_once('.') {
+        Some((whole, fraction)) => (whole, fraction, true),
+        None => (mantissa, "", false),
+    };
+    let digits_only =
+        |part: &str| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit());
+    let whole_ok = whole == "0" || (!whole.starts_with('0') && digits_only(whole));
+    let fraction_ok = !had_dot || digits_only(fraction);
+    let exponent_ok =
+        exponent.is_none_or(|tail| digits_only(tail.strip_prefix(['+', '-']).unwrap_or(tail)));
+    whole_ok && fraction_ok && exponent_ok
 }
+
+/// The keys of the daemon's events (`DaemonEvent::to_json_line` in
+/// `ak-cli`), and what its `type`, `phase` and `reason` can be. A report
+/// shows these as they are; any other key, or any other value under those
+/// three, is a placeholder (review 23): a word there may be anything.
+const EVENT_KEYS: &[&str] = &[
+    "type",
+    "phase",
+    "addr",
+    "port",
+    "fingerprint",
+    "name",
+    "mdns",
+    "candidates",
+    "peer",
+    "id",
+    "files",
+    "bytes",
+    "duration_ms",
+    "resumed",
+    "message",
+    "reason",
+];
+const EVENT_TYPES: &[&str] = &[
+    "starting",
+    "listening",
+    "job_started",
+    "job_done",
+    "error",
+    "stopped",
+];
+const EVENT_PHASES: &[&str] = &["redeem", "paired"];
+const EVENT_REASONS: &[&str] = &["shutdown", "ctrl-c"];
 
 /// What a report shows of a JSON string's content (between its quotes,
 /// still escaped) that sits under `key`.
@@ -981,7 +1046,14 @@ fn json_string_shown(raw: &str, key: &str) -> String {
     match key {
         "name" => return "<name>".to_string(),
         "fingerprint" => return "<hex>".to_string(),
-        "type" | "phase" | "reason" | "key" if is_identifier(raw) => return raw.to_string(),
+        // Only what the daemon's events can say under these keys is shown
+        // as it is; any other word there is a value of nobody's (review 23).
+        "type" if EVENT_TYPES.contains(&raw) => return raw.to_string(),
+        "phase" if EVENT_PHASES.contains(&raw) => return raw.to_string(),
+        "reason" if EVENT_REASONS.contains(&raw) => return raw.to_string(),
+        "type" | "phase" | "reason" => return "<value>".to_string(),
+        "key" if EVENT_KEYS.contains(&raw) => return raw.to_string(),
+        "key" => return "<key>".to_string(),
         _ => {}
     }
     let (text, had_escapes) = json_unescape(raw);
@@ -1502,11 +1574,16 @@ pub struct Frozen {
 
 /// The first four bytes of every pairing id that `lines` name where the
 /// registry's decision lines print them: behind the word `pairing`, as one
-/// word of its own — in brackets (`(pairing XXXXXXXX)`) or not (`pairing
-/// XXXXXXXX aborted by …`, `sweep: pairing XXXXXXXX is past …`, `pairing
-/// XXXXXXXX notice …`). Only exactly eight hex digits are a prefix: seven
-/// or nine digits, a longer identifier or other bytes are none, and none
-/// of them makes this panic. In order of first appearance.
+/// word of its own — in a bracket of its own (`(pairing XXXXXXXX)`, closed
+/// right behind the digits) or with a field behind it (`pairing XXXXXXXX
+/// aborted by …`, `sweep: pairing XXXXXXXX is past …`, `pairing XXXXXXXX
+/// notice …`). Only exactly eight hex digits are a prefix, and only when
+/// the word's left side is the line's start, a space, or a bracket that is
+/// behind one of those: seven or nine digits, a longer identifier, an
+/// underscore or another letter behind the digits, a bracket not closed, a
+/// word behind the digits that is not there, other bytes — none is a
+/// prefix, and none of them makes this panic (review 23). In order of
+/// first appearance.
 pub fn pairing_prefixes_in<S: AsRef<str>>(lines: impl IntoIterator<Item = S>) -> Vec<[u8; 4]> {
     let mut prefixes: Vec<[u8; 4]> = Vec::new();
     for line in lines {
@@ -1516,17 +1593,27 @@ pub fn pairing_prefixes_in<S: AsRef<str>>(lines: impl IntoIterator<Item = S>) ->
         while let Some(found) = line[at..].find("pairing ") {
             let word_at = at + found;
             at = word_at + "pairing ".len();
-            // A word of its own: at the start, or behind a space or a bracket.
-            if word_at > 0 && !matches!(bytes[word_at - 1], b' ' | b'(') {
+            // The word's left side: the line's start, a space, or a bracket
+            // of its own — one behind the line's start or a space.
+            let bracket = word_at > 0 && bytes[word_at - 1] == b'(';
+            let left = word_at == 0
+                || bytes[word_at - 1] == b' '
+                || (bracket && (word_at == 1 || bytes[word_at - 2] == b' '));
+            if !left {
                 continue;
             }
             let digits = &bytes[at..];
             if digits.len() < 8 || !digits[..8].iter().all(u8::is_ascii_hexdigit) {
                 continue;
             }
-            // What follows is not a hex digit: a longer identifier is no
-            // prefix.
-            if digits.get(8).is_some_and(u8::is_ascii_hexdigit) {
+            // The word's right side closes its shape: the bracket right
+            // behind the digits, or a space with a field behind it.
+            let right = match (bracket, digits.get(8)) {
+                (true, Some(b')')) => true,
+                (false, Some(b' ')) => digits.len() > 9,
+                _ => false,
+            };
+            if !right {
                 continue;
             }
             let mut prefix = [0u8; 4];
@@ -1580,6 +1667,11 @@ pub fn freeze(logs: &[(&str, &LineLog)]) -> Frozen {
         .unwrap_or_else(since_origin_ms);
     let cut_at_ms = since_origin_ms();
     let cursor = registry.as_ref().and_then(|registry| registry.cursor);
+    // Between the cut and what is read off it: every pipe is copied and no
+    // lock is held. A test's hook runs here, so that a decision the registry
+    // writes after the cut can be shown to reach the next report only
+    // (review 23).
+    after_the_cut();
     let decided: Vec<&TimedLine> = registry_copy
         .iter()
         .flat_map(|copy| copy.err.iter().skip(cursor.unwrap_or(0)))
@@ -1651,9 +1743,11 @@ impl Frozen {
     pub fn render(&self) -> String {
         let mut report = String::new();
         for (index, process) in self.processes.iter().enumerate() {
+            // The name locates the process inside the report; what the
+            // heading shows of it is redacted like any other text (review 23).
             report.push_str(&format!(
                 "\n--- {} (milliseconds since the first line of this report):\n",
-                process.name
+                redact(&process.name)
             ));
             // With no cursor the registry's decisions are marked where they
             // stand, not listed a second time.
@@ -1757,8 +1851,9 @@ impl FrozenProcess {
                 Some((at, Some(error))) => rows.push((
                     *at,
                     format!(
-                        "[+{:>7} ms] {tag}: <pipe lost on a read error: {error}>",
-                        at.saturating_sub(origin)
+                        "[+{:>7} ms] {tag}: <pipe lost on a read error: {}>",
+                        at.saturating_sub(origin),
+                        error_shown(error)
                     ),
                 )),
                 None => rows.push((u128::MAX, format!("[+      ? ms] {tag}: <pipe still open>"))),
@@ -1771,7 +1866,10 @@ impl FrozenProcess {
             Watched::Exited(status) => rows.push((u128::MAX - 1, format!("exit status: {status}"))),
             Watched::Unwatched(error) => rows.push((
                 u128::MAX - 1,
-                format!("exit status: unknown; the watcher could not poll the child: {error}"),
+                format!(
+                    "exit status: unknown; the watcher could not poll the child: {}",
+                    error_shown(error)
+                ),
             )),
             Watched::Running => rows.push((
                 u128::MAX,
@@ -1808,6 +1906,67 @@ pub enum Stop {
     Early(Vec<String>),
 }
 
+/// What a report keeps of an I/O error a reader or a watcher of a process
+/// met: its kind and, when it has one, its OS code — never the system's
+/// words, which can carry a path (review 23).
+fn io_error_kept(error: &std::io::Error) -> String {
+    match error.raw_os_error() {
+        Some(code) => format!("{:?} (os error {code})", error.kind()),
+        None => format!("{:?}", error.kind()),
+    }
+}
+
+/// What a report shows of an error's text as a reader or a watcher of a
+/// process held it: a kind the text starts with — one of the
+/// `std::io::ErrorKind` names — and the OS code it ends with; nothing else
+/// of it (review 23). A text that is neither is "an error".
+fn error_shown(text: &str) -> String {
+    const KINDS: &[&str] = &[
+        "AddrInUse",
+        "AddrNotAvailable",
+        "AlreadyExists",
+        "BrokenPipe",
+        "ConnectionAborted",
+        "ConnectionRefused",
+        "ConnectionReset",
+        "HostUnreachable",
+        "Interrupted",
+        "InvalidData",
+        "InvalidInput",
+        "NetworkDown",
+        "NetworkUnreachable",
+        "NotADirectory",
+        "NotConnected",
+        "NotFound",
+        "Other",
+        "OutOfMemory",
+        "PermissionDenied",
+        "TimedOut",
+        "Uncategorized",
+        "UnexpectedEof",
+        "Unsupported",
+        "WouldBlock",
+        "WriteZero",
+    ];
+    let text = text.trim();
+    let kind = KINDS.iter().copied().find(|kind| {
+        text.strip_prefix(kind)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with(' '))
+    });
+    // `(os error 109)` at the end of the text, and digits only inside.
+    let code = text
+        .rfind("(os error ")
+        .filter(|_| text.ends_with(')'))
+        .map(|at| &text[at + "(os error ".len()..text.len() - 1])
+        .filter(|digits| !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit()));
+    match (kind, code) {
+        (Some(kind), Some(code)) => format!("{kind} (os error {code})"),
+        (Some(kind), None) => kind.to_string(),
+        (None, Some(code)) => format!("os error {code}"),
+        (None, None) => "an error".to_string(),
+    }
+}
+
 impl LineLog {
     pub fn spawn_reader(stream: impl Read + Send + 'static) -> Self {
         let log = LineLog::default();
@@ -1822,7 +1981,7 @@ impl LineLog {
                         state.lines.push(line);
                     }
                     Err(error) => {
-                        read_error = Some(error.to_string());
+                        read_error = Some(io_error_kept(&error));
                         break;
                     }
                 }
@@ -1946,17 +2105,19 @@ impl LineLog {
         exited_badly || (self.pipes_ended() && self.has_error_line())
     }
 
-    /// An error record somewhere in this log or its stderr.
+    /// An error record on this process's error stream. None is looked for
+    /// on stdout, where a line that starts with `Error:` is text a process
+    /// that ended well may write: the CLI's errors and a Rust panic's
+    /// header go to stderr (review 23).
     pub fn has_error_line(&self) -> bool {
-        let has = |state: &Arc<Mutex<LogState>>| {
+        self.stderr.as_ref().is_some_and(|state| {
             state
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .lines
                 .iter()
                 .any(|line| is_error_record(&line.text))
-        };
-        has(&self.state) || self.stderr.as_ref().is_some_and(has)
+        })
     }
 
     /// This process as one timeline counted from its earliest line. The
@@ -2003,7 +2164,7 @@ impl LineLog {
         timeout: std::time::Duration,
         others: &[(&str, &LineLog)],
     ) -> String {
-        let deadline = Instant::now() + timeout;
+        let deadline = clock_now() + timeout;
         loop {
             if let Some(line) = self
                 .lines_of(stream)
@@ -2012,12 +2173,14 @@ impl LineLog {
             {
                 return line.text;
             }
-            let now = Instant::now();
+            let now = clock_now();
             if let Some(stop) = self.stop_at(deadline, now, others) {
                 self.give_up(
                     &stop,
                     stream,
-                    &format!("containing {needle:?}"),
+                    // The words looked for are the test's own; a report
+                    // shows them as it shows any other text (review 23).
+                    &format!("containing {:?}", redact(needle)),
                     timeout,
                     others,
                 );
@@ -2029,7 +2192,7 @@ impl LineLog {
     /// Wait until at least `count` lines of stdout contain `needle`; a wait
     /// that gives up reports as [`Self::wait_for_stream`] does.
     pub fn wait_count(&self, needle: &str, count: usize, timeout: std::time::Duration) {
-        let deadline = Instant::now() + timeout;
+        let deadline = clock_now() + timeout;
         loop {
             let have = self
                 .lines_of(Stream::Stdout)
@@ -2039,12 +2202,15 @@ impl LineLog {
             if have >= count {
                 return;
             }
-            let now = Instant::now();
+            let now = clock_now();
             if let Some(stop) = self.stop_at(deadline, now, &[]) {
                 self.give_up(
                     &stop,
                     Stream::Stdout,
-                    &format!("with at least {count} line(s) containing {needle:?}"),
+                    &format!(
+                        "with at least {count} line(s) containing {:?}",
+                        redact(needle)
+                    ),
                     timeout,
                     &[],
                 );
@@ -2053,15 +2219,21 @@ impl LineLog {
         }
     }
 
-    /// Why a wait has run out, decided once: this process or one of
-    /// `others` is over and did not end well, or the deadline passed.
-    /// `None` to wait on.
+    /// Why a wait has run out, decided once: the deadline passed, or before
+    /// it this process or one of `others` was over and did not end well.
+    /// The deadline decides first: at it or after it the wait has run out
+    /// in time, whether or not a process also ended badly at that moment —
+    /// "stopped early" says there was budget left (review 23). `None` to
+    /// wait on.
     fn stop_at(
         &self,
         deadline: Instant,
         now: Instant,
         others: &[(&str, &LineLog)],
     ) -> Option<Stop> {
+        if now >= deadline {
+            return Some(Stop::Deadline);
+        }
         let mut who: Vec<String> = Vec::new();
         if self.ended_with_error() {
             who.push(self.name.as_deref().unwrap_or("this process").to_string());
@@ -2072,10 +2244,7 @@ impl LineLog {
                 .filter(|(_, other)| other.ended_with_error())
                 .map(|(name, _)| name.to_string()),
         );
-        if !who.is_empty() {
-            return Some(Stop::Early(who));
-        }
-        (now >= deadline).then_some(Stop::Deadline)
+        (!who.is_empty()).then_some(Stop::Early(who))
     }
 
     /// Panic with the report of every process for a wait that ran out.
@@ -2092,7 +2261,10 @@ impl LineLog {
             Stop::Deadline => format!("waited the full {timeout:?}"),
             Stop::Early(who) => format!(
                 "stopped early: {} had already ended without success",
-                who.join(" and ")
+                who.iter()
+                    .map(|who| redact(who))
+                    .collect::<Vec<_>>()
+                    .join(" and ")
             ),
         };
         let stream = match stream {
@@ -2142,6 +2314,65 @@ thread_local! {
     /// and where a report is to start reading its decisions (`None`: no
     /// cursor). Another registry replaces the whole of it, cursor included.
     static REGISTRY: std::cell::RefCell<Option<Registry>> = const { std::cell::RefCell::new(None) };
+
+    /// The clock this thread's waits read while a test holds it; `None` is
+    /// the real one.
+    static HELD_CLOCK: std::cell::RefCell<Option<Box<dyn Fn() -> Instant>>> =
+        const { std::cell::RefCell::new(None) };
+
+    /// What this thread's next freezes call between the cut and what is
+    /// read off it, while a test holds it; `None` is nothing.
+    static AFTER_THE_CUT: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Now, from the real clock or from the one a test holds on this thread.
+fn clock_now() -> Instant {
+    HELD_CLOCK.with(|slot| match slot.borrow().as_ref() {
+        Some(held) => held(),
+        None => Instant::now(),
+    })
+}
+
+/// Has the waits of this thread — [`LineLog::wait_for_stream`] and
+/// [`LineLog::wait_count`] — read the time from `now` until the guard is
+/// dropped. A test's fixture: the three points round a deadline can be
+/// produced without sleeping to them (review 23).
+pub fn hold_clock(now: impl Fn() -> Instant + 'static) -> impl Drop {
+    struct Held;
+    impl Drop for Held {
+        fn drop(&mut self) {
+            HELD_CLOCK.with(|slot| *slot.borrow_mut() = None);
+        }
+    }
+    HELD_CLOCK.with(|slot| *slot.borrow_mut() = Some(Box::new(now)));
+    Held
+}
+
+/// [`freeze`](freeze) of this thread calls `hook` once between the cut and
+/// what is read off it — every pipe is copied and no lock is held, and no
+/// decision, alias or cursor is derived yet — until the guard is dropped. A
+/// test's fixture: a decision the registry writes in the hook must reach
+/// the next report only (review 23).
+pub fn on_after_the_cut(hook: impl FnMut() + 'static) -> impl Drop {
+    struct Set;
+    impl Drop for Set {
+        fn drop(&mut self) {
+            AFTER_THE_CUT.with(|slot| *slot.borrow_mut() = None);
+        }
+    }
+    AFTER_THE_CUT.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+    Set
+}
+
+/// The hook a test set for the point between the cut and what is read off
+/// it, if any.
+fn after_the_cut() {
+    AFTER_THE_CUT.with(|slot| {
+        if let Some(hook) = slot.borrow_mut().as_mut() {
+            hook();
+        }
+    });
 }
 
 #[derive(Clone)]
@@ -2992,10 +3223,14 @@ impl Proc {
                 }
                 Ok(None) => std::thread::sleep(std::time::Duration::from_millis(25)),
                 Err(error) => {
-                    eprintln!("t03: cannot poll the child {tag}: {error}");
+                    eprintln!(
+                        "t03: cannot poll the child {}: {}",
+                        redact(&tag),
+                        io_error_kept(&error)
+                    );
                     // The report says the end is unknown, not "still running".
                     *exit.lock().unwrap_or_else(|p| p.into_inner()) =
-                        Watched::Unwatched(error.to_string());
+                        Watched::Unwatched(io_error_kept(&error));
                     break;
                 }
             }

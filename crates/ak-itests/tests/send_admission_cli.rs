@@ -209,8 +209,52 @@ struct SendsState {
     /// How the chain ended, in order.
     steps: Vec<&'static str>,
     /// How many reports the thread that closed the list had frozen by
-    /// then: the diagnostics of a failure come before anything is stopped.
+    /// then, and by the time its processes were stopped: on a failure one
+    /// report is frozen in between — before anything is stopped — and on
+    /// a normal end none (review 23).
     freezes_when_closed: Option<u32>,
+    freezes_when_stopped: Option<u32>,
+}
+
+/// What a chain's list held when it was closed: every one-shot it started,
+/// the ones in flight with the handles that stop them (plan of
+/// 2026-11-30, section F.2).
+#[derive(Clone)]
+struct Snapshot {
+    running: Vec<InFlight>,
+    ended: Vec<(String, LineLog)>,
+}
+
+impl Snapshot {
+    /// Every one-shot, in flight and ended, as a report lists them.
+    fn logs(&self) -> Vec<(&str, &LineLog)> {
+        self.running
+            .iter()
+            .map(|flight| (flight.label.as_str(), &flight.log))
+            .chain(self.ended.iter().map(|(label, log)| (label.as_str(), log)))
+            .collect()
+    }
+}
+
+thread_local! {
+    /// What this thread's next starts of a one-shot wait for before they
+    /// take the list's lock, while a test holds them; `None` is nothing.
+    static LAUNCH_GATE: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Has the next one-shots this thread starts wait in `gate` before they
+/// take their list's lock, until the guard is dropped (a test's fixture: a
+/// late start that is to win or to lose the lock).
+pub fn hold_launches(gate: impl FnMut() + 'static) -> impl Drop {
+    struct Set;
+    impl Drop for Set {
+        fn drop(&mut self) {
+            LAUNCH_GATE.with(|slot| *slot.borrow_mut() = None);
+        }
+    }
+    LAUNCH_GATE.with(|slot| *slot.borrow_mut() = Some(Box::new(gate)));
+    Set
 }
 
 impl Sends {
@@ -219,6 +263,12 @@ impl Sends {
     /// caller and takes the command off the list when it is over, however
     /// that is.
     fn launch(&self, tag: &str, args: &[String]) -> Option<(Proc, Registered<'_>)> {
+        // A test may keep a late start here, outside the lock.
+        LAUNCH_GATE.with(|slot| {
+            if let Some(gate) = slot.borrow_mut().as_mut() {
+                gate();
+            }
+        });
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         if state.closed {
             return None;
@@ -249,15 +299,33 @@ impl Sends {
         state.ended.push((label.to_string(), log));
     }
 
-    /// The chain is over: from here nothing starts, and what is in flight
-    /// is handed out to be stopped. The first step of the end is noted
-    /// with the freezes this thread made before it.
-    fn close(&self) -> Vec<InFlight> {
+    /// The chain is over: from here nothing starts. What it started is
+    /// handed out whole — the one-shots in flight with the handles that
+    /// stop them, and the ones that ended — taken under the same lock that
+    /// decides whether a start is still allowed, so that a late start is
+    /// either in this picture or never started (review 23). Closing again
+    /// gives the same picture and notes nothing a second time.
+    fn close(&self) -> Snapshot {
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        state.closed = true;
-        state.steps.push("list closed");
-        state.freezes_when_closed = Some(counts().1);
-        std::mem::take(&mut state.running)
+        if !state.closed {
+            state.closed = true;
+            state.steps.push("list closed");
+            state.freezes_when_closed = Some(counts().1);
+        }
+        Snapshot {
+            running: state.running.clone(),
+            ended: state.ended.clone(),
+        }
+    }
+
+    /// The chain's processes are stopped: noted with the freezes made by
+    /// then, the first time.
+    fn stopped(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if state.freezes_when_stopped.is_none() {
+            state.steps.push("processes stopped");
+            state.freezes_when_stopped = Some(counts().1);
+        }
     }
 
     /// Note one step of how the chain ended.
@@ -274,6 +342,21 @@ impl Sends {
     fn in_order(&self) -> (Vec<&'static str>, Option<u32>) {
         let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         (state.steps.clone(), state.freezes_when_closed)
+    }
+
+    /// How many reports were frozen between the list closing and the
+    /// processes being stopped: `None` while they are not stopped.
+    fn freezes_between(&self) -> Option<u32> {
+        let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        state
+            .freezes_when_stopped
+            .zip(state.freezes_when_closed)
+            .map(|(stopped, closed)| stopped.saturating_sub(closed))
+    }
+
+    /// Whether the list is closed.
+    fn is_closed(&self) -> bool {
+        self.state.lock().unwrap_or_else(|p| p.into_inner()).closed
     }
 
     /// Every one-shot started through the list, running or ended: its
@@ -2497,8 +2580,9 @@ impl DaemonChain {
     /// all the same, and nothing here panics over the failure being
     /// reported.
     fn stop(&self) {
-        let in_flight = self.sends.close();
-        let mut ended: Vec<(String, Result<(), StopFailure>)> = in_flight
+        let snapshot = self.sends.close();
+        let mut ended: Vec<(String, Result<(), StopFailure>)> = snapshot
+            .running
             .iter()
             .map(|flight| (flight.label.clone(), Proc::stop_child(&flight.child)))
             .collect();
@@ -2515,7 +2599,7 @@ impl DaemonChain {
                 eprintln!("the chain's {role} could not be stopped: {failure}");
             }
         }
-        self.sends.step("processes stopped");
+        self.sends.stopped();
     }
 
     /// Every one-shot the chain started, running or ended: its label and
@@ -2524,8 +2608,20 @@ impl DaemonChain {
         self.sends.logs()
     }
 
-    /// The chain's one-shots next to this thread's processes, frozen once:
-    /// what a failure on this thread prints when it is not about one send.
+    /// The cut of a failure (plan of 2026-11-30, section F.2): the list of
+    /// one-shots is closed to new starts and copied whole under its lock —
+    /// the ones that ended and the ones in flight —, and with the lock
+    /// released everything this thread holds is frozen once, while the
+    /// processes still run. A late start is either in that picture or was
+    /// never started; nothing is stopped before this.
+    fn cut(&self) -> Frozen {
+        let snapshot = self.sends.close();
+        frozen_live_with(&snapshot.logs())
+    }
+
+    /// The chain next to its one-shots, frozen once: for a thread that
+    /// leaves without a verdict of its own.
+    #[allow(dead_code)]
     fn report(&self) -> String {
         frozen_live_with(&listed(&self.one_shots())).render()
     }
@@ -2645,48 +2741,32 @@ fn job_concurrency(owner_events: &str) -> (usize, usize) {
 /// The final verdict of the matrix tests, read from one frozen copy of the
 /// chain: two jobs completed, and the most that were in flight at once —
 /// overlapping for the cross-code matrix, never more than one for the
-/// others. A failure prints that same copy (plan of 2026-11-28, round 23,
-/// section F: the count and the report cannot disagree).
-fn check_concurrency(frozen: &Frozen, owner: &str, overlapping: bool) {
-    let owner = frozen.process(owner).unwrap_or_else(|| {
-        panic!(
-            "the owner {owner:?} is not among the frozen processes:\n{}",
-            frozen.render()
-        )
-    });
-    let (max_in_flight, started) = job_concurrency(&owner.out_text());
-    assert_eq!(
-        started,
-        2,
-        "two completed tasks; the owner's events and the chain:\n{}",
-        frozen.render()
-    );
-    if overlapping {
-        assert!(
-            max_in_flight >= 2,
-            "cross-code tasks must run concurrently (max in-flight {max_in_flight}):\n{}",
-            frozen.render()
-        );
-    } else {
-        assert!(
-            max_in_flight <= 1,
-            "same-code tasks must be serialized (max in-flight {max_in_flight}):\n{}",
-            frozen.render()
-        );
+/// others. A failure is the reason, for the exit that prints that same
+/// copy (plan of 2026-11-28, round 23, section F; review 24: the count and
+/// the report cannot disagree, and the copy is the chain's).
+fn check_concurrency(frozen: &Frozen, owner: &str, overlapping: bool) -> Result<(), String> {
+    let Some(process) = frozen.process(owner) else {
+        return Err(format!(
+            "the owner {owner:?} is not among the frozen processes"
+        ));
+    };
+    let (max_in_flight, started) = job_concurrency(&process.out_text());
+    if started != 2 {
+        return Err(format!(
+            "two completed tasks: the owner's events say {started}"
+        ));
     }
-}
-
-/// The failure of one send of the chain: the panic — on the thread that
-/// holds the chain — with how the send ended, and the send next to
-/// `one_shots` (every one-shot the chain started, this one included) and
-/// this thread's processes, frozen once and redacted (plan of 2026-11-28,
-/// round 23, section F).
-fn send_failed(label: &str, sent: &RunOutcome, one_shots: &[(&str, &LineLog)]) -> ! {
-    panic!(
-        "{label} send failed ({}):\n{}",
-        sent.class(),
-        sent.frozen_next_to(one_shots).render()
-    )
+    if overlapping && max_in_flight < 2 {
+        return Err(format!(
+            "cross-code tasks must run concurrently (max in-flight {max_in_flight})"
+        ));
+    }
+    if !overlapping && max_in_flight > 1 {
+        return Err(format!(
+            "same-code tasks must be serialized (max in-flight {max_in_flight})"
+        ));
+    }
+    Ok(())
 }
 
 /// One-shots as a report lists them.
@@ -2762,22 +2842,107 @@ impl RunningChain {
     }
 
     /// Wait for the threads the guard holds, in the order they were
-    /// started. The first send that did not end well is the panic, with how
-    /// it ended and every send next to the chain, frozen once; so is a
-    /// thread that panicked. The threads not yet taken stay the guard's.
-    fn sends_ended_well(&mut self) {
+    /// started. The first send that did not end well — or a thread that
+    /// panicked — is the reason the chain failed; the report is the
+    /// chain's, from its one exit, which also has the sends that ended
+    /// before it (review 24). The threads not yet taken stay the guard's.
+    fn sends_ended_well(&mut self) -> Result<(), String> {
         while !self.sends.is_empty() {
             let (label, thread) = self.sends.remove(0);
-            let sent = thread.join().unwrap_or_else(|payload| {
-                panic!(
-                    "the thread of {label} panicked; {}:\n{}",
-                    redact(&said(payload.as_ref())),
-                    self.chain.report()
-                )
-            });
+            let sent = match thread.join() {
+                Ok(sent) => sent,
+                Err(payload) => {
+                    return Err(format!(
+                        "the thread of {label} panicked; {}",
+                        redact(&said(payload.as_ref()))
+                    ));
+                }
+            };
             if !sent.success {
-                send_failed(label, &sent, &listed(&self.chain.one_shots()));
+                return Err(format!("{label} send failed ({})", sent.class()));
             }
+        }
+        Ok(())
+    }
+
+    /// Wait until at least `count` lines of `log`'s stdout contain
+    /// `needle`; a line counts only when it was read strictly before the
+    /// deadline. A wait that runs out — at the deadline, whatever else is
+    /// true then — or stops because the process is over and did not end
+    /// well, is the reason the chain failed. The report module's own exit
+    /// is not used here: it knows only this thread's processes, and so
+    /// none of the sends, which ran on threads of their own (review 24).
+    fn wait_count(
+        &self,
+        log: &LineLog,
+        needle: &str,
+        count: usize,
+        timeout: Duration,
+    ) -> Result<(), String> {
+        let deadline = Instant::now() + timeout;
+        let what =
+            format!("no line of the stdout with at least {count} line(s) containing {needle:?}");
+        loop {
+            let have = log
+                .lines_of(Stream::Stdout)
+                .into_iter()
+                .filter(|line| line.was_read_before(deadline) && line.text.contains(needle))
+                .count();
+            if have >= count {
+                return Ok(());
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(format!("{what} (waited the full {timeout:?})"));
+            }
+            if log.ended_with_error() {
+                return Err(format!(
+                    "{what} (stopped early: {} had already ended without success)",
+                    log.name.as_deref().unwrap_or("this process")
+                ));
+            }
+            std::thread::sleep(
+                deadline
+                    .saturating_duration_since(now)
+                    .min(Duration::from_millis(10)),
+            );
+        }
+    }
+
+    /// The chain's one failure exit (plan of 2026-11-30, section F.2).
+    /// `frozen` is the copy taken at the cut: the list closed to new
+    /// starts under its lock, every one-shot it started in the copy, and
+    /// the processes still running. The chain ends now — stopped,
+    /// reaped, its threads joined, itself and its directory released last
+    /// — and the panic prints that same copy: the first stop comes after
+    /// the freeze, and nothing is frozen twice.
+    fn failed(self, what: &str, frozen: &Frozen) -> ! {
+        let text = format!(
+            "{what}; the chain as it stood at the cut:\n{}",
+            frozen.render()
+        );
+        drop(self);
+        panic!("{text}");
+    }
+
+    /// Everything a matrix test judges, through the one exit. `waits`
+    /// runs first — the sends' ends, the owner's completions —; when all
+    /// went well, the copy is taken with the chain still running, and
+    /// `verdict` reads it. Any reason either gives is the chain's failure.
+    fn judged(
+        self,
+        what: &str,
+        waits: impl FnOnce(&mut RunningChain) -> Result<(), String>,
+        verdict: impl FnOnce(&Frozen) -> Result<(), String>,
+    ) {
+        let mut chain = self;
+        if let Err(why) = waits(&mut chain) {
+            let frozen = chain.chain.cut();
+            chain.failed(&format!("{what}: {why}"), &frozen);
+        }
+        let frozen = chain.chain.cut();
+        if let Err(why) = verdict(&frozen) {
+            chain.failed(&format!("{what}: {why}"), &frozen);
         }
     }
 }
@@ -2809,12 +2974,19 @@ async fn same_code_serial_two_redeemers_never_overlap() {
     let mut chain = RunningChain::spawn("same-code", 1, 2, "serial", "parallel");
     chain.send("redeemer-0", 0, 0, 2 * 1024 * 1024, Duration::ZERO);
     chain.send("redeemer-1", 1, 1, 2 * 1024 * 1024, Duration::ZERO);
-    chain.sends_ended_well();
-    chain
-        .owner
-        .stdout
-        .wait_count("\"type\":\"job_done\"", 2, Duration::from_secs(30));
-    check_concurrency(&frozen_live(), "same-code-owner", false);
+    chain.judged(
+        "the same-code matrix",
+        |chain| {
+            chain.sends_ended_well()?;
+            chain.wait_count(
+                &chain.owner.stdout,
+                "\"type\":\"job_done\"",
+                2,
+                Duration::from_secs(30),
+            )
+        },
+        |frozen| check_concurrency(frozen, "same-code-owner", false),
+    );
 }
 
 /// Test 5 — cross-code parallel: two codes, one redeemer each, both
@@ -2826,12 +2998,19 @@ async fn cross_code_parallel_two_redeemers_overlap() {
     let mut chain = RunningChain::spawn("cross-code", 2, 2, "serial", "parallel");
     chain.send("redeemer-0", 0, 0, 4 * 1024 * 1024, Duration::ZERO);
     chain.send("redeemer-1", 1, 1, 4 * 1024 * 1024, Duration::ZERO);
-    chain.sends_ended_well();
-    chain
-        .owner
-        .stdout
-        .wait_count("\"type\":\"job_done\"", 2, Duration::from_secs(30));
-    check_concurrency(&frozen_live(), "cross-code-owner", true);
+    chain.judged(
+        "the cross-code matrix",
+        |chain| {
+            chain.sends_ended_well()?;
+            chain.wait_count(
+                &chain.owner.stdout,
+                "\"type\":\"job_done\"",
+                2,
+                Duration::from_secs(30),
+            )
+        },
+        |frozen| check_concurrency(frozen, "cross-code-owner", true),
+    );
 }
 
 /// Test 6 — dual-end policy intersection (contract §2: "两端策略取交
@@ -2846,17 +3025,77 @@ async fn dual_policy_intersection_serializes_same_code_sends() {
     // race.
     chain.send("send-1", 0, 0, 2 * 1024 * 1024, Duration::ZERO);
     chain.send("send-2", 0, 1, 2 * 1024 * 1024, Duration::from_millis(300));
-    chain.sends_ended_well();
-    chain
-        .owner
-        .stdout
-        .wait_count("\"type\":\"job_done\"", 2, Duration::from_secs(30));
-    check_concurrency(&frozen_live(), "intersect-owner", false);
+    chain.judged(
+        "the dual-policy matrix",
+        |chain| {
+            chain.sends_ended_well()?;
+            chain.wait_count(
+                &chain.owner.stdout,
+                "\"type\":\"job_done\"",
+                2,
+                Duration::from_secs(30),
+            )
+        },
+        |frozen| check_concurrency(frozen, "intersect-owner", false),
+    );
 }
-
 /// What a thread's three counters moved by: for the tests that read them.
 fn cost(before: (u32, u32, u32), after: (u32, u32, u32)) -> (u32, u32, u32) {
     (after.0 - before.0, after.1 - before.1, after.2 - before.2)
+}
+
+/// Plan of 2026-11-30 (after review 23), section F.2: a wait of the matrix
+/// that runs out after a send has ended reports that send too. The real
+/// entry: a chain and one real send; then a wait for a second completion
+/// that is not coming. The send's command ran on a thread of its own and
+/// is over; the report of the wait still lists it once, with its pipes and
+/// its one exit status, next to the chain's own processes.
+#[tokio::test]
+async fn a_wait_that_runs_out_after_a_send_ended_reports_that_send_too() {
+    let mut chain = RunningChain::spawn("one-send", 1, 1, "serial", "parallel");
+    let registry = chain.registry.proc.stdout.name.clone().unwrap_or_default();
+    chain.send("redeemer-0", 0, 0, 2 * 1024 * 1024, Duration::ZERO);
+    // Through the one exit: the send's end, the wait for the one completion,
+    // then a wait for a second one that is not coming.
+    let text = panic_text(|| {
+        chain.judged(
+            "the one-send matrix",
+            |chain| {
+                chain.sends_ended_well()?;
+                chain.wait_count(
+                    &chain.owner.stdout,
+                    "\"type\":\"job_done\"",
+                    1,
+                    Duration::from_secs(60),
+                )?;
+                chain.wait_count(
+                    &chain.owner.stdout,
+                    "\"type\":\"job_done\"",
+                    2,
+                    Duration::from_millis(1_500),
+                )
+            },
+            |_| Ok(()),
+        );
+    });
+    let mut wrong: Vec<String> = Vec::new();
+    for role in [
+        "send-0",
+        "one-send-owner",
+        "one-send-redeemer-0",
+        registry.as_str(),
+    ] {
+        let headings = text.matches(&format!("--- {role} (")).count();
+        if headings != 1 {
+            wrong.push(format!("{role} is in the report {headings} times"));
+            continue;
+        }
+        let exits = exit_status_lines(section(&text, role));
+        if exits != 1 {
+            wrong.push(format!("{role} states its exit {exits} times"));
+        }
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
 }
 
 /// One process's part of a report: from its heading up to the next one.
@@ -2888,7 +3127,7 @@ fn exit_status_lines(section: &str) -> usize {
 /// once per failure; the thread that ran the one-shot does none of it.
 #[test]
 fn the_chain_s_failure_exits_print_the_whole_chain_and_no_secret() {
-    use common::report::{register_registry, run_python};
+    use common::report::{register_registry, run_python, unregister_registry};
     // A synthetic task code in both forms the parser takes (the symbols
     // are from the Crockford alphabet, as a real one's are).
     const CODE: &str = "AKI1-0Z9Y-0Z9Y-0Z9Y-0Z9Y-0Z9Y-0Z9Y-0Z9Y-0Z9Y";
@@ -2936,16 +3175,6 @@ fn the_chain_s_failure_exits_print_the_whole_chain_and_no_secret() {
     );
     hold(&owner);
     hold(&registry);
-    // Another send of the same matrix, still in flight when this one failed.
-    let other_send = LineLog::synthetic(
-        "send-1",
-        &[format!(
-            "sending 1 path(s) to peer 9f9f; in C:\\Private Dir, {UNGROUPED}"
-        )],
-        &[],
-        false,
-        Watched::Running,
-    );
 
     // Three real one-shots, each on a thread of its own: a send that has
     // no source to send, a create no registry answers, and a command that
@@ -3011,47 +3240,6 @@ fn the_chain_s_failure_exits_print_the_whole_chain_and_no_secret() {
         );
     }
 
-    // No registry on the thread that judges: one settle, one freeze, no
-    // read — and the report says why it has no snapshot.
-    let (without, text) = std::thread::spawn(|| {
-        let sent = RunOutcome {
-            started: true,
-            success: false,
-            stdout: format!("sending 1 path(s) to peer 9f9f; in /lab/x,{UNGROUPED}"),
-            stderr: format!("Error: invite redeem C:\\Private Dir\\{UNGROUPED}"),
-            log: LineLog::synthetic(
-                "redeemer-1 send",
-                &[format!(
-                    "sending 1 path(s) to peer 9f9f; in /lab/x,{UNGROUPED}"
-                )],
-                &[format!("Error: invite redeem C:\\Private Dir\\{UNGROUPED}")],
-                true,
-                Watched::Exited(exit_status(1)),
-            ),
-            own_counts: (0, 0, 0),
-        };
-        let before = counts();
-        let text = panic_text(|| send_failed("redeemer-1", &sent, &[]));
-        (cost(before, counts()), text)
-    })
-    .join()
-    .expect("the thread without a registry");
-    assert_eq!(without, (1, 1, 0), "without a database nothing is read");
-    assert!(
-        text.contains("not taken: no registry database was registered on this thread"),
-        "{text}"
-    );
-    assert!(
-        text.starts_with("redeemer-1 send failed (it ended with "),
-        "{text}"
-    );
-    assert_eq!(text.matches("--- redeemer-1 send (").count(), 1, "{text}");
-    let shown = shown_categories(&text);
-    assert!(
-        shown.is_empty(),
-        "without a registry the failure shows: {shown:?}"
-    );
-
     // A registry database this thread can read.
     let db = scratch.path().join("registry.db");
     let made =
@@ -3060,27 +3248,8 @@ fn the_chain_s_failure_exits_print_the_whole_chain_and_no_secret() {
         made.success(),
         "the interpreter could not make the database"
     );
-    register_registry(&registry, db);
-
-    // Each failure exit runs on this thread and is read the same way.
-    fn judged(exit: impl FnOnce()) -> (String, (u32, u32, u32)) {
-        let before = counts();
-        let text = panic_text(exit);
-        (text, cost(before, counts()))
-    }
-    // A send that failed: the real one-shot that ran on another thread,
-    // next to the send still in flight and to the chain.
-    let (send, send_cost) =
-        judged(|| send_failed("redeemer-0", &failed_send, &[("send-1", &other_send)]));
-    // A create that ended badly; one that ended well and named no code.
-    let (create, create_cost) = judged(|| {
-        created_code(failed_create.clone());
-    });
-    let (codeless_text, codeless_cost) = judged(|| {
-        created_code(codeless.clone());
-    });
-    // A concurrency verdict that failed: two in flight where one at a time
-    // was required.
+    // An owner whose events show two tasks in flight where one at a time
+    // was required: the verdict that fails on it.
     let events = [
         "{\"type\":\"job_started\"}",
         "{\"type\":\"job_started\"}",
@@ -3090,104 +3259,341 @@ fn the_chain_s_failure_exits_print_the_whole_chain_and_no_secret() {
     .map(String::from);
     let serial_owner = LineLog::synthetic("serial-owner", &events, &[], false, Watched::Running);
     hold(&serial_owner);
-    let (verdict, verdict_cost) =
-        judged(|| check_concurrency(&frozen_live(), "serial-owner", false));
 
-    assert!(
-        send.starts_with("redeemer-0 send failed (it ended with "),
-        "{send}"
-    );
-    for heading in [
-        "--- late-send (",
-        "--- send-1 (",
-        "--- cross-code-owner (",
-        "--- cross-code (",
-    ] {
-        assert_eq!(
-            send.matches(heading).count(),
-            1,
-            "{heading} in the send's failure:\n{send}"
-        );
+    // How a chain ended, for the tests that read it after its one exit.
+    struct Ended {
+        text: String,
+        cost: (u32, u32, u32),
+        order: Vec<&'static str>,
+        /// How many reports were frozen between the list closing and the
+        /// processes being stopped.
+        between: Option<u32>,
+        /// Whether the chain's directory is gone.
+        gone: bool,
     }
-    // The real one-shot: both pipes, one line that states its exit, to its
-    // last line. The exit is counted by lines that start with `exit
-    // status:`: what the platform writes after the colon is its own
-    // (`exit code: 1` on Windows, `exit status: 1` on Linux), so counting
-    // the words would count Linux's twice (CI run 46262202130, Ubuntu).
-    let own = section(&send, "late-send");
-    assert!(
-        own.contains(" out: ") && own.contains(" err: "),
-        "both pipes of the one-shot:\n{own}"
-    );
-    assert_eq!(exit_status_lines(own), 1, "{own}");
-    let without = own
-        .lines()
-        .filter(|line| !line.starts_with("exit status:"))
-        .collect::<Vec<_>>()
-        .join("\n");
-    let exit_line = own
-        .lines()
-        .find(|line| line.starts_with("exit status:"))
-        .expect("the line that states the exit");
-    assert_eq!(exit_status_lines(&without), 0, "no line, no exit");
-    assert_eq!(
-        exit_status_lines(&format!("{own}\n{exit_line}")),
-        2,
-        "the same line twice is two"
-    );
-    let last = failed_send
-        .log
-        .lines_of(Stream::Stderr)
-        .pop()
-        .map(|line| line.text)
-        .expect("the send wrote an error");
-    assert!(
-        own.contains(&redact(&last)),
-        "the last line of the one-shot, {last:?}, is not in:\n{own}"
-    );
-    assert!(
-        create.starts_with("invite create failed (it ended with "),
-        "{create}"
-    );
-    assert_eq!(create.matches("--- invite-create (").count(), 1, "{create}");
-    assert!(
-        codeless_text
-            .starts_with("invite create ended well but its output names no AKI1- code line"),
-        "{codeless_text}"
-    );
-    assert!(
-        verdict.contains("same-code tasks must be serialized (max in-flight 2)"),
-        "{verdict}"
-    );
+
+    // A chain of waiters with a send in flight — a real process of its
+    // list on a thread of its own, which the chain's guard stops — and,
+    // when given, the real one-shot that fails at once on a thread of its
+    // own. With a database this thread can read when asked; without one
+    // when not. The chain's list comes back with it: it is what tells how
+    // the chain ended.
+    fn chain_of_waiters(
+        label: &'static str,
+        failing: Option<Vec<String>>,
+        with_db: bool,
+        db: &Path,
+    ) -> (RunningChain, Sends, PathBuf) {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path().to_path_buf();
+        let mut chain = RunningChain {
+            chain: Arc::new(DaemonChain::of_waiters(label, tmp)),
+            sends: Vec::new(),
+        };
+        if with_db {
+            register_registry(&chain.registry.proc.stdout, db.to_path_buf());
+        } else {
+            // A case before this one may have registered a registry on
+            // this thread: without a database means none.
+            unregister_registry();
+        }
+        // The one-shot that fails at once goes first: the guard joins the
+        // threads in the order they were started, and the first that did
+        // not end well is the chain's failure — so the send in flight is
+        // never waited for by the judgement.
+        if let Some(args) = failing {
+            let list = chain.chain.sends.clone();
+            chain.start("late-send", move || {
+                run_cli(
+                    "late-send",
+                    &args.iter().map(String::as_str).collect::<Vec<&str>>(),
+                    Duration::from_secs(30),
+                    Some(&list),
+                )
+            });
+        }
+        let in_flight_list = chain.chain.sends.clone();
+        chain.start("send-1", move || {
+            let args: Vec<&str> = ["stun-server", "--bind", "127.0.0.1", "--port", "0"].to_vec();
+            run_cli(
+                "send-1",
+                &args,
+                Duration::from_secs(120),
+                Some(&in_flight_list),
+            )
+        });
+        // The send is in flight: its line was read.
+        {
+            let by = Instant::now() + Duration::from_secs(60);
+            let read = |sends: &Sends| {
+                sends
+                    .logs()
+                    .iter()
+                    .any(|(label, log)| label == "send-1" && !log.snapshot().is_empty())
+            };
+            while !read(&chain.chain.sends) && Instant::now() < by {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        // The list comes back too: it is what tells how the chain ended.
+        let list = chain.chain.sends.clone();
+        (chain, list, dir)
+    }
+
+    // What the chain's one exit cost this thread and how the chain ended,
+    // read after the panic.
+    let ended_by = |list: &Sends, dir: &Path, text: String, before: (u32, u32, u32)| Ended {
+        text,
+        cost: cost(before, counts()),
+        order: list.in_order().0,
+        between: list.freezes_between(),
+        gone: !dir.exists(),
+    };
+
+    // Each failure exit goes through the chain's one exit, with a database
+    // and without: a send that failed, a wait that ran out, a verdict that
+    // failed. A failure names the exit, the case and the check.
+    let mut wrong: Vec<String> = Vec::new();
+    for with_db in [true, false] {
+        let side = if with_db {
+            "with a database"
+        } else {
+            "without a database"
+        };
+        let failing: Vec<String> = [
+            "send",
+            &path("not-there.bin"),
+            "--to",
+            "127.0.0.1:1",
+            "--fp",
+            &fp,
+            "--id-dir",
+            &path("sender"),
+            "--timeout",
+            "5",
+        ]
+        .map(String::from)
+        .to_vec();
+
+        // A send that failed: its thread's end is the reason.
+        let (chain, list, dir) =
+            chain_of_waiters("chain-send", Some(failing.clone()), with_db, &db);
+        let before = counts();
+        let text = panic_text(|| {
+            chain.judged(
+                "the chain with a send that failed",
+                |chain| chain.sends_ended_well(),
+                |_| Ok(()),
+            )
+        });
+        let ended = ended_by(&list, &dir, text, before);
+        if !ended.text.contains("late-send send failed (it ended with ") {
+            wrong.push(format!(
+                "the send that failed, {side}: the reason is not named"
+            ));
+        }
+        if ended.text.matches("--- late-send (").count() != 1 {
+            wrong.push(format!(
+                "the send that failed, {side}: its own part is not there once"
+            ));
+        }
+        let own = section(&ended.text, "late-send");
+        if !(own.contains(" out: ") && own.contains(" err: ")) || exit_status_lines(own) != 1 {
+            wrong.push(format!(
+                "the send that failed, {side}: not both pipes with one exit"
+            ));
+        }
+        let last = failed_send
+            .log
+            .lines_of(Stream::Stderr)
+            .pop()
+            .map(|line| line.text)
+            .expect("the send wrote an error");
+        if !own.contains(&redact(&last)) {
+            wrong.push(format!(
+                "the send that failed, {side}: its last line is missing"
+            ));
+        }
+        // A wait that ran out.
+        let (chain, list, dir) = chain_of_waiters("chain-wait", None, with_db, &db);
+        let before = counts();
+        let text = panic_text(|| {
+            chain.judged(
+                "the chain with a wait that ran out",
+                |chain| {
+                    chain.wait_count(
+                        &chain.owner.stdout,
+                        "never comes",
+                        1,
+                        Duration::from_millis(300),
+                    )
+                },
+                |_| Ok(()),
+            )
+        });
+        let waited = ended_by(&list, &dir, text, before);
+        if !waited.text.contains("(waited the full 300ms)") {
+            wrong.push(format!(
+                "the wait that ran out, {side}: the reason is not named"
+            ));
+        }
+        // A verdict that failed: two in flight where one at a time was required.
+        let (chain, list, dir) = chain_of_waiters("chain-verdict", None, with_db, &db);
+        let before = counts();
+        let text = panic_text(|| {
+            chain.judged(
+                "the chain with a verdict that failed",
+                |_| Ok(()),
+                |frozen| check_concurrency(frozen, "serial-owner", false),
+            )
+        });
+        let judged_wrong = ended_by(&list, &dir, text, before);
+        if !judged_wrong
+            .text
+            .contains("same-code tasks must be serialized (max in-flight 2)")
+        {
+            wrong.push(format!(
+                "the verdict that failed, {side}: the reason is not named"
+            ));
+        }
+
+        for (exit, ended, label) in [
+            ("the send that failed", &ended, "chain-send"),
+            ("the wait that ran out", &waited, "chain-wait"),
+            ("the verdict that failed", &judged_wrong, "chain-verdict"),
+        ] {
+            let expected = if with_db { (1, 1, 1) } else { (1, 1, 0) };
+            if ended.cost != expected {
+                wrong.push(format!(
+                    "{exit}, {side}: the thread settled, froze and read {:?}",
+                    ended.cost
+                ));
+            }
+            if ended.order
+                != [
+                    "list closed",
+                    "processes stopped",
+                    "threads joined",
+                    "chain released",
+                ]
+            {
+                wrong.push(format!(
+                    "{exit}, {side}: the chain ended in another order ({:?})",
+                    ended.order
+                ));
+            }
+            if ended.between != Some(1) {
+                wrong.push(format!(
+                    "{exit}, {side}: {} report(s) frozen between the cut and the stop",
+                    ended.between.map_or("none".to_string(), |n| n.to_string())
+                ));
+            }
+            if !ended.gone {
+                wrong.push(format!(
+                    "{exit}, {side}: the chain's directory is still there"
+                ));
+            }
+            for role in [
+                "send-1".to_string(),
+                format!("{label}-owner"),
+                format!("{label}-registry"),
+            ] {
+                let headings = ended.text.matches(&format!("--- {role} (")).count();
+                if headings != 1 {
+                    wrong.push(format!(
+                        "{exit}, {side}: {role} is in the report {headings} times"
+                    ));
+                    continue;
+                }
+                let part = section(&ended.text, &role);
+                if !(part.contains(" out: ") && part.contains(" err: "))
+                    || exit_status_lines(part) != 1
+                {
+                    wrong.push(format!(
+                        "{exit}, {side}: {role} without both pipes or without one exit"
+                    ));
+                }
+            }
+            if with_db {
+                if !(ended.text.contains("read from +") && ended.text.contains("\"ok\": true")) {
+                    wrong.push(format!("{exit}, {side}: the database was not read"));
+                }
+            } else if !ended
+                .text
+                .contains("not taken: no registry database was registered on this thread")
+            {
+                wrong.push(format!(
+                    "{exit}, {side}: the report does not say why it has no snapshot"
+                ));
+            }
+            let shown = shown_categories(&ended.text);
+            if !shown.is_empty() {
+                wrong.push(format!(
+                    "{exit}, {side}: the failure shows {}",
+                    shown.join(", ")
+                ));
+            }
+        }
+    }
+
+    // A create that ended badly; one that ended well and named no code.
+    // These exits have no chain: the create alone is frozen — next to this
+    // thread's registry and its database, which the last case above took
+    // back.
+    register_registry(&registry, db.clone());
+    fn judged(exit: impl FnOnce()) -> (String, (u32, u32, u32)) {
+        let before = counts();
+        let text = panic_text(exit);
+        (text, cost(before, counts()))
+    }
+    let (create, create_cost) = judged(|| {
+        created_code(failed_create.clone());
+    });
+    let (codeless_text, codeless_cost) = judged(|| {
+        created_code(codeless.clone());
+    });
     for (exit, text, costed) in [
-        ("the send", &send, send_cost),
         ("the create that ended badly", &create, create_cost),
         (
             "the create that named no code",
             &codeless_text,
             codeless_cost,
         ),
-        ("the concurrency verdict", &verdict, verdict_cost),
     ] {
-        assert_eq!(
-            costed,
-            (1, 1, 1),
-            "what the judging thread settled, froze and read for {exit}"
-        );
-        assert!(
-            text.contains("read from +") && text.contains("\"ok\": true"),
-            "the database of this thread's registry, read, in {exit}:\n{text}"
-        );
+        if costed != (1, 1, 1) {
+            wrong.push(format!(
+                "{exit}: the thread settled, froze and read {costed:?}"
+            ));
+        }
+        if !(text.contains("read from +") && text.contains("\"ok\": true")) {
+            wrong.push(format!(
+                "{exit}: the database of this thread's registry is not in the failure"
+            ));
+        }
         for heading in ["--- cross-code-owner (", "--- cross-code ("] {
-            assert_eq!(
-                text.matches(heading).count(),
-                1,
-                "{heading} twice in {exit}"
-            );
+            let times = text.matches(heading).count();
+            if times != 1 {
+                wrong.push(format!("{exit}: {heading} {times} times"));
+            }
         }
         let shown = shown_categories(text);
-        assert!(shown.is_empty(), "{exit} shows: {shown:?}");
+        if !shown.is_empty() {
+            wrong.push(format!("{exit}: the failure shows {}", shown.join(", ")));
+        }
     }
+
+    assert!(
+        create.starts_with("invite create failed (it ended with "),
+        "the create that ended badly does not say so"
+    );
+    if create.matches("--- invite-create (").count() != 1 {
+        wrong.push("the create that ended badly: its own part is not there once".to_string());
+    }
+    assert!(
+        codeless_text
+            .starts_with("invite create ended well but its output names no AKI1- code line"),
+        "the create that named no code does not say so"
+    );
 
     // The code was still in the pipe when the exit was first seen: it is
     // read again from the frozen create, in the one freeze.
@@ -3207,8 +3613,12 @@ fn the_chain_s_failure_exits_print_the_whole_chain_and_no_secret() {
     };
     let before = counts();
     let code = created_code(late.clone());
-    assert_eq!(cost(before, counts()), (1, 1, 1));
-    assert_eq!(code.display, LATE_CODE);
+    if cost(before, counts()) != (1, 1, 1) {
+        wrong.push("the late code: not one settle, one freeze, one read".to_string());
+    }
+    if code.display != LATE_CODE {
+        wrong.push("the late code: another code was taken".to_string());
+    }
     // Seen at the first read: nothing is settled, frozen or read.
     let seen = RunOutcome {
         stdout: LATE_CODE.to_string(),
@@ -3216,16 +3626,21 @@ fn the_chain_s_failure_exits_print_the_whole_chain_and_no_secret() {
     };
     let before = counts();
     let code = created_code(seen);
-    assert_eq!(cost(before, counts()), (0, 0, 0));
-    assert_eq!(code.display, LATE_CODE);
+    if cost(before, counts()) != (0, 0, 0) {
+        wrong.push("the code seen at once: something was settled, frozen or read".to_string());
+    }
+    if code.display != LATE_CODE {
+        wrong.push("the code seen at once: another code was taken".to_string());
+    }
 
     // The verdict that passed reads the same copy; the count is the count.
     let frozen = frozen_live();
-    check_concurrency(&frozen, "serial-owner", true);
-    assert_eq!(job_concurrency(&events.join("\n")), (2, 2));
-    assert_eq!(job_concurrency(""), (0, 0));
+    check_concurrency(&frozen, "serial-owner", true).expect("two in flight were required");
+    if job_concurrency(&events.join("\n")) != (2, 2) || job_concurrency("") != (0, 0) {
+        wrong.push("the count of the events".to_string());
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
 }
-
 /// Plan of 2026-11-28 (supplementary): one failure is one freeze, however
 /// its processes are listed — the same instance twice, the bare stderr of
 /// a process listed, another process of the same name — and the frozen
@@ -3321,42 +3736,89 @@ fn one_failure_freezes_once_however_its_processes_are_listed() {
     );
 }
 
-/// Plan of 2026-11-28 (supplementary), corrected on 2026-11-29: a test that
-/// fails while another of its threads still holds its chain — with a
-/// one-shot of the chain in flight — leaves no process of the chain behind.
-/// The roles are synthetic and the processes are real: four `ak-cli
-/// stun-server` and one one-shot in flight, all started through the list
-/// and the guard the three matrix tests use. "Ended" is read on the five
-/// original handles: a handle answers `try_wait` with a status once its
-/// process is gone. The thread that plays the failing test thread is let to
-/// fail only after the outer thread has read the five handles (CI run
-/// 46262202130, Ubuntu: the outer thread read them after the guard had
-/// already stopped the chain). Whatever the outer thread saw, it first
-/// brings the chain down and waits for every thread, and asserts after
-/// that. A launch that arrives after the chain ended must start nothing. The
-/// failing thread fails through a real failure exit, so the order is
-/// observed too: the diagnostics are frozen before anything is stopped;
-/// then the list closes, the processes end, the threads are waited for, and
-/// the chain goes last.
-#[test]
-fn matrix_guard_reaps_children_while_a_worker_holds_the_chain() {
+/// What the guard's failing thread fails with: looked for in its text.
+const GUARD_MARKER: &str = "the test failed on purpose (marker 6d1c)";
+
+/// How the thread that plays the test thread behaves, for the cases of the
+/// guard (plan of 2026-11-30, section F.2).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Play {
+    /// It holds the chain, starts the one-shot, reports its five, and
+    /// fails through the real exit once it is let to.
+    FailsWhenLet,
+    /// It is gone before it reports anything: its channel closes.
+    GoneBeforeReady,
+    /// It reports nothing in time.
+    NeverReady,
+    /// One of the five is over already when it reports.
+    OneAlreadyOver,
+}
+
+/// What the outer thread tells the thread that plays the test thread.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OuterSays {
+    /// The five run and the holder holds: fail, through the real exit.
+    Fail,
+    /// A precondition did not hold: do not fail; end the chain normally.
+    Cancel,
+}
+
+/// What one case of the guard showed. It is collected first — nothing in
+/// [`guard_case`] asserts — and judged by the tests once every thread is
+/// done. A reason carries a state or a count, never a report.
+#[derive(Debug)]
+struct GuardSeen {
+    /// Whether the failing thread was let to fail.
+    let_to_fail: bool,
+    /// The five handles before it was let to fail, or why it was not.
+    before: Result<Vec<&'static str>, String>,
+    /// How many held the chain when the holder said it holds, or why it
+    /// said nothing.
+    holder_before: Result<usize, String>,
+    /// What the failing thread said when it was gone, when it did.
+    gone: Option<String>,
+    /// The five after the guard unwound, read while the holder still held.
+    after: Vec<&'static str>,
+    /// Whether the holder still held when they were read after.
+    holder_held_after: bool,
+    /// Whether the holder was released and let go in time.
+    holder_released: Result<(), String>,
+    /// How the chain ended, and how many reports were frozen between the
+    /// list closing and the processes being stopped.
+    order: Vec<&'static str>,
+    between: Option<u32>,
+    /// Whether the late launch started a command, and how many one-shots
+    /// were ever started through the list.
+    late: Option<(bool, u32)>,
+    /// Whether the thread that played the test thread ended without a
+    /// panic.
+    played: Result<(), String>,
+    /// Whether the chain's directory is gone.
+    gone_dir: bool,
+}
+
+/// One case of the guard, played out to its end. Four real processes that
+/// only wait and one one-shot in flight, all started through the list and
+/// the guard the three matrix tests use; "ended" is read on the five
+/// original handles. The holder holds its own reference to the chain and
+/// says so; only the outer thread's word lets it go, and it says so when
+/// it is not released in time. The outer thread lets the failing thread
+/// fail only once it has read the five handles as running and the holder
+/// as holding — otherwise it cancels, which is not the permit to fail.
+/// After the guard unwound it reads the same five again while the holder
+/// still holds, and releases the holder only then. Whatever was seen, the
+/// outer thread brings the chain down, lets every waiter go and waits for
+/// every thread before it returns (review 24: the holder once let go of
+/// its reference on a timeout of its own, and the outer thread released
+/// the failing thread whatever it had read). `ready` is how long the
+/// outer thread waits for the player to report its five: starting five
+/// processes of this program has taken half a minute on this machine, so
+/// a case that is to succeed gives it much more than that.
+fn guard_case(play: Play, ready: Duration) -> GuardSeen {
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::mpsc::TryRecvError;
-    const MARKER: &str = "the test failed on purpose (marker 6d1c)";
     const WAIT: Duration = Duration::from_secs(60);
     const STAND_IN: [&str; 5] = ["stun-server", "--bind", "127.0.0.1", "--port", "0"];
     type Child = Arc<Mutex<std::process::Child>>;
-    /// What the outer thread collects before anything is brought down: the
-    /// five handles as read before the failure was let loose, the failure's
-    /// text, whether the holder still held the chain at that moment, the
-    /// five as read after, and the launch that arrived late.
-    type Seen = (
-        Vec<&'static str>,
-        String,
-        bool,
-        Vec<&'static str>,
-        (RunOutcome, u32),
-    );
     /// Sets its flag when it goes, also on a panic: what a waiting thread
     /// is released by.
     struct Release(Arc<AtomicBool>);
@@ -3387,44 +3849,65 @@ fn matrix_guard_reaps_children_while_a_worker_holds_the_chain() {
             Err(_) => "unknown",
         }
     }
+
     let tmp = tempfile::tempdir().expect("tempdir");
     let dir = tmp.path().to_path_buf();
     let holder_go = Arc::new(AtomicBool::new(false));
     let late_go = Arc::new(AtomicBool::new(false));
+    let (held_tx, held_rx) = std::sync::mpsc::channel::<Arc<DaemonChain>>();
+    let (weak_tx, weak_rx) = std::sync::mpsc::channel::<std::sync::Weak<DaemonChain>>();
+    let (holder_ready_tx, holder_ready_rx) = std::sync::mpsc::channel::<usize>();
+    let (holder_done_tx, holder_done_rx) = std::sync::mpsc::channel::<Result<(), String>>();
     let (ready_tx, ready_rx) = std::sync::mpsc::channel::<(Vec<Child>, Sends)>();
-    // The outer thread's "now": the player fails only once it has this.
-    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
-    let (holder_ready_tx, holder_ready_rx) = std::sync::mpsc::channel::<()>();
-    let (holder_done_tx, holder_done_rx) = std::sync::mpsc::channel::<()>();
+    let (say_tx, say_rx) = std::sync::mpsc::channel::<OuterSays>();
     let (gone_tx, gone_rx) = std::sync::mpsc::channel::<String>();
-    let (late_tx, late_rx) = std::sync::mpsc::channel::<(RunOutcome, u32)>();
-    let began = Instant::now();
+    let (late_tx, late_rx) = std::sync::mpsc::channel::<(bool, u32)>();
     let mut handles: Vec<Child> = Vec::new();
-    // The chain's list, kept past the chain: how the chain ended is read
-    // in it once every thread is done.
-    let mut ended = None;
-    let mut ready_after = None;
-    let mut gone_after = None;
+    let mut list: Option<Sends> = None;
+    let mut weak: Option<std::sync::Weak<DaemonChain>> = None;
+    let not_reported = "the player did not report its five".to_string();
+    let mut seen = GuardSeen {
+        let_to_fail: false,
+        before: Err(not_reported.clone()),
+        holder_before: Err("the holder said nothing".to_string()),
+        gone: None,
+        after: Vec::new(),
+        holder_held_after: false,
+        holder_released: Err("the holder did not let go".to_string()),
+        order: Vec::new(),
+        between: None,
+        late: None,
+        played: Err("the player did not end".to_string()),
+        gone_dir: false,
+    };
     std::thread::scope(|scope| {
         let _holder_goes = Release(Arc::clone(&holder_go));
-        let _late_goes = Release(Arc::clone(&late_go));
+        let (player_late, _late_goes) = (Arc::clone(&late_go), Release(Arc::clone(&late_go)));
+        // The holder: its own reference to the chain, taken from the
+        // player; it says how many hold the chain with it, and lets go
+        // only on the outer thread's word — or says that none came.
         let holder_flag = Arc::clone(&holder_go);
-        let late_flag = Arc::clone(&late_go);
+        let holder = scope.spawn(move || {
+            let Ok(held) = held_rx.recv_timeout(WAIT) else {
+                return;
+            };
+            holder_ready_tx.send(Arc::strong_count(&held)).ok();
+            let released = wait_for(&holder_flag);
+            drop(held);
+            let said = if released {
+                Ok(())
+            } else {
+                Err("the holder was not released in time".to_string())
+            };
+            holder_done_tx.send(said).ok();
+        });
+
         // The thread that plays the test thread: it holds the chain, and
-        // it fails.
+        // does what the case says.
         let player = scope.spawn(move || {
             let chain = Arc::new(DaemonChain::of_waiters("left-behind", tmp));
-            // The holder: its own reference, let go only when told to.
-            scope.spawn({
-                let held = Arc::clone(&chain);
-                move || {
-                    holder_ready_tx.send(()).expect("the holder is heard");
-                    wait_for(&holder_flag);
-                    drop(held);
-                    holder_done_tx.send(()).expect("the holder is heard");
-                }
-            });
-            // The guard the matrix tests use: it owns the chain from here.
+            let _ = held_tx.send(Arc::clone(&chain));
+            let _ = weak_tx.send(Arc::downgrade(&chain));
             let mut guard = RunningChain {
                 chain: Arc::clone(&chain),
                 sends: Vec::new(),
@@ -3437,29 +3920,49 @@ fn matrix_guard_reaps_children_while_a_worker_holds_the_chain() {
                     chain.one_shot("stand-in", &STAND_IN, Duration::from_secs(180))
                 });
             }
-            // A launch that arrives once the chain has ended.
+            // A launch that arrives once the outer thread brings the chain
+            // down. Its reference is one of the five that hold the chain
+            // while the case runs (counted below), and one of the two left
+            // once the player has ended.
             scope.spawn({
                 let chain = Arc::clone(&chain);
+                let late_flag = Arc::clone(&player_late);
                 move || {
                     wait_for(&late_flag);
-                    let run = chain.one_shot("late", &STAND_IN, Duration::from_secs(180));
+                    let started = chain
+                        .one_shot("late", &STAND_IN, Duration::from_secs(180))
+                        .started;
                     let ever = chain.sends.started();
-                    late_tx.send((run, ever)).expect("heard");
+                    let _ = late_tx.send((started, ever));
                 }
             });
+            match play {
+                Play::GoneBeforeReady => {
+                    drop(guard);
+                    return;
+                }
+                Play::NeverReady => {
+                    // It reports nothing; it holds the chain until the outer
+                    // thread's word comes, and ends normally then.
+                    let _ = say_rx.recv_timeout(WAIT);
+                    drop(guard);
+                    return;
+                }
+                _ => {}
+            }
             let until = Instant::now() + WAIT;
             let in_flight = loop {
                 if let Some(in_flight) = chain.sends.last_running() {
                     break in_flight;
                 }
-                assert!(
-                    Instant::now() < until,
-                    "the one-shot in flight was not started"
-                );
+                if Instant::now() >= until {
+                    drop(guard);
+                    return;
+                }
                 std::thread::sleep(Duration::from_millis(5));
             };
             in_flight.log.wait_for("stun responder on udp", WAIT);
-            let handles: Vec<Child> = [
+            let five: Vec<Child> = [
                 Arc::clone(&chain.registry.proc.child),
                 Arc::clone(&chain.owner.child),
                 Arc::clone(&chain.redeemers[0].child),
@@ -3467,134 +3970,366 @@ fn matrix_guard_reaps_children_while_a_worker_holds_the_chain() {
                 in_flight.child,
             ]
             .into();
-            holder_ready_rx
-                .recv_timeout(WAIT)
-                .expect("the holder holds");
-            ready_tx
-                .send((handles, chain.sends.clone()))
-                .expect("heard");
-            // The outer thread reads the five handles first; only its
-            // "now" lets this one fail.
-            release_rx
-                .recv_timeout(WAIT)
-                .expect("let to fail by the outer thread");
-            // The test thread fails through a real failure exit — its
-            // diagnostics are frozen first — and the guard goes with it.
-            let chain_of_the_failure = Arc::clone(&chain);
-            let text = panic_text(move || {
-                let _guard = guard;
-                let one_shots = chain_of_the_failure.one_shots();
-                send_failed(
-                    MARKER,
-                    &RunOutcome::not_started("late-send"),
-                    &listed(&one_shots),
-                );
-            });
-            gone_tx.send(text).expect("heard");
+            if play == Play::OneAlreadyOver {
+                let _ = Proc::stop_child(&five[3]);
+            }
+            let _ = ready_tx.send((five, chain.sends.clone()));
+            match say_rx.recv_timeout(WAIT) {
+                Ok(OuterSays::Fail) => {
+                    // The real failure exit: the cut, the stop, the join,
+                    // the release — and the panic with the copy taken at
+                    // the cut.
+                    let what = GUARD_MARKER.to_string();
+                    let text = panic_text(move || {
+                        guard.judged("the guard's case", |_| Err(what), |_| Ok(()));
+                    });
+                    let _ = gone_tx.send(text);
+                }
+                _ => {
+                    drop(guard);
+                    let _ = gone_tx.send("cancelled: the chain ended normally".to_string());
+                }
+            }
         });
 
-        // What was seen is collected first, each step with its own reason
-        // to fail; nothing here asserts.
-        let seen = (|| -> Result<Seen, String> {
-            let (five, list) = ready_rx
-                .recv_timeout(WAIT)
-                .map_err(|_| "the player did not report its five in time".to_string())?;
-            handles = five;
-            ended = Some(list);
-            ready_after = Some(began.elapsed());
-            let before = handles.iter().map(state).collect::<Vec<_>>();
-            // The holder was not let go: it still holds the chain. An empty
-            // channel says so; a closed one would not.
-            let holder_still_holds = matches!(holder_done_rx.try_recv(), Err(TryRecvError::Empty));
-            release_tx
-                .send(())
-                .map_err(|_| "the player was gone before it was let to fail".to_string())?;
-            let gone = gone_rx
-                .recv_timeout(WAIT)
-                .map_err(|_| "the failing test thread did not report in time".to_string())?;
-            gone_after = Some(began.elapsed());
-            let after = handles.iter().map(state).collect::<Vec<_>>();
-            // A launch that arrives now, with the chain ended.
-            late_go.store(true, Ordering::SeqCst);
-            let late = late_rx
-                .recv_timeout(WAIT)
-                .map_err(|_| "the late launch was not reported".to_string())?;
-            Ok((before, gone, holder_still_holds, after, late))
-        })();
-        // The fallback, whatever was seen: nothing of this test outlives it.
+        // What was seen is collected first; nothing here asserts.
+        weak = weak_rx.recv_timeout(WAIT).ok();
+        match ready_rx.recv_timeout(ready) {
+            Ok((five, sends)) => {
+                handles = five;
+                list = Some(sends);
+                seen.holder_before = holder_ready_rx
+                    .recv_timeout(ready)
+                    .map_err(|why| format!("the holder did not say that it holds: {why}"));
+                let states = handles.iter().map(state).collect::<Vec<_>>();
+                // Who holds the chain is counted on the chain itself, off
+                // the weak reference the player handed out: the player,
+                // its guard, the holder, the thread of the one-shot in
+                // flight and the thread of the late launch are five; the
+                // holder gone leaves four. The holder's word about how
+                // many hold it comes on top.
+                let holders = weak.as_ref().map_or(0, std::sync::Weak::strong_count);
+                let holder_holds =
+                    holders == 5 && matches!(seen.holder_before, Ok(count) if count >= 2);
+                if states.iter().all(|state| *state == "running") && holder_holds {
+                    seen.before = Ok(states);
+                    seen.let_to_fail = say_tx.send(OuterSays::Fail).is_ok();
+                } else {
+                    seen.before = Err(format!(
+                        "the five were {states:?}, {holders} hold the chain and the holder's \
+                         word is {:?} before it was let to fail",
+                        seen.holder_before
+                    ));
+                    let _ = say_tx.send(OuterSays::Cancel);
+                }
+                seen.gone = gone_rx.recv_timeout(WAIT).ok();
+            }
+            Err(why) => {
+                seen.before = Err(format!("{not_reported}: {why}"));
+                let _ = say_tx.send(OuterSays::Cancel);
+            }
+        }
+        // The player has ended, so its reference and its guard's are gone
+        // (the player's waits are bounded, so this ends): the same five,
+        // and who holds the chain now — the holder and the thread of the
+        // late launch are two; the holder gone leaves one.
+        seen.played = player
+            .join()
+            .map_err(|_| "the thread that played the test thread panicked".to_string());
+        seen.after = handles.iter().map(state).collect();
+        seen.holder_held_after = weak.as_ref().is_some_and(|weak| weak.strong_count() == 2);
+        // The fallback, whatever was seen: nothing of this test outlives
+        // it. The cancel is never the permit to fail.
         for child in &handles {
             let _ = Proc::stop_child(child);
         }
-        // Every waiter is let go, also when the steps above stopped halfway.
-        let _ = release_tx.send(());
+        let _ = say_tx.send(OuterSays::Cancel);
         holder_go.store(true, Ordering::SeqCst);
         late_go.store(true, Ordering::SeqCst);
-        let holder_dropped = holder_done_rx.recv_timeout(WAIT);
-        let played = player.join();
-
-        let (before, gone, holder_still_holds, after, late) = seen.unwrap_or_else(|why| {
-            panic!(
-                "{why} (the five were reported {ready_after:?} after the test began; the failing \
-                 thread was gone {gone_after:?} after it)"
-            )
-        });
-        eprintln!(
-            "observations: the five were reported {ready_after:?} after the test began and the \
-             failing test thread was gone {gone_after:?} after it; on their handles before it was \
-             let to fail {before:?}, after it was gone {after:?}; through the list {} one-shot(s) \
-             were ever started",
-            late.1
-        );
-        assert!(
-            before.iter().all(|state| *state == "running"),
-            "the five were running before the failing thread was let to fail: {before:?}"
-        );
-        assert!(
-            gone.contains(MARKER),
-            "the test thread failed with its marker: {gone:?}"
-        );
-        assert!(
-            holder_still_holds,
-            "the holder had let go before the five were read"
-        );
-        assert_eq!(
-            after, ["ended"; 5],
-            "after the failing test thread went, on the five handles"
-        );
-        assert!(
-            !late.0.started && !late.0.success,
-            "a launch after the chain ended started a command: {}",
-            late.0.class()
-        );
-        assert_eq!(
-            late.1, 1,
-            "only the one-shot in flight was ever started through the list"
-        );
-        assert!(holder_dropped.is_ok(), "the holder let go");
-        assert!(played.is_ok(), "the player ended");
+        seen.holder_released = holder_done_rx
+            .recv_timeout(WAIT)
+            .unwrap_or_else(|why| Err(format!("the holder did not let go: {why}")));
+        seen.late = late_rx.recv_timeout(WAIT).ok();
+        let _ = holder.join();
     });
-    // The order the plan names, as it happened: nothing is stopped before
-    // the diagnostics are frozen, the list closes first, the threads are
-    // waited for after the processes, and the chain goes last.
-    let (steps, freezes) = ended.expect("the player reported").in_order();
-    eprintln!(
-        "observations: the chain ended in the order {steps:?}, with {freezes:?} report(s) frozen \
-         before its list closed"
-    );
-    assert_eq!(
-        steps,
-        [
+    if let Some(list) = &list {
+        seen.order = list.in_order().0;
+        seen.between = list.freezes_between();
+    }
+    seen.gone_dir = !dir.exists();
+    seen
+}
+/// Plan of 2026-11-28 (supplementary), rewritten on 2026-11-30 (review 24):
+/// a test that fails while another of its threads still holds its chain —
+/// with a one-shot of the chain in flight — leaves no process of the chain
+/// behind, and the holder of that other reference outlives the guard. The
+/// roles are synthetic and the processes are real: four `ak-cli
+/// stun-server` and one one-shot in flight, all started through the list
+/// and the guard the three matrix tests use. "Ended" is read on the five
+/// original handles: a handle answers `try_wait` with a status once its
+/// process is gone. The failing thread is let to fail only after the outer
+/// thread has read the five handles as running with the holder holding;
+/// after the guard unwound the five are read again as ended while the
+/// holder still holds. The failing thread fails through the real failure
+/// exit, so the order is observed too: the list closes, one report is
+/// frozen while everything still runs, the processes end, the threads are
+/// waited for, and the chain goes last. A launch that arrives after the
+/// chain ended starts nothing. The exit is counted by lines that start
+/// with `exit status:`, for what the platform writes after the colon is
+/// its own (`exit code: 1` on Windows, `exit status: 1` on Linux).
+#[test]
+fn matrix_guard_reaps_children_while_a_worker_holds_the_chain() {
+    let seen = guard_case(Play::FailsWhenLet, Duration::from_secs(120));
+    let mut wrong: Vec<String> = Vec::new();
+    if !seen.let_to_fail {
+        wrong.push("the failing thread was not let to fail".to_string());
+    }
+    if seen.before != Ok(vec!["running"; 5]) {
+        wrong.push(format!("before it was let to fail: {:?}", seen.before));
+    }
+    if !matches!(seen.holder_before, Ok(count) if count >= 2) {
+        wrong.push(format!(
+            "the holder did not say that it holds: {:?}",
+            seen.holder_before
+        ));
+    }
+    match &seen.gone {
+        Some(text) if text.contains(GUARD_MARKER) => {}
+        _ => wrong.push("the failing thread did not fail with its marker".to_string()),
+    }
+    if seen.after != ["ended"; 5] {
+        wrong.push(format!("after the guard unwound: {:?}", seen.after));
+    }
+    if !seen.holder_held_after {
+        wrong.push("the holder had let go when the five were read after".to_string());
+    }
+    if let Err(why) = &seen.holder_released {
+        wrong.push(why.clone());
+    }
+    if seen.order
+        != [
             "list closed",
             "processes stopped",
             "threads joined",
-            "chain released"
-        ],
-        "the order the chain ended in"
+            "chain released",
+        ]
+    {
+        wrong.push(format!(
+            "the chain ended in another order: {:?}",
+            seen.order
+        ));
+    }
+    if seen.between != Some(1) {
+        wrong.push(format!(
+            "{} report(s) were frozen between the cut and the stop",
+            seen.between.map_or("none".to_string(), |n| n.to_string())
+        ));
+    }
+    if seen.late != Some((false, 1)) {
+        wrong.push(format!("the late launch: {:?}", seen.late));
+    }
+    if let Err(why) = &seen.played {
+        wrong.push(why.clone());
+    }
+    if !seen.gone_dir {
+        wrong.push("the chain's directory is still there".to_string());
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+}
+
+/// Plan of 2026-11-30 (review 24), section F.2: when a precondition of the
+/// guard's case does not hold — one of the five is over already, the
+/// thread that plays the test thread is gone before it reports, or it
+/// reports nothing in time — the failing thread is not let to fail: it is
+/// cancelled, which is not the permit, and the chain ends normally. Every
+/// case is red on its own precondition and clean: no process outlives it,
+/// the holder is released, every thread ends, the directory goes.
+#[test]
+fn the_guard_case_is_not_let_to_fail_when_a_precondition_does_not_hold() {
+    for (play, named, ready) in [
+        (
+            Play::OneAlreadyOver,
+            "one of the five over already",
+            Duration::from_secs(120),
+        ),
+        (
+            Play::GoneBeforeReady,
+            "the thread gone before it reported",
+            Duration::from_secs(120),
+        ),
+        (
+            Play::NeverReady,
+            "nothing reported in time",
+            Duration::from_secs(20),
+        ),
+    ] {
+        let seen = guard_case(play, ready);
+        let mut wrong: Vec<String> = Vec::new();
+        if seen.let_to_fail {
+            wrong.push("let to fail although a precondition did not hold".to_string());
+        }
+        if seen.before.is_ok() {
+            wrong.push("the five were taken for running".to_string());
+        }
+        if seen
+            .gone
+            .as_deref()
+            .is_some_and(|text| text.contains(GUARD_MARKER))
+        {
+            wrong.push("it failed through the exit".to_string());
+        }
+        if seen.after.contains(&"running") {
+            wrong.push(format!(
+                "a process of the chain outlived the case: {:?}",
+                seen.after
+            ));
+        }
+        if let Err(why) = &seen.holder_released {
+            wrong.push(why.clone());
+        }
+        if let Err(why) = &seen.played {
+            wrong.push(why.clone());
+        }
+        if !seen.gone_dir {
+            wrong.push("the chain's directory is still there".to_string());
+        }
+        eprintln!(
+            "{named}: {}",
+            seen.before.as_ref().err().cloned().unwrap_or_default()
+        );
+        assert!(wrong.is_empty(), "{named}:\n{}", wrong.join("\n"));
+    }
+}
+
+/// …and once in a child copy of this program on Windows, the way a test's
+/// output was captured when the first matrix run left processes behind:
+/// the two pipes of the child are read to their end by this test, which
+/// they reach by themselves, for no process of the chain outlives the
+/// child's test.
+#[cfg(windows)]
+#[test]
+fn the_guard_case_in_a_child_copy_ends_with_its_pipes() {
+    const CHILD: &str = "AK_ADMISSION_GUARD_CHILD";
+    const TEST: &str = "the_guard_case_in_a_child_copy_ends_with_its_pipes";
+    if std::env::var_os(CHILD).is_some() {
+        matrix_guard_reaps_children_while_a_worker_holds_the_chain();
+        return;
+    }
+    let mut command = std::process::Command::new(std::env::current_exe().expect("this program"));
+    command
+        .args(["--exact", TEST, "--nocapture", "--test-threads=1"])
+        .env(CHILD, "1");
+    let began = Instant::now();
+    let output = command.output().expect("start the child test process");
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stderr),
+        String::from_utf8_lossy(&output.stdout)
     );
-    assert_eq!(
-        freezes,
-        Some(1),
-        "the failure's diagnostics were frozen before the chain began to end"
-    );
-    assert!(!dir.exists(), "the chain's directory went with the chain");
+    let mut wrong: Vec<String> = Vec::new();
+    if !output.status.success() {
+        wrong.push(format!(
+            "the child copy did not pass (it took {:?})",
+            began.elapsed()
+        ));
+    }
+    if !text.contains("test result: ok. 1 passed; 0 failed") {
+        wrong.push("the child copy did not run this one test".to_string());
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+}
+
+/// Plan of 2026-11-30 (review 24), section F.2: a late start is either in
+/// the picture taken at the cut, or was never started. The start is kept
+/// at a gate outside the list's lock until the test lets it take the lock;
+/// the test either closes the list first — the late start finds it closed
+/// and starts nothing — or lets the start win the lock first — it is in
+/// the picture once, with the handle that stops it. Real programs, on
+/// threads of their own.
+#[test]
+fn a_late_start_is_either_in_the_cut_picture_or_never_started() {
+    let args: Vec<String> = ["--version"].map(String::from).to_vec();
+    let mut wrong: Vec<String> = Vec::new();
+
+    // The late start loses the lock: the list is closed while it waits.
+    let sends = Sends::default();
+    let (at_gate_tx, at_gate_rx) = std::sync::mpsc::channel::<()>();
+    let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+    let list = sends.clone();
+    let late_args = args.clone();
+    let starter = std::thread::spawn(move || {
+        let _gate = hold_launches(move || {
+            at_gate_tx.send(()).expect("the test is waiting");
+            go_rx
+                .recv_timeout(Duration::from_secs(30))
+                .expect("the test lets it go");
+        });
+        list.launch("late", &late_args).is_some()
+    });
+    at_gate_rx
+        .recv_timeout(Duration::from_secs(30))
+        .expect("the late start is at the gate");
+    let picture = sends.close();
+    go_tx.send(()).expect("the late start is waiting");
+    if starter.join().expect("the starter ends") {
+        wrong.push("a start after the cut was started".to_string());
+    }
+    if sends.started() != 0 {
+        wrong.push(format!(
+            "{} start(s) were made after the cut",
+            sends.started()
+        ));
+    }
+    if !picture.running.is_empty() || !picture.ended.is_empty() {
+        wrong.push("the picture taken at the cut holds a command".to_string());
+    }
+
+    // The late start wins the lock: it is in the picture, once.
+    let sends = Sends::default();
+    let (at_gate_tx, at_gate_rx) = std::sync::mpsc::channel::<()>();
+    let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+    let list = sends.clone();
+    let late_args = args.clone();
+    let starter = std::thread::spawn(move || {
+        let _gate = hold_launches(move || {
+            at_gate_tx.send(()).expect("the test is waiting");
+            go_rx
+                .recv_timeout(Duration::from_secs(30))
+                .expect("the test lets it go");
+        });
+        // The registration is kept until the test says so: the command
+        // stays on the list as in flight while the picture is taken.
+        list.launch("late", &late_args).map(|(run, registered)| {
+            let _ = done_rx.recv_timeout(Duration::from_secs(30));
+            drop(registered);
+            run
+        })
+    });
+    at_gate_rx
+        .recv_timeout(Duration::from_secs(30))
+        .expect("the late start is at the gate");
+    go_tx.send(()).expect("the late start is waiting");
+    let by = Instant::now() + Duration::from_secs(30);
+    while sends.started() != 1 && Instant::now() < by {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let picture = sends.close();
+    if sends.started() != 1 || picture.running.len() != 1 {
+        wrong.push(format!(
+            "the start that won the lock: {} started, {} in the picture",
+            sends.started(),
+            picture.running.len()
+        ));
+    }
+    // The handle in the picture is the one that ends the command.
+    for flight in &picture.running {
+        let _ = Proc::stop_child(&flight.child);
+    }
+    if !sends.is_closed() {
+        wrong.push("the list is not closed".to_string());
+    }
+    let _ = done_tx.send(());
+    drop(starter.join().expect("the starter ends"));
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
 }

@@ -2706,6 +2706,13 @@ pub fn register_registry(log: &LineLog, db: PathBuf) {
     });
 }
 
+/// For the tests of a report: this thread started no registry, so its
+/// reports read no database and say so (a test that registered one before
+/// takes it back with this).
+pub fn unregister_registry() {
+    REGISTRY.with(|slot| *slot.borrow_mut() = None);
+}
+
 /// From here on, every report of this test thread shows what the registry
 /// `log` is decided after this moment, and the transactions it names by
 /// the first four bytes of their pairing id. Taken once a calibration has

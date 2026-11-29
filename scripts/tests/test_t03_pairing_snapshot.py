@@ -644,6 +644,7 @@ class SnapshotTests(unittest.TestCase):
         "C:/é ü ☃.db", "C:/\U0001F600.db", "C:/x~y", "C:/x@y", "C:/x+y=z&w", "C:/x[y]", "C:/\udcffx",
         r"dir\registry.db", "dir/registry.db", r".\x.db", r"..\x.db", r"\dir\x.db", "/dir/x.db", "x.db", "/", "",
         "/tmp/x.db", "/tmp/a b/100%#x/缓存/registry.db", "a b/100%#x.db", "x?y.db", "~/.x", "../a b/c?.db",
+        "\udcffx", "a\ud800 b.db",  # lone surrogates: refused on Windows, encoded on POSIX, as before
     ]
 
     def test_a_plain_path_is_encoded_once_by_urllib_parse_alone(self):
@@ -785,6 +786,244 @@ class SnapshotTests(unittest.TestCase):
                     self.assertEqual(outcome(snapshot._read_only_uri, path), outcome(standard_uri, path))
         finally:
             os.chdir(former)
+
+
+class _Stderr:
+    """Stands in for `sys.stderr` in a test.
+
+    The real stream is text over bytes, and `buffer` is the bytes. Here both are one
+    object, and every call on either is listed in `calls`, in order: a marker written
+    to the bytes and one written to the text are told apart by what was written.
+    """
+
+    def __init__(self, calls):
+        self.calls = calls
+        self.buffer = self
+
+    def write(self, data):
+        self.calls.append(("write", data))
+        return len(data)
+
+    def flush(self):
+        self.calls.append("flush")
+
+
+class _Gone:
+    """A stderr that takes nothing: every write and every flush raises, as a pipe does whose reader is gone."""
+
+    def __init__(self):
+        self.buffer = self
+
+    def write(self, data):
+        raise OSError(22, "Invalid argument")
+
+    def flush(self):
+        raise OSError(22, "Invalid argument")
+
+
+TWO_MARKERS = re.compile(rb"\AAK_SNAPSHOT_STAGE=opening\nAK_SNAPSHOT_STAGE=closed:([0-9]+)\n\Z")
+
+
+class StageMarkerTests(unittest.TestCase):
+    """`AK_SNAPSHOT_STAGES`: the two stage markers a parent asks for, to time one snapshot."""
+
+    # Run in a child: the script's `main` with the wall clock stopped at NOW.
+    FROZEN_MAIN = (
+        "import importlib.util, sys, time\n"
+        f"time.time = lambda: {NOW // 1000}.0\n"
+        "spec = importlib.util.spec_from_file_location('t03_pairing_snapshot', sys.argv[1])\n"
+        "snapshot = importlib.util.module_from_spec(spec)\n"
+        "spec.loader.exec_module(snapshot)\n"
+        "sys.exit(snapshot.main(sys.argv[1:]))\n"
+    )
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.db = Path(self._tmp.name) / "registry.db"
+        conn = sqlite3.connect(str(self.db))
+        conn.executescript(DDL)
+        conn.execute("INSERT INTO pairing_relations VALUES (?)", (b"\x0c" * 16,))
+        conn.commit()
+        conn.close()
+        self.garbage = Path(self._tmp.name) / "garbage.db"
+        self.garbage.write_bytes(b"not a database " * 64)
+
+    @staticmethod
+    def _environment(value):
+        """The environment of a child: the variable absent (`value` is None), or set to `value`."""
+        env = dict(os.environ)
+        env.pop("AK_SNAPSHOT_STAGES", None)
+        if value is not None:
+            env["AK_SNAPSHOT_STAGES"] = value
+        return env
+
+    def _child(self, *arguments, value=None, frozen=False):
+        """A NEW `-I` interpreter running the script on `arguments`: exit status, stdout, stderr.
+
+        The variable is absent, or set to `value`. `frozen`: the script's `main` under
+        `FROZEN_MAIN`, with the wall clock stopped, so that two runs print the same bytes.
+        """
+        head = [sys.executable, "-I", "-c", self.FROZEN_MAIN, str(script)] if frozen else [sys.executable, "-I", str(script)]
+        done = subprocess.run([*head, *arguments], env=self._environment(value), stdin=subprocess.DEVNULL, capture_output=True)
+        return done.returncode, done.stdout, done.stderr
+
+    def test_without_the_variable_nothing_reaches_stderr(self):
+        """Without `AK_SNAPSHOT_STAGES` -- absent, or present and empty -- stderr is what
+        it always was: nothing, whether the database is read, is missing, is not a
+        database, or the arguments are of no use. Red when a marker is written that
+        nobody asked for, or when an empty value is taken for a request."""
+        cases = {
+            "read": ([str(self.db)], True),
+            "not a database": ([str(self.garbage)], False),
+            "missing": ([str(Path(self._tmp.name) / "nowhere.db")], False),
+            "usage": ([], False),
+        }
+        for value in (None, ""):
+            for label, (arguments, read) in cases.items():
+                for frozen in (False, True):
+                    with self.subTest(variable=value, database=label, frozen=frozen):
+                        code, stdout, stderr = self._child(*arguments, value=value, frozen=frozen)
+                        self.assertEqual(code, 0)
+                        self.assertEqual(json.loads(stdout)["ok"], read, stdout)
+                        self.assertEqual(stderr, b"")
+
+    def test_with_the_variable_stderr_is_exactly_the_two_markers_in_order(self):
+        """With `AK_SNAPSHOT_STAGES` set and not empty, the script in a NEW `-I`
+        interpreter writes to stderr exactly two lines, in this order and nothing
+        else: `AK_SNAPSHOT_STAGE=opening`, then `AK_SNAPSHOT_STAGE=closed:<ns>`, `<ns>`
+        a run of digits. Each ends with one `\\n`, on every platform: the text stream
+        under `sys.stderr` would end them `\\r\\n` on Windows. stdout is still the one
+        JSON object and the exit status still 0. Red while no marker is written, and
+        for a third line, a number with a sign or a space, or another line ending."""
+        for value in ("1", "yes"):
+            with self.subTest(value=value):
+                code, stdout, stderr = self._child(str(self.db), value=value)
+                self.assertEqual(code, 0)
+                self.assertTrue(json.loads(stdout)["ok"], stdout)
+                self.assertRegex(stderr, TWO_MARKERS, stderr)
+
+    def test_the_markers_change_neither_stdout_nor_the_exit_status(self):
+        """With the variable, stdout is byte for byte what it is without it, and the
+        exit status is the same: the markers go to stderr and nowhere else. These
+        children run under a stopped wall clock, for `now_unix_ms` is the only byte of
+        a snapshot that differs between two runs. A read writes two markers; so does a
+        file that is not a database, which is opened before its first read fails; a
+        missing database and a usage error write none: no URI is ever built for them.
+        """
+        for label, arguments, markers in (
+            ("read", [str(self.db)], 2),
+            ("lookup", [str(self.db), "--about", "attempt=ffffffff"], 2),
+            ("not a database", [str(self.garbage)], 2),
+            ("missing", [str(Path(self._tmp.name) / "nowhere.db")], 0),
+            ("usage", [], 0),
+        ):
+            with self.subTest(database=label):
+                plain, marked = (self._child(*arguments, value=value, frozen=True) for value in (None, "1"))
+                self.assertEqual((marked[0], marked[1]), (plain[0], plain[1]))
+                self.assertEqual(plain[2], b"")
+                self.assertEqual(len(marked[2].splitlines()), markers, marked[2])
+                if markers:
+                    self.assertRegex(marked[2], TWO_MARKERS, marked[2])
+                else:
+                    self.assertEqual(marked[2], b"")
+
+    def test_opening_is_written_before_the_open_and_closed_after_the_close_each_flushed_at_once(self):
+        """What happens in one read, in order: `opening` is written and flushed; the
+        monotonic clock is read (that reading is the open time); the database is
+        opened and read; the connection is closed; the clock is read again;
+        `closed:<ns>` is written and flushed, `<ns>` the second reading less the
+        first. A marker goes to the bytes under `sys.stderr`, never to its text
+        stream. Red for a marker written late or early, for a number other than the
+        difference of the two readings, and for one left in a buffer."""
+        calls = []
+        connect = snapshot.sqlite3.connect
+
+        class Connection:
+            def __init__(self, inner):
+                self._inner = inner
+
+            def execute(self, *args):
+                calls.append("execute")
+                return self._inner.execute(*args)
+
+            def close(self):
+                self._inner.close()
+                calls.append("close")
+
+        def traced(*args, **kwargs):
+            calls.append("connect")
+            return Connection(connect(*args, **kwargs))
+
+        readings = iter((1_000_000_000, 1_000_002_500))
+
+        def monotonic_ns():
+            calls.append("monotonic_ns")
+            return next(readings)
+
+        stderr = _Stderr(calls)
+        with unittest.mock.patch.dict(os.environ, {"AK_SNAPSHOT_STAGES": "1"}), \
+                unittest.mock.patch.object(snapshot.sqlite3, "connect", traced), \
+                unittest.mock.patch.object(snapshot.time, "monotonic_ns", monotonic_ns), \
+                contextlib.redirect_stderr(stderr), contextlib.redirect_stdout(io.StringIO()) as stdout:
+            code = snapshot.main(["t03_pairing_snapshot.py", str(self.db)])
+        self.assertEqual(code, 0)
+        self.assertTrue(json.loads(stdout.getvalue())["ok"])
+        self.assertEqual([call for call in calls if call != "execute"], [
+            ("write", b"AK_SNAPSHOT_STAGE=opening\n"), "flush", "monotonic_ns",
+            "connect", "close", "monotonic_ns",
+            ("write", b"AK_SNAPSHOT_STAGE=closed:2500\n"), "flush",
+        ])
+        self.assertEqual((calls.count("connect"), calls.count("close")), (1, 1))
+
+    def test_no_closed_marker_without_a_connection_and_no_marker_without_a_uri(self):
+        """When the connection is not opened, `opening` stands alone: no `closed`
+        marker follows, and the parent, reading none, records the stage as not seen.
+        When the URI itself cannot be built, not even `opening` is written. In both the
+        error is in the JSON object, the same object as without the variable. Red when
+        a `closed` marker follows a connection that was never made, or a marker is
+        written before the URI is ready."""
+        cases = (
+            ("the database is not opened", snapshot.sqlite3, "connect",
+             sqlite3.OperationalError("unable to open database file"), [("write", b"AK_SNAPSHOT_STAGE=opening\n"), "flush"]),
+            ("the URI is refused", snapshot, "_read_only_uri", OSError("Bad path: x"), []),
+        )
+        for label, owner, attribute, failure, markers in cases:
+            with self.subTest(where=label):
+                answers = []
+                for value in (None, "1"):
+                    calls = []
+                    with unittest.mock.patch.dict(os.environ, self._environment(value), clear=True), \
+                            unittest.mock.patch.object(owner, attribute, side_effect=failure), \
+                            contextlib.redirect_stderr(_Stderr(calls)), contextlib.redirect_stdout(io.StringIO()) as stdout:
+                        code = snapshot.main(["t03_pairing_snapshot.py", str(self.db)])
+                    out = json.loads(stdout.getvalue())
+                    answers.append((code, calls, {key: item for key, item in out.items() if key != "now_unix_ms"}))
+                plain, marked = answers
+                self.assertEqual((plain[0], plain[2]), (marked[0], marked[2]))
+                self.assertEqual(plain[1], [])
+                self.assertEqual((marked[2]["ok"], marked[2]["error_kind"]), (False, type(failure).__name__))
+                self.assertEqual(marked[1], markers)
+
+    def test_a_marker_that_cannot_be_written_costs_the_marker_and_not_the_snapshot(self):
+        """A marker is the parent's diagnostic. When stderr cannot take one -- it has no
+        bytes under it, or its reader is gone -- the snapshot is still the one taken
+        without the variable: same exit status, same object. A read that fails still
+        reports ITS error in the object, not the marker's. Red when a failed marker
+        turns a read snapshot into a failed one, or hides the error of a failed read."""
+        for label, db, read in (("read", self.db, True), ("not a database", self.garbage, False)):
+            def run(value, stderr):
+                with unittest.mock.patch.dict(os.environ, self._environment(value), clear=True), \
+                        contextlib.redirect_stderr(stderr), contextlib.redirect_stdout(io.StringIO()) as stdout:
+                    code = snapshot.main(["t03_pairing_snapshot.py", str(db)])
+                out = json.loads(stdout.getvalue())
+                return code, {key: item for key, item in out.items() if key != "now_unix_ms"}
+
+            baseline = run(None, _Stderr([]))
+            self.assertEqual(baseline[1]["ok"], read)
+            for shape, stderr in (("text only, no bytes under it", io.StringIO()), ("its reader is gone", _Gone())):
+                with self.subTest(database=label, stderr=shape):
+                    self.assertEqual(run("1", stderr), baseline)
 
 
 if __name__ == "__main__":

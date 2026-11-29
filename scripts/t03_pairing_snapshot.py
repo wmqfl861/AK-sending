@@ -53,6 +53,27 @@ One JSON object goes to stdout. `ok` is false with an `error_kind` when the
 database cannot be read (missing file, locked, schema not created yet); the
 exit status is 0 whenever an object was printed, so the caller records the
 outcome instead of failing the test over a missing snapshot.
+
+Stage markers
+-------------
+A parent that times a slow snapshot sets `AK_SNAPSHOT_STAGES` -- set, and
+not empty -- for this one process, and the script writes two lines to
+stderr, each flushed the moment it is written and ending in one `\\n` on
+every platform:
+
+    AK_SNAPSHOT_STAGE=opening
+    AK_SNAPSHOT_STAGE=closed:<ns>
+
+`opening` comes once the read-only URI is ready and before the database is
+opened. `closed:<ns>` comes after the connection is closed, normally or
+after an error in the read; `<ns>` is how far a monotonic clock advanced
+between the two markers, in nanoseconds: on a clock of coarse steps a read
+shorter than a step reads 0. A database that could not be opened gets
+`opening` alone. The markers go to the bytes under `sys.stderr`, not to its
+text stream, which would end them `\\r\\n` on Windows; one that cannot be
+written is lost, and costs the snapshot nothing else. Without the variable
+nothing is written to stderr; errors are never written there, they go into
+the object.
 """
 
 from __future__ import annotations
@@ -65,6 +86,8 @@ import time
 from urllib.parse import quote_from_bytes
 
 MAX_ROWS = 64
+STAGES_VARIABLE = "AK_SNAPSHOT_STAGES"
+STAGE_PREFIX = "AK_SNAPSHOT_STAGE="
 TRANSACTION_FLAGS = (
     "owner_proof",
     "redeemer_proof",
@@ -267,6 +290,24 @@ def _read_all(conn: sqlite3.Connection, now_ms: int, about: list = ()) -> dict:
     return out
 
 
+def _stage(line: str) -> None:
+    """One stage marker on stderr: one ASCII line, written out at once.
+
+    The parent that asked for markers reads them while the snapshot runs,
+    so each is flushed the moment it is written. It goes to the bytes under
+    `sys.stderr`: the text stream ends a line with the platform's own
+    sequence (`\\r\\n` on Windows), and a marker ends with `\\n` on every
+    platform. One that cannot be written is lost; it must not cost the
+    snapshot its object or its exit status.
+    """
+    try:
+        pipe = sys.stderr.buffer
+        pipe.write((line + "\n").encode("ascii"))
+        pipe.flush()
+    except Exception:
+        pass  # a diagnostic that could not be delivered: the snapshot goes on
+
+
 def read_snapshot(path: str, now_ms: int | None = None, about: list = ()) -> dict:
     """The JSON-able snapshot of the database at `path` (see the module doc).
 
@@ -274,6 +315,10 @@ def read_snapshot(path: str, now_ms: int | None = None, about: list = ()) -> dic
     it defaults to the current time and is recorded in the result so a
     caller can line the ages up with its own timeline. `about` lists
     `(alias, prefix)` pairs (see `_read_all`).
+
+    Under `STAGES_VARIABLE` (see the module doc) two stage markers are
+    written to stderr: `opening` between the URI and `sqlite3.connect`,
+    `closed:<ns>` after the connection is closed.
     """
     if now_ms is None:
         now_ms = int(time.time() * 1000)
@@ -281,14 +326,22 @@ def read_snapshot(path: str, now_ms: int | None = None, about: list = ()) -> dic
     if not os.path.isfile(path):
         out["error_kind"] = "missing"
         return out
+    stages = bool(os.environ.get(STAGES_VARIABLE))  # set and not empty: the parent times the stages
     try:
-        conn = sqlite3.connect(_read_only_uri(path), uri=True, timeout=2.0, isolation_level=None)
+        uri = _read_only_uri(path)
+        opened_at = None
+        if stages:
+            _stage(STAGE_PREFIX + "opening")
+            opened_at = time.monotonic_ns()
+        conn = sqlite3.connect(uri, uri=True, timeout=2.0, isolation_level=None)
         try:
             conn.execute("PRAGMA query_only = ON")
             out["journal_mode"] = str(conn.execute("PRAGMA journal_mode").fetchone()[0])
             out.update(_read_all(conn, now_ms, about))
         finally:
             conn.close()
+            if opened_at is not None:
+                _stage(STAGE_PREFIX + "closed:" + str(time.monotonic_ns() - opened_at))
         out["ok"] = True
     except Exception as error:  # the caller records the kind; nothing else is known here
         out["error_kind"] = type(error).__name__

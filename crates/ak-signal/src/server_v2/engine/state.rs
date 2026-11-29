@@ -1178,7 +1178,11 @@ impl Shared {
     /// and, in this crate's own tests, a line in this engine's own sink. The
     /// callers are the engine's decision exits, through `decision!`.
     pub(super) fn decision(&self, args: std::fmt::Arguments<'_>) {
-        log::debug!("{args}");
+        // The target is named: it is the engine's module, where callers of
+        // the log collect its decision lines from. A `log!` without a target
+        // takes the module it stands in, and this method does not stand in
+        // the engine's (review 23, item 3).
+        log::debug!(target: "ak_signal::server_v2::engine", "{args}");
         #[cfg(test)]
         self.decisions
             .lock()

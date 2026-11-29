@@ -2418,9 +2418,9 @@ async fn two_pending_redeems_racing_commit_yield_exactly_one() {
 // A Windows CI run saw task-code joins fail with the joiner's
 // `pairing target unavailable (0x2101)` and no line saying why. The
 // registry now logs one decision line per exit (DEBUG, target
-// `ak_signal::server_v2`); in these tests the same lines land in a sink, so
-// each test drives one exit over the real engine and checks that the line
-// for its own pairing names that exit and no other. The sink is each
+// `ak_signal::server_v2::engine`); in these tests the same lines land in a
+// sink, so each test drives one exit over the real engine and checks that the
+// line for its own pairing names that exit and no other. The sink is each
 // engine's own (`Shared::decisions`, review 23): a case reads the server it
 // drives, and the lines of another server in the same test process — the
 // cases run in parallel — never count for its own. Within one engine the
@@ -4283,5 +4283,248 @@ fn ghost_answers_are_compared_with_the_requests_sent_as_multisets() {
     assert!(
         !is_each_request_once(&[first, first], &[first, first]),
         "the case's own request ids differ"
+    );
+}
+
+// ---- round 24 (plan of 2026-11-30, section D): the decision line in the log --
+//
+// The cases above read the engine's decisions from its own sink, which only
+// this crate's test builds keep. What every build has is the DEBUG record
+// `Shared::decision` logs, and a caller may collect the engine's lines by its
+// target. While `decision` was a free function of `engine.rs` the record went
+// to `ak_signal::server_v2::engine`; as a method of `Shared` (0917628) it went
+// — a `log!` without a target takes the module it stands in — to
+// `ak_signal::server_v2::engine::state`, and such a caller lost it (review 23,
+// item 3). The method names its target again. This case reads the record
+// where such a caller does: from the logger.
+
+/// The target of every decision line of the engine, whoever logs it: the
+/// engine's own module.
+const ENGINE_TARGET: &str = "ak_signal::server_v2::engine";
+
+/// Set by the parent run of the case below for its child. A logger is
+/// installed once per process and this binary runs its cases on one process,
+/// so only the child — that one case, alone — installs one.
+const LOG_CHILD: &str = "AK_SIGNAL_DECISION_LOG_CHILD";
+
+/// How each line the child run prints for its parent begins: one per check.
+const SAID: &str = "decision-log: ";
+
+/// One record as the logger received it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Logged {
+    level: log::Level,
+    target: String,
+    body: String,
+}
+
+/// A logger that keeps every record it is given, at every level.
+struct KeepLog(Mutex<Vec<Logged>>);
+
+/// The child run's logger, and what it kept. `log::set_logger` takes one that
+/// lives as long as the process: this crate's `log` is without `alloc`, which
+/// has no `set_boxed_logger`.
+static KEPT: KeepLog = KeepLog(Mutex::new(Vec::new()));
+
+impl log::Log for KeepLog {
+    fn enabled(&self, _: &log::Metadata<'_>) -> bool {
+        true
+    }
+
+    fn log(&self, record: &log::Record<'_>) {
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(Logged {
+                level: record.level(),
+                target: record.target().to_string(),
+                body: record.args().to_string(),
+            });
+    }
+
+    fn flush(&self) {}
+}
+
+/// The decision line of one controlled ghost expiry is in the log as a
+/// caller collects it — one DEBUG record under [`ENGINE_TARGET`] whose whole
+/// body is made of the case's own deadline and the ghost's short pairing
+/// prefix — and the same line is once in that engine's own record (review 23,
+/// item 3; round 24, plan section D).
+///
+/// The parent run starts this executable again with this one case, alone,
+/// and requires that the child passed: a child that ran nothing cannot pass,
+/// its own summary has to say that one case passed. The child installs the
+/// logger, holds the sweeper of one server, records one ghost, lets its
+/// deadline pass and runs the real sweep by hand. The joiner's `unavailable`
+/// — the request it sent, pairing scope, the all-zero object id,
+/// `PAIR_UNAVAILABLE` — says the sweep took the ghost; the line is written
+/// before that frame is queued, so nothing is waited for after it.
+///
+/// Three checks, each printed by the child and again by the parent:
+///
+/// * `at-the-engine-target`: the line is in the log once, at DEBUG, under the
+///   engine's target. Body, level and target are each matched as a whole, so
+///   `...::engine::state`, a longer or a shorter target, or the line twice
+///   are not it.
+/// * `in-the-engine-s-record`: the same line is once in that engine's own
+///   record since the case's mark.
+/// * `log-and-record-agree`: every line that engine recorded since the mark —
+///   the redeem's and the sweep's — is once in the log, at DEBUG under the
+///   engine's target, with the same body: the record the other cases read is
+///   the line a caller gets.
+#[tokio::test]
+async fn diagnostics_log_a_decision_at_the_engine_target() {
+    const TEST: &str = "server_v2::engine::tests::diagnostics_log_a_decision_at_the_engine_target";
+
+    if std::env::var_os(LOG_CHILD).is_none() {
+        // The parent.
+        let mut command =
+            std::process::Command::new(std::env::current_exe().expect("this test executable"));
+        command.args(["--exact", TEST, "--nocapture", "--test-threads=1"]);
+        command.env(LOG_CHILD, "1");
+        let output = command.output().expect("start the child test process");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        // From where each line begins: the harness of the child, which runs
+        // this one case on one thread, writes the case's name before it, on
+        // the line the case's first words land on.
+        let said: Vec<&str> = stdout
+            .lines()
+            .filter_map(|line| line.find(SAID).map(|at| &line[at..]))
+            .collect();
+        for line in &said {
+            println!("{line}");
+        }
+        let ended = match output.status.code() {
+            Some(code) => format!("exit code {code}"),
+            None => format!("{}", output.status),
+        };
+        let summary = stdout
+            .lines()
+            .rev()
+            .find(|line| line.starts_with("test result:"))
+            .unwrap_or("no test result line");
+        let passed =
+            output.status.success() && stdout.contains("test result: ok. 1 passed; 0 failed");
+        if !passed {
+            // What the child printed is what its own checks said: numbers,
+            // targets, a deadline and the short prefix of a pairing its own
+            // ghost was given.
+            println!(
+                "--- the child run did not pass; its stdout:\n{stdout}\n--- its stderr:\n{stderr}\n--- \
+                 end of the child's output ---"
+            );
+        }
+        assert!(
+            passed,
+            "the child run of `{TEST}` did not pass ({ended}); its own summary says `{summary}`; \
+             {} checks of its own are on record above",
+            said.len()
+        );
+        return;
+    }
+
+    // The child: this case alone in the process, so the logger is its own.
+    log::set_logger(&KEPT).expect("no logger is installed in a child process before its case");
+    log::set_max_level(log::LevelFilter::Debug);
+
+    let server = spawn_server().await;
+    let shared = hold_the_sweeper(&server).await;
+    let registry_id = server.registry_id();
+    let mut joiner =
+        TestClient::connect(server.addr, &registry_id, DeviceKeyPair::generate(), "j").await;
+    let since = sink_len(&shared);
+    let deadline = now_ms() + 800;
+    let lookup: Digest32 = [0x9E; 32];
+    let sent = [random_id16()];
+    let redeem = signed_redeem(&joiner.key, &registry_id, lookup, sent[0], deadline);
+    joiner.send(&CtrlMessage::InviteRedeem(redeem)).await;
+    let pairings = expect_ghost_pendings(&mut joiner, &sent, deadline).await;
+    sleep_until_after(deadline).await;
+    sweep_now(&shared);
+    expect_ghost_unavailables(&mut joiner, &sent).await;
+    server.stop().await;
+
+    let pairing_id = pairings[0].1;
+    let body = format!(
+        "ghost redeem expired at its {deadline} ms deadline (pairing {})",
+        prefix(&pairing_id)
+    );
+    let logged = KEPT
+        .0
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    let with_the_body: Vec<&Logged> = logged.iter().filter(|record| record.body == body).collect();
+    let at_the_target = with_the_body
+        .iter()
+        .filter(|record| record.level == log::Level::Debug && record.target == ENGINE_TARGET)
+        .count();
+    let came_as: Vec<String> = with_the_body
+        .iter()
+        .map(|record| format!("{}@{}", record.level, record.target))
+        .collect();
+    let record = decisions_since(&shared, since);
+    let in_the_record = record.iter().filter(|line| line.line == body).count();
+    let in_the_log = |line: &str| {
+        logged
+            .iter()
+            .filter(|record| {
+                record.level == log::Level::Debug
+                    && record.target == ENGINE_TARGET
+                    && record.body == line
+            })
+            .count()
+    };
+    let agreeing = record
+        .iter()
+        .filter(|line| in_the_log(&line.line) == 1)
+        .count();
+    let said: [(&str, usize, usize, String); 3] = [
+        (
+            "at-the-engine-target",
+            at_the_target,
+            1,
+            format!(
+                "level={} target={ENGINE_TARGET:?} body={body:?} came-as={came_as:?}",
+                log::Level::Debug
+            ),
+        ),
+        (
+            "in-the-engine-s-record",
+            in_the_record,
+            1,
+            format!("body={body:?}"),
+        ),
+        (
+            "log-and-record-agree",
+            agreeing,
+            record.len(),
+            format!(
+                "lines-in-the-engine-s-record={} target={ENGINE_TARGET:?}",
+                record.len()
+            ),
+        ),
+    ];
+    // The child's harness wrote the case's name without ending the line.
+    println!();
+    for (check, found, expected, more) in &said {
+        println!(
+            "{SAID}check={check} found={found} expected={expected} {} {more}",
+            if found == expected {
+                "held"
+            } else {
+                "NOT-HELD"
+            }
+        );
+    }
+    let unheld: Vec<&str> = said
+        .iter()
+        .filter(|(_, found, expected, _)| found != expected)
+        .map(|(check, ..)| *check)
+        .collect();
+    assert!(
+        unheld.is_empty(),
+        "in the log of this child process: {unheld:?} did not hold"
     );
 }

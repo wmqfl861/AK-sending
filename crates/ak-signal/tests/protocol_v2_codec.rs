@@ -934,6 +934,693 @@ fn hello_wire_layout_byte_exact() {
     assert_eq!(&expected[challenge_at..challenge_at + 32], &[0x77; 32]);
 }
 
+// ---- frozen compatibility samples (RUSTSEC-2026-0620) --------------------
+//
+// Every frame that carries an Ed25519 signature, with the bytes the OLD
+// dependency set (ed25519-dalek 2.2.0) produced on 2026-11-30 for public
+// inputs: RFC 8032 §7.1 TEST 1 as the owner device, TEST 3 as the
+// redeemer, TEST 2 as the registry, a synthetic invite code (`00 01 ..
+// 13`) and fixed byte patterns for everything else. The signed messages
+// themselves are checked in `server_v2::hello2`'s unit tests; here they
+// travel in frames and go through the production verifiers
+// (`hello2::verify`, `PairingRecord::verify_transcript`).
+
+use ak_identity::invite::InviteCode;
+use ak_identity::pairing_txn::{
+    PairProofData, PairTranscript, PairingRecord, PairingVerifyError, VerifyExpectations,
+    OWNER_PROOF_DOMAIN, REDEEMER_PROOF_DOMAIN,
+};
+use ak_identity::DeviceKeyPair;
+use ak_signal::protocol_v2::{
+    DeviceId, Mac32, Nonce32, PairingId, RequestId, Signature64, Transcript256,
+};
+use ak_signal::server_v2::hello2;
+
+/// RFC 8032 §7.1 TEST 1 and TEST 3 secret keys: owner device, redeemer device.
+const COMPAT_OWNER_SEED: &str = "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60";
+const COMPAT_REDEEMER_SEED: &str =
+    "c5aa8df43f9f837bedb7442f31dcb7b166d38535076f094b85ce3a2e0b4458f7";
+const COMPAT_TIMESTAMP_MS: u64 = 1_700_000_000_000;
+const COMPAT_DEADLINE_MS: u64 = 1_700_000_600_000;
+const COMPAT_COMMIT_REVISION: u64 = 3;
+/// Context of the sample connection that the frames do not carry themselves.
+const COMPAT_EXPORTER: [u8; hello2::EXPORTER_BYTES] = [0xA1; hello2::EXPORTER_BYTES];
+const COMPAT_CHALLENGE: Nonce32 = [0xC3; 32];
+const COMPAT_PAIRING_ID: PairingId = [0x0B; 16];
+const COMPAT_REQUEST_ID: RequestId = [0x0C; 16];
+const COMPAT_REDEEMER_NONCE: Nonce32 = [0x0E; 32];
+const COMPAT_REQUEST_MAC: Mac32 = [0x1D; 32];
+
+const COMPAT_REGISTRY_ID: &str = "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c";
+const COMPAT_OWNER_ID: &str = "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a";
+const COMPAT_REDEEMER_ID: &str = "fc51cd8e6218a1a38da47ed00230f0580816ed13ba3303ac5deb911548908025";
+const COMPAT_LOOKUP_DIGEST: &str =
+    "5142becaa11c519dba72259378ff25f09836a6e1c312ce91ce9d6e0b92eb8af3";
+const COMPAT_AUTH_KEY: &str = "9e693aea432f8a2416978b2830ddcad722fd1a96465d09354b72af80b52b6faa";
+const COMPAT_TRANSCRIPT: &str = "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c\
+                                0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a00000000000000070b0b0b0b0b0b0b0b\
+                                0b0b0b0b0b0b0b0b0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c5142becaa11c519d\
+                                ba72259378ff25f09836a6e1c312ce91ce9d6e0b92eb8af3d75a980182b10ab7\
+                                d54bfed3c964073a0ee172f3daa62325af021a68f707511afc51cd8e6218a1a3\
+                                8da47ed00230f0580816ed13ba3303ac5deb9115489080250d0d0d0d0d0d0d0d\
+                                0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0e0e0e0e0e0e0e0e\
+                                0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e000003bb2cc3d800";
+const COMPAT_TRANSCRIPT_DIGEST: &str =
+    "8b076882846c0f0d3a740a1622187b8290c5f038a42545800d2eec9f99c46be0";
+const COMPAT_HELLO_FRAME: &str = "020100910002d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af02\
+                                 1a68f707511a0005616c7068610000018bcfe56800c3c3c3c3c3c3c3c3c3c3c3\
+                                 c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3a9e37a03a3cf76ee73e5ac\
+                                 e632d562e01ccbb9f41453ce5315758cf89c794e94d5b6817ad9ce23c1de1dbc\
+                                 e3ea4c41388091aa5efa68b603f0e4a50b75f42200";
+const COMPAT_REDEEM_FRAME: &str =
+    "021000b80c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c5142becaa11c519dba722593\
+                                  78ff25f09836a6e1c312ce91ce9d6e0b92eb8af30e0e0e0e0e0e0e0e0e0e0e0e\
+                                  0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0000018bcfee8fc01d1d1d1d\
+                                  1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1dcb575718\
+                                  7ace5422c9b6092e7fd7e937fb8252383e7253ca4581066d5768ebd24e146f19\
+                                  a51539b96bcb350ef11c90ac53dcdc85bb2d18d6671950c5e6ffb908";
+const COMPAT_PAIR_CHALLENGE_FRAME: &str = "021301603d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f1\
+                                          2af4660c0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a00000000000000070b0b0b0b\
+                                          0b0b0b0b0b0b0b0b0b0b0b0b0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c5142beca\
+                                          a11c519dba72259378ff25f09836a6e1c312ce91ce9d6e0b92eb8af3d75a9801\
+                                          82b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511afc51cd8e\
+                                          6218a1a38da47ed00230f0580816ed13ba3303ac5deb9115489080250d0d0d0d\
+                                          0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0e0e0e0e\
+                                          0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e000003bb\
+                                          2cc3d8007868cb45f149caf27516e9a2d5d2d6237ba20a329e32e5af526aa0ba\
+                                          5e6560fa90ed8a031f2367ea5f429c947be67a9de8b82abbb67ebb8d8be81036\
+                                          2008db219ef9785adde521aed5447199ce8d2647ff30afed69ae8c99ec452ff3\
+                                          88a13807";
+const COMPAT_PAIR_PROOF_FRAME: &str = "021400900b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b8b076882846c0f0d3a740a16\
+                                      22187b8290c5f038a42545800d2eec9f99c46be0a188ee6f5c56b611fd00d1c5\
+                                      4007c6953231a9ab298f956899f5b1b90eb60d60f1c30b3265497aa346150e25\
+                                      99fc2c2f1d6d06026048ec3a57871128abbea43502b54293d9142462f3695697\
+                                      6935b3768a58d09963d763c3e54d6c3631ba3406";
+const COMPAT_OWNER_PREPARED_FRAME: &str = "021500700b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b8b076882846c0f0d3a740a16\
+                                          22187b8290c5f038a42545800d2eec9f99c46be01cfacfd0feba6c2e71ffefb7\
+                                          62eb226990e222cd53ce282c8db5507f656ca9e723863750d32f275eb66abc14\
+                                          d370d56c4f409df47b226e8b39b3c8daf5f27e06";
+const COMPAT_REDEEMER_PREPARED_FRAME: &str = "021500700b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b8b076882846c0f0d3a740a16\
+                                             22187b8290c5f038a42545800d2eec9f99c46be00de3720fa2a983094fc1deaa\
+                                             1535d2bbdaf7d5a068555e89fa7a792706e0da904094ba96120ec21030a8c44e\
+                                             d58e3ccc5f79255d8135e84e9298ddbf84cc0001";
+const COMPAT_PAIR_COMMIT_FRAME: &str = "021602483d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f1\
+                                       2af4660c0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a00000000000000070b0b0b0b\
+                                       0b0b0b0b0b0b0b0b0b0b0b0b0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c5142beca\
+                                       a11c519dba72259378ff25f09836a6e1c312ce91ce9d6e0b92eb8af3d75a9801\
+                                       82b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511afc51cd8e\
+                                       6218a1a38da47ed00230f0580816ed13ba3303ac5deb9115489080250d0d0d0d\
+                                       0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0e0e0e0e\
+                                       0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e000003bb\
+                                       2cc3d8007868cb45f149caf27516e9a2d5d2d6237ba20a329e32e5af526aa0ba\
+                                       5e6560fa90ed8a031f2367ea5f429c947be67a9de8b82abbb67ebb8d8be81036\
+                                       2008db219ef9785adde521aed5447199ce8d2647ff30afed69ae8c99ec452ff3\
+                                       88a13807a188ee6f5c56b611fd00d1c54007c6953231a9ab298f956899f5b1b9\
+                                       0eb60d60f1c30b3265497aa346150e2599fc2c2f1d6d06026048ec3a57871128\
+                                       abbea43502b54293d9142462f36956976935b3768a58d09963d763c3e54d6c36\
+                                       31ba34061cfacfd0feba6c2e71ffefb762eb226990e222cd53ce282c8db5507f\
+                                       656ca9e723863750d32f275eb66abc14d370d56c4f409df47b226e8b39b3c8da\
+                                       f5f27e060de3720fa2a983094fc1deaa1535d2bbdaf7d5a068555e89fa7a7927\
+                                       06e0da904094ba96120ec21030a8c44ed58e3ccc5f79255d8135e84e9298ddbf\
+                                       84cc00010000000000000003";
+const COMPAT_OWNER_APPLIED_FRAME: &str = "021700780b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b8b076882846c0f0d3a740a16\
+                                         22187b8290c5f038a42545800d2eec9f99c46be00000000000000003282c3b5d\
+                                         60e06f090ddd48a6d8ceaa14ce0a55186d438774287f12827c78cc65167cae8a\
+                                         7794e50908418973ee2e3c1c8b446ee38fd144e6256762109c53b304";
+const COMPAT_REDEEMER_APPLIED_FRAME: &str = "021700780b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b8b076882846c0f0d3a740a16\
+                                            22187b8290c5f038a42545800d2eec9f99c46be00000000000000003abe1dc9c\
+                                            01741c56dcaa05ddc35641420985e0bf21335cea8691527ca8c3c5258cf36649\
+                                            bd097b03621740ac98d3e9f8494f49e95b5a84dfe6f5600ffb41cb09";
+const COMPAT_PAIR_READY_FRAME: &str = "021800b80b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b8b076882846c0f0d3a740a16\
+                                      22187b8290c5f038a42545800d2eec9f99c46be00000000000000003282c3b5d\
+                                      60e06f090ddd48a6d8ceaa14ce0a55186d438774287f12827c78cc65167cae8a\
+                                      7794e50908418973ee2e3c1c8b446ee38fd144e6256762109c53b304abe1dc9c\
+                                      01741c56dcaa05ddc35641420985e0bf21335cea8691527ca8c3c5258cf36649\
+                                      bd097b03621740ac98d3e9f8494f49e95b5a84dfe6f5600ffb41cb09";
+
+/// One frozen frame, the connection context a receiver verifies it in,
+/// and the payload bytes a signature or MAC covers.
+struct CompatFrame {
+    what: &'static str,
+    /// The role that authored the frame.
+    sender: Role,
+    /// The device whose key the signature must verify under. The frame's
+    /// own fields do not carry it (it comes from the connection's signed
+    /// Hello); `None` where the frame carries every key it needs.
+    signer: Option<DeviceId>,
+    frozen: &'static str,
+    message: CtrlMessage,
+    /// Payload byte range, relative to the payload, that a signature or a
+    /// MAC covers. A flipped bit anywhere in it must not verify.
+    covered: (usize, usize),
+}
+
+fn compat_unhex(text: &str) -> Vec<u8> {
+    (0..text.len() / 2)
+        .map(|i| u8::from_str_radix(&text[2 * i..2 * i + 2], 16).expect("hex digit"))
+        .collect()
+}
+
+fn compat_bytes<const N: usize>(text: &str) -> [u8; N] {
+    compat_unhex(text).try_into().expect("hex length")
+}
+
+/// A device key loaded the way a device loads it: from a 32-byte seed file.
+fn compat_device(seed_hex: &str) -> DeviceKeyPair {
+    use std::io::Write;
+    let file = tempfile::NamedTempFile::new().unwrap();
+    file.as_file()
+        .write_all(&compat_bytes::<32>(seed_hex))
+        .unwrap();
+    DeviceKeyPair::load_existing(file.path()).unwrap()
+}
+
+/// The whole payload of a frozen frame, relative to the payload.
+fn compat_whole_payload(frozen: &str) -> (usize, usize) {
+    (0, compat_unhex(frozen).len() - HEADER_LEN)
+}
+
+/// The pairing transcript of the samples, as this endpoint knows it.
+fn compat_attempt() -> PairTranscript {
+    PairTranscript::from_bytes(&compat_bytes::<256>(COMPAT_TRANSCRIPT))
+}
+
+/// `PairingRecord::verify_transcript` on a frame's transcript and proofs,
+/// against what this endpoint knows about its own attempt.
+fn compat_verify_transcript(
+    transcript: &Transcript256,
+    owner_proof: &PairProof,
+    redeemer_proof: &PairProof,
+) -> Result<(), PairingVerifyError> {
+    let secret: [u8; 20] = core::array::from_fn(|i| i as u8);
+    let auth_key = InviteCode::from_secret(secret).auth_key();
+    let attempt = compat_attempt();
+    let record = PairingRecord::from_pieces(
+        PairTranscript::from_bytes(transcript),
+        hello2::transcript_digest(transcript),
+        PairProofData {
+            mac: owner_proof.mac,
+            signature: owner_proof.signature,
+        },
+        PairProofData {
+            mac: redeemer_proof.mac,
+            signature: redeemer_proof.signature,
+        },
+    );
+    record
+        .verify_transcript(&VerifyExpectations {
+            auth_key: &auth_key,
+            expected_owner_nonce: &attempt.owner_nonce,
+            expected_redeemer_nonce: &attempt.redeemer_nonce,
+            now_unix_ms: COMPAT_TIMESTAMP_MS,
+        })
+        .map(|_verified| ())
+}
+
+/// What a receiver checks for `frame.message`, with the connection context.
+fn compat_verifies(frame: &CompatFrame) -> bool {
+    let registry = compat_bytes::<32>(COMPAT_REGISTRY_ID);
+    let attempt = compat_attempt();
+    let attempt_bytes = attempt.to_bytes();
+    match &frame.message {
+        CtrlMessage::Hello {
+            version,
+            device_id,
+            name,
+            timestamp_ms,
+            challenge,
+            signature,
+        } => hello2::verify(
+            device_id,
+            &hello2::hello2_message(
+                &registry,
+                &COMPAT_EXPORTER,
+                *version,
+                device_id,
+                name,
+                *timestamp_ms,
+                challenge,
+            ),
+            signature,
+        ),
+        CtrlMessage::InviteRedeem(redeem) => frame.signer.is_some_and(|redeemer| {
+            hello2::verify(
+                &redeemer,
+                &hello2::redeem_message(
+                    &registry,
+                    &redeem.lookup_digest,
+                    &redeemer,
+                    &redeem.request_id,
+                    &redeem.redeemer_nonce,
+                    redeem.deadline_ms,
+                    &redeem.request_mac,
+                ),
+                &redeem.signature,
+            )
+        }),
+        CtrlMessage::PairPrepared {
+            pairing_id,
+            transcript_digest,
+            signature,
+        } => frame.signer.is_some_and(|signer| {
+            hello2::verify(
+                &signer,
+                &hello2::prepared_message(pairing_id, transcript_digest),
+                signature,
+            )
+        }),
+        CtrlMessage::PairApplied {
+            pairing_id,
+            transcript_digest,
+            commit_revision,
+            signature,
+        } => frame.signer.is_some_and(|signer| {
+            hello2::verify(
+                &signer,
+                &hello2::applied_message(pairing_id, transcript_digest, *commit_revision),
+                signature,
+            )
+        }),
+        CtrlMessage::PairChallenge {
+            transcript,
+            owner_proof,
+        } => hello2::verify(
+            &attempt.owner_device_id,
+            &hello2::proof_signed_message(OWNER_PROOF_DOMAIN, transcript, &owner_proof.mac),
+            &owner_proof.signature,
+        ),
+        CtrlMessage::PairProof {
+            transcript_digest,
+            redeemer_proof,
+            ..
+        } => {
+            transcript_digest == &hello2::transcript_digest(&attempt_bytes)
+                && hello2::verify(
+                    &attempt.redeemer_device_id,
+                    &hello2::proof_signed_message(
+                        REDEEMER_PROOF_DOMAIN,
+                        &attempt_bytes,
+                        &redeemer_proof.mac,
+                    ),
+                    &redeemer_proof.signature,
+                )
+        }
+        CtrlMessage::PairCommit {
+            transcript,
+            owner_proof,
+            redeemer_proof,
+            owner_prepared_signature,
+            redeemer_prepared_signature,
+            ..
+        } => {
+            let prepared = hello2::prepared_message(
+                &attempt.pairing_id,
+                &hello2::transcript_digest(transcript),
+            );
+            compat_verify_transcript(transcript, owner_proof, redeemer_proof).is_ok()
+                && hello2::verify(
+                    &attempt.owner_device_id,
+                    &prepared,
+                    owner_prepared_signature,
+                )
+                && hello2::verify(
+                    &attempt.redeemer_device_id,
+                    &prepared,
+                    redeemer_prepared_signature,
+                )
+        }
+        CtrlMessage::PairReady {
+            pairing_id,
+            transcript_digest,
+            commit_revision,
+            owner_applied_signature,
+            redeemer_applied_signature,
+        } => {
+            let applied = hello2::applied_message(pairing_id, transcript_digest, *commit_revision);
+            pairing_id == &attempt.pairing_id
+                && transcript_digest == &hello2::transcript_digest(&attempt_bytes)
+                && hello2::verify(&attempt.owner_device_id, &applied, owner_applied_signature)
+                && hello2::verify(
+                    &attempt.redeemer_device_id,
+                    &applied,
+                    redeemer_applied_signature,
+                )
+        }
+        _ => false,
+    }
+}
+
+/// The frozen frames, each with its message signed now through the
+/// device-key path from the public seeds.
+fn compat_cases() -> Vec<CompatFrame> {
+    let registry = compat_bytes::<32>(COMPAT_REGISTRY_ID);
+    let lookup = compat_bytes::<32>(COMPAT_LOOKUP_DIGEST);
+    let transcript: Transcript256 = compat_bytes(COMPAT_TRANSCRIPT);
+    let digest = hello2::transcript_digest(&transcript);
+    assert_eq!(digest, compat_bytes::<32>(COMPAT_TRANSCRIPT_DIGEST));
+
+    let owner = compat_device(COMPAT_OWNER_SEED);
+    let redeemer = compat_device(COMPAT_REDEEMER_SEED);
+    let owner_id = owner.public_key();
+    let redeemer_id = redeemer.public_key();
+    assert_eq!(owner_id, compat_bytes::<32>(COMPAT_OWNER_ID));
+    assert_eq!(redeemer_id, compat_bytes::<32>(COMPAT_REDEEMER_ID));
+
+    // Both endpoint proofs, built now.
+    let secret: [u8; 20] = core::array::from_fn(|i| i as u8);
+    let auth_key = InviteCode::from_secret(secret).auth_key();
+    assert_eq!(auth_key, compat_bytes::<32>(COMPAT_AUTH_KEY));
+    let record = PairingRecord::build(
+        PairTranscript::from_bytes(&transcript),
+        &auth_key,
+        &owner,
+        &redeemer,
+    );
+    let owner_proof = PairProof {
+        mac: record.owner_proof.mac,
+        signature: record.owner_proof.signature,
+    };
+    let redeemer_proof = PairProof {
+        mac: record.redeemer_proof.mac,
+        signature: record.redeemer_proof.signature,
+    };
+
+    let hello = CtrlMessage::Hello {
+        version: 2,
+        device_id: owner_id,
+        name: "alpha".to_string(),
+        timestamp_ms: COMPAT_TIMESTAMP_MS,
+        challenge: COMPAT_CHALLENGE,
+        signature: owner.sign(&hello2::hello2_message(
+            &registry,
+            &COMPAT_EXPORTER,
+            2,
+            &owner_id,
+            "alpha",
+            COMPAT_TIMESTAMP_MS,
+            &COMPAT_CHALLENGE,
+        )),
+    };
+    let redeem = CtrlMessage::InviteRedeem(RedeemRequest {
+        request_id: COMPAT_REQUEST_ID,
+        lookup_digest: lookup,
+        redeemer_nonce: COMPAT_REDEEMER_NONCE,
+        deadline_ms: COMPAT_DEADLINE_MS,
+        request_mac: COMPAT_REQUEST_MAC,
+        signature: redeemer.sign(&hello2::redeem_message(
+            &registry,
+            &lookup,
+            &redeemer_id,
+            &COMPAT_REQUEST_ID,
+            &COMPAT_REDEEMER_NONCE,
+            COMPAT_DEADLINE_MS,
+            &COMPAT_REQUEST_MAC,
+        )),
+    });
+    let prepared_message = hello2::prepared_message(&COMPAT_PAIRING_ID, &digest);
+    let applied_message =
+        hello2::applied_message(&COMPAT_PAIRING_ID, &digest, COMPAT_COMMIT_REVISION);
+    let owner_prepared: Signature64 = owner.sign(&prepared_message);
+    let redeemer_prepared: Signature64 = redeemer.sign(&prepared_message);
+    let owner_applied: Signature64 = owner.sign(&applied_message);
+    let redeemer_applied: Signature64 = redeemer.sign(&applied_message);
+
+    // PairProof: `pairing_id[16] | transcript_digest[32]` are correlation
+    // keys, then the 96-byte proof. PairCommit: everything except the
+    // trailing `commit_revision:u64`.
+    let proof_payload = compat_unhex(COMPAT_PAIR_PROOF_FRAME).len() - HEADER_LEN;
+    let commit_payload = compat_unhex(COMPAT_PAIR_COMMIT_FRAME).len() - HEADER_LEN;
+
+    vec![
+        CompatFrame {
+            what: "Hello v2, client to server",
+            sender: Role::Client,
+            signer: None,
+            frozen: COMPAT_HELLO_FRAME,
+            message: hello,
+            covered: compat_whole_payload(COMPAT_HELLO_FRAME),
+        },
+        CompatFrame {
+            what: "InviteRedeem, client to server",
+            sender: Role::Client,
+            signer: Some(redeemer_id),
+            frozen: COMPAT_REDEEM_FRAME,
+            message: redeem,
+            covered: compat_whole_payload(COMPAT_REDEEM_FRAME),
+        },
+        CompatFrame {
+            what: "PairChallenge, owner to redeemer",
+            sender: Role::Client,
+            signer: None,
+            frozen: COMPAT_PAIR_CHALLENGE_FRAME,
+            message: CtrlMessage::PairChallenge {
+                transcript,
+                owner_proof: owner_proof.clone(),
+            },
+            covered: compat_whole_payload(COMPAT_PAIR_CHALLENGE_FRAME),
+        },
+        CompatFrame {
+            what: "PairProof, redeemer to owner",
+            sender: Role::Client,
+            signer: None,
+            frozen: COMPAT_PAIR_PROOF_FRAME,
+            message: CtrlMessage::PairProof {
+                pairing_id: COMPAT_PAIRING_ID,
+                transcript_digest: digest,
+                redeemer_proof: redeemer_proof.clone(),
+            },
+            covered: (16 + 32, proof_payload),
+        },
+        CompatFrame {
+            what: "PairPrepared, owner to server",
+            sender: Role::Client,
+            signer: Some(owner_id),
+            frozen: COMPAT_OWNER_PREPARED_FRAME,
+            message: CtrlMessage::PairPrepared {
+                pairing_id: COMPAT_PAIRING_ID,
+                transcript_digest: digest,
+                signature: owner_prepared,
+            },
+            covered: compat_whole_payload(COMPAT_OWNER_PREPARED_FRAME),
+        },
+        CompatFrame {
+            what: "PairPrepared, redeemer to server",
+            sender: Role::Client,
+            signer: Some(redeemer_id),
+            frozen: COMPAT_REDEEMER_PREPARED_FRAME,
+            message: CtrlMessage::PairPrepared {
+                pairing_id: COMPAT_PAIRING_ID,
+                transcript_digest: digest,
+                signature: redeemer_prepared,
+            },
+            covered: compat_whole_payload(COMPAT_REDEEMER_PREPARED_FRAME),
+        },
+        CompatFrame {
+            what: "PairCommit, server to both",
+            sender: Role::Server,
+            signer: None,
+            frozen: COMPAT_PAIR_COMMIT_FRAME,
+            message: CtrlMessage::PairCommit {
+                transcript,
+                owner_proof: owner_proof.clone(),
+                redeemer_proof: redeemer_proof.clone(),
+                owner_prepared_signature: owner_prepared,
+                redeemer_prepared_signature: redeemer_prepared,
+                commit_revision: COMPAT_COMMIT_REVISION,
+            },
+            covered: (0, commit_payload - 8),
+        },
+        CompatFrame {
+            what: "PairApplied, owner to server",
+            sender: Role::Client,
+            signer: Some(owner_id),
+            frozen: COMPAT_OWNER_APPLIED_FRAME,
+            message: CtrlMessage::PairApplied {
+                pairing_id: COMPAT_PAIRING_ID,
+                transcript_digest: digest,
+                commit_revision: COMPAT_COMMIT_REVISION,
+                signature: owner_applied,
+            },
+            covered: compat_whole_payload(COMPAT_OWNER_APPLIED_FRAME),
+        },
+        CompatFrame {
+            what: "PairApplied, redeemer to server",
+            sender: Role::Client,
+            signer: Some(redeemer_id),
+            frozen: COMPAT_REDEEMER_APPLIED_FRAME,
+            message: CtrlMessage::PairApplied {
+                pairing_id: COMPAT_PAIRING_ID,
+                transcript_digest: digest,
+                commit_revision: COMPAT_COMMIT_REVISION,
+                signature: redeemer_applied,
+            },
+            covered: compat_whole_payload(COMPAT_REDEEMER_APPLIED_FRAME),
+        },
+        CompatFrame {
+            what: "PairReady, server to both",
+            sender: Role::Server,
+            signer: None,
+            frozen: COMPAT_PAIR_READY_FRAME,
+            message: CtrlMessage::PairReady {
+                pairing_id: COMPAT_PAIRING_ID,
+                transcript_digest: digest,
+                commit_revision: COMPAT_COMMIT_REVISION,
+                owner_applied_signature: owner_applied,
+                redeemer_applied_signature: redeemer_applied,
+            },
+            covered: compat_whole_payload(COMPAT_PAIR_READY_FRAME),
+        },
+    ]
+}
+
+#[test]
+fn compat_frozen_frames_are_reproduced_and_read_back() {
+    let cases = compat_cases();
+    assert_eq!(cases.len(), 10);
+    for case in &cases {
+        let frozen = compat_unhex(case.frozen);
+
+        // Encoded now, in the sender's direction: the frozen bytes.
+        let mut bytes = Vec::new();
+        CtrlFrame::new(case.message.clone())
+            .try_encode_as(case.sender, &mut bytes)
+            .unwrap();
+        assert_eq!(bytes, frozen, "{}", case.what);
+
+        // The frozen frame reads back as the same message for its receiver.
+        assert_eq!(
+            CtrlFrame::decode_as(&frozen, case.sender.opposite()).unwrap(),
+            CtrlFrame::new(case.message.clone()),
+            "{}",
+            case.what
+        );
+
+        // Direction is enforced on the frozen bytes too: only the two
+        // types that travel both ways also read back for the sender.
+        let travels_both_ways = matches!(
+            case.message,
+            CtrlMessage::PairChallenge { .. } | CtrlMessage::PairProof { .. }
+        );
+        assert_eq!(
+            CtrlFrame::decode_as(&frozen, case.sender).is_ok(),
+            travels_both_ways,
+            "{}",
+            case.what
+        );
+    }
+}
+
+#[test]
+fn compat_frozen_frames_verify_and_a_flipped_bit_never_verifies() {
+    for case in compat_cases() {
+        assert!(
+            compat_verifies(&case),
+            "{}: the frozen frame verifies",
+            case.what
+        );
+        let frozen = compat_unhex(case.frozen);
+        let (start, end) = case.covered;
+        assert!(HEADER_LEN + end <= frozen.len(), "{}", case.what);
+
+        // One bit flipped at a time, in every covered payload byte: the
+        // codec refuses the frame, or the production verifiers do.
+        for offset in start..end {
+            let mut flipped = frozen.clone();
+            flipped[HEADER_LEN + offset] ^= 0x01;
+            if let Ok(decoded) = CtrlFrame::decode_as(&flipped, case.sender.opposite()) {
+                let tampered = CompatFrame {
+                    what: case.what,
+                    sender: case.sender,
+                    signer: case.signer,
+                    frozen: case.frozen,
+                    message: decoded.message,
+                    covered: case.covered,
+                };
+                assert!(
+                    !compat_verifies(&tampered),
+                    "{}: payload byte {offset} flipped",
+                    case.what
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn compat_frozen_pair_commit_keeps_the_existing_verify_errors() {
+    let decoded = CtrlFrame::decode_as(&compat_unhex(COMPAT_PAIR_COMMIT_FRAME), Role::Client)
+        .unwrap()
+        .message;
+    let CtrlMessage::PairCommit {
+        transcript,
+        owner_proof,
+        redeemer_proof,
+        ..
+    } = decoded
+    else {
+        panic!("the frozen frame is a PairCommit");
+    };
+    assert!(compat_verify_transcript(&transcript, &owner_proof, &redeemer_proof).is_ok());
+
+    // One bit of a signature: that proof no longer verifies under its key.
+    let mut flipped = owner_proof.clone();
+    flipped.signature[0] ^= 0x01;
+    assert_eq!(
+        compat_verify_transcript(&transcript, &flipped, &redeemer_proof),
+        Err(PairingVerifyError::PublicKeyMismatch)
+    );
+    let mut flipped = redeemer_proof.clone();
+    flipped.signature[63] ^= 0x01;
+    assert_eq!(
+        compat_verify_transcript(&transcript, &owner_proof, &flipped),
+        Err(PairingVerifyError::PublicKeyMismatch)
+    );
+
+    // One bit of a MAC: not this invite code.
+    let mut flipped = owner_proof.clone();
+    flipped.mac[31] ^= 0x01;
+    assert_eq!(
+        compat_verify_transcript(&transcript, &flipped, &redeemer_proof),
+        Err(PairingVerifyError::InviteCodeMismatch)
+    );
+
+    // The transcript edited, with both MACs recomputed over the edited
+    // bytes (someone holding the invite secret can do that) and the
+    // original signatures kept. A changed nonce is not this endpoint's
+    // attempt; any other edit reaches the signature check and fails there.
+    let secret: [u8; 20] = core::array::from_fn(|i| i as u8);
+    let auth_key = InviteCode::from_secret(secret).auth_key();
+    let owner = compat_device(COMPAT_OWNER_SEED);
+    let redeemer = compat_device(COMPAT_REDEEMER_SEED);
+    for (nonce_edit, expected) in [
+        (true, PairingVerifyError::NonceMismatch),
+        (false, PairingVerifyError::PublicKeyMismatch),
+    ] {
+        let mut edited = PairTranscript::from_bytes(&transcript);
+        if nonce_edit {
+            edited.owner_nonce[31] ^= 0x01;
+        } else {
+            edited.code_revision += 1;
+        }
+        let edited_bytes = edited.to_bytes();
+        let rebuilt = PairingRecord::build(edited, &auth_key, &owner, &redeemer);
+        assert_eq!(
+            compat_verify_transcript(
+                &edited_bytes,
+                &PairProof {
+                    mac: rebuilt.owner_proof.mac,
+                    signature: owner_proof.signature,
+                },
+                &PairProof {
+                    mac: rebuilt.redeemer_proof.mac,
+                    signature: redeemer_proof.signature,
+                },
+            ),
+            Err(expected)
+        );
+    }
+}
+
 // ---- frame-level errors ----------------------------------------------------
 
 #[test]

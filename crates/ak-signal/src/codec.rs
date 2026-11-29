@@ -1073,6 +1073,165 @@ mod tests {
         ));
     }
 
+    // ---- frozen compatibility samples (RUSTSEC-2026-0620) --------------
+    //
+    // A Hello signed by the public RFC 8032 §7.1 TEST 1 key for fixed
+    // fields, with the bytes the OLD dependency set (ed25519-dalek 2.2.0)
+    // produced for it on 2026-11-30. This test build routes `verify_hello`
+    // through the plain dalek check above; `tests/legacy_v1_wire.rs` runs
+    // the same sample through the production branch (`DeviceKeyPair::verify`).
+
+    /// RFC 8032 §7.1 TEST 1 secret key.
+    const COMPAT_RFC8032_TEST_1_SEED: &str =
+        "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60";
+    const COMPAT_TIMESTAMP_MS: u64 = 1_700_000_000_000;
+    const COMPAT_NAME: &str = "alpha";
+
+    const COMPAT_TEST_1_PUBLIC: &str =
+        "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a";
+    const COMPAT_TEST_1_FINGERPRINT: &str =
+        "6c31041268f471609c79f5f2dbcc38e4a4ab2f4d416109a4e09fcf50fd0f0062";
+    const COMPAT_HELLO_SIGNING_BYTES: &str =
+        "414b48454c4c4f310001d75a980182b10ab7d54bfed3c964073a0ee172f3daa6\
+                                             2325af021a68f707511a616c7068610000018bcfe56800";
+    const COMPAT_HELLO_SIGNATURE: &str = "58db190594950592a17d1636a5fb6b56ba78c5d8494d54aba91aea7ee7cf3613\
+                                         a404f322def6b9d8c2ce935b7104651da9718dd772fee9603a9569b3f5d3bf0d";
+    const COMPAT_HELLO_FRAME: &str = "010100710001d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af02\
+                                     1a68f707511a0005616c7068610000018bcfe5680058db190594950592a17d16\
+                                     36a5fb6b56ba78c5d8494d54aba91aea7ee7cf3613a404f322def6b9d8c2ce93\
+                                     5b7104651da9718dd772fee9603a9569b3f5d3bf0d";
+
+    fn compat_unhex(text: &str) -> Vec<u8> {
+        (0..text.len() / 2)
+            .map(|i| u8::from_str_radix(&text[2 * i..2 * i + 2], 16).expect("hex digit"))
+            .collect()
+    }
+
+    fn compat_bytes<const N: usize>(text: &str) -> [u8; N] {
+        compat_unhex(text).try_into().expect("hex length")
+    }
+
+    /// The TEST 1 key, loaded the way a device loads its key: from a
+    /// 32-byte seed file.
+    fn compat_device() -> DeviceKeyPair {
+        use std::io::Write;
+        let file = tempfile::NamedTempFile::new().unwrap();
+        file.as_file()
+            .write_all(&compat_bytes::<32>(COMPAT_RFC8032_TEST_1_SEED))
+            .unwrap();
+        DeviceKeyPair::load_existing(file.path()).unwrap()
+    }
+
+    #[test]
+    fn compat_frozen_hello_reproduces_signature_and_frame() {
+        let device = compat_device();
+        let public = device.public_key();
+        assert_eq!(public, compat_bytes::<32>(COMPAT_TEST_1_PUBLIC));
+        let signing_bytes = hello_signing_bytes(1, &public, COMPAT_NAME, COMPAT_TIMESTAMP_MS);
+        assert_eq!(signing_bytes, compat_unhex(COMPAT_HELLO_SIGNING_BYTES));
+
+        // Signed through the fixed-seed dalek key and through the production
+        // constructor: the frozen signature either way.
+        let expected_signature = compat_bytes::<64>(COMPAT_HELLO_SIGNATURE);
+        let signature = SigningKey::from_bytes(&compat_bytes::<32>(COMPAT_RFC8032_TEST_1_SEED))
+            .sign(&signing_bytes)
+            .to_bytes();
+        assert_eq!(signature, expected_signature);
+        let hello = signed_hello(&device, COMPAT_NAME, COMPAT_TIMESTAMP_MS);
+        assert_eq!(
+            hello,
+            CtrlMessage::Hello {
+                version: 1,
+                device_id: public,
+                name: COMPAT_NAME.to_string(),
+                timestamp_unix_ms: COMPAT_TIMESTAMP_MS,
+                signature: expected_signature,
+            }
+        );
+
+        // The whole frame, encoded now and read back.
+        let mut bytes = Vec::new();
+        frame(hello.clone()).encode(&mut bytes);
+        assert_eq!(bytes, compat_unhex(COMPAT_HELLO_FRAME));
+        assert_eq!(CtrlFrame::decode(&bytes).unwrap(), frame(hello.clone()));
+
+        // What the production branch calls, and what this test build checks.
+        assert!(DeviceKeyPair::verify(&public, &signing_bytes, &signature));
+        let fingerprint = verify_hello(&hello, COMPAT_TIMESTAMP_MS).unwrap();
+        assert_eq!(fingerprint.to_hex(), COMPAT_TEST_1_FINGERPRINT);
+    }
+
+    #[test]
+    fn compat_frozen_hello_rejects_every_changed_field() {
+        let public = compat_bytes::<32>(COMPAT_TEST_1_PUBLIC);
+        let signature = compat_bytes::<64>(COMPAT_HELLO_SIGNATURE);
+
+        let mut other_device = public;
+        other_device[0] ^= 0x01;
+        let mut signature_r = signature;
+        signature_r[0] ^= 0x01;
+        let mut signature_s = signature;
+        signature_s[63] ^= 0x01;
+        let hello = |version: u16,
+                     device_id: DeviceId,
+                     name: &str,
+                     timestamp_unix_ms: u64,
+                     signature: [u8; 64]| {
+            CtrlMessage::Hello {
+                version,
+                device_id,
+                name: name.to_string(),
+                timestamp_unix_ms,
+                signature,
+            }
+        };
+        let changed = [
+            (
+                "version",
+                hello(2, public, COMPAT_NAME, COMPAT_TIMESTAMP_MS, signature),
+            ),
+            (
+                "device id",
+                hello(1, other_device, COMPAT_NAME, COMPAT_TIMESTAMP_MS, signature),
+            ),
+            (
+                "name",
+                hello(1, public, "alphb", COMPAT_TIMESTAMP_MS, signature),
+            ),
+            (
+                "timestamp",
+                hello(1, public, COMPAT_NAME, COMPAT_TIMESTAMP_MS ^ 1, signature),
+            ),
+            (
+                "signature (R)",
+                hello(1, public, COMPAT_NAME, COMPAT_TIMESTAMP_MS, signature_r),
+            ),
+            (
+                "signature (S)",
+                hello(1, public, COMPAT_NAME, COMPAT_TIMESTAMP_MS, signature_s),
+            ),
+        ];
+        for (field, message) in changed {
+            // Still a well-formed frame ...
+            let mut bytes = Vec::new();
+            frame(message.clone()).encode(&mut bytes);
+            assert_eq!(CtrlFrame::decode(&bytes).unwrap().message, message);
+            // ... that verification refuses, with the existing error.
+            let reason = if field == "version" {
+                "hello version"
+            } else {
+                "hello signature"
+            };
+            assert!(
+                matches!(
+                    verify_hello(&message, COMPAT_TIMESTAMP_MS),
+                    Err(DecodeError::Malformed(found)) if found == reason
+                ),
+                "{field}"
+            );
+        }
+    }
+
     // ---- string-field injection hardening (C0/C1/DEL, NUL, overlong UTF-8) ----
 
     #[test]

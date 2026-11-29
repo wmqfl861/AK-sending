@@ -1439,6 +1439,181 @@ pub mod tls {
             assert_eq!(civil_from_days(20_666), (2026, 8, 1));
             assert_eq!(civil_from_days(20_759), (2026, 11, 2));
         }
+
+        // ---- frozen compatibility samples (RUSTSEC-2026-0620) ----------
+        //
+        // Values and their provenance: `crate::compat_samples`.
+        // `verify_pinned_certificate` never looks at validity dates, so a
+        // certificate stays a usable sample whatever day it is checked on.
+
+        /// The to-be-signed part of
+        /// `compat_samples::FIXED_TBS_CERTIFICATE`: `SEQUENCE { INTEGER 0,
+        /// SPKI(public) }`.
+        fn compat_synthetic_tbs(public: &[u8; 32]) -> Vec<u8> {
+            let mut content = der_int(&[0x00]); // minimal serial 0
+            content.extend_from_slice(&ed25519_spki(public));
+            der_seq(&content)
+        }
+
+        #[test]
+        fn compat_fixed_tbs_certificate_reproduces_pins_and_rejects_changes() {
+            use crate::compat_samples::{self as samples, unhex, unhex_array};
+            let vector = &samples::rfc_vectors()[0];
+            let key = DeviceKeyPair::from_seed(vector.seed);
+            let public = key.public_key();
+
+            // Produced now: the same bytes the old dependency set recorded.
+            let tbs = compat_synthetic_tbs(&public);
+            let signature: [u8; 64] = unhex_array(samples::FIXED_TBS_SIGNATURE);
+            assert_eq!(key.sign(&tbs), signature, "signature over the fixed TBS");
+            let certificate = synthetic_cert(&tbs, &ed25519_alg_id(), &signature);
+            assert_eq!(certificate, unhex(samples::FIXED_TBS_CERTIFICATE));
+
+            // The frozen certificate under the correct pin.
+            let frozen = unhex(samples::FIXED_TBS_CERTIFICATE);
+            verify_pinned_certificate(&frozen, &public).expect("correct pin");
+            assert_eq!(self_signed_public_key(&frozen).unwrap(), public);
+
+            // Wrong pin.
+            let wrong_pin = samples::rfc_vectors()[1].public;
+            assert!(matches!(
+                verify_pinned_certificate(&frozen, &wrong_pin),
+                Err(CertError::KeyMismatch)
+            ));
+
+            // Tampered self-signature: one bit of its last byte.
+            let mut flipped = frozen.clone();
+            let last = flipped.len() - 1;
+            flipped[last] ^= 0x01;
+            assert!(matches!(
+                verify_pinned_certificate(&flipped, &public),
+                Err(CertError::BadSignature)
+            ));
+            assert!(matches!(
+                self_signed_public_key(&flipped),
+                Err(CertError::BadSignature)
+            ));
+
+            // Tampered signed content: the serial number, still a minimal
+            // INTEGER, so the structure parses and only the signature fails.
+            let mut flipped = frozen.clone();
+            flipped[4] ^= 0x01;
+            assert!(matches!(
+                verify_pinned_certificate(&flipped, &public),
+                Err(CertError::BadSignature)
+            ));
+
+            // Corrupted DER, including the signature BIT STRING's
+            // unused-bits octet.
+            let mut corrupted = vec![
+                (Vec::new(), "empty"),
+                (frozen[..frozen.len() - 1].to_vec(), "truncated"),
+            ];
+            let mut trailing = frozen.clone();
+            trailing.push(0x00);
+            corrupted.push((trailing, "trailing byte"));
+            let mut unused_bits = frozen.clone();
+            unused_bits[frozen.len() - 65] ^= 0x01;
+            corrupted.push((unused_bits, "unused-bits octet"));
+            corrupted.push((vec![0xFFu8; frozen.len()], "garbage"));
+            for (input, what) in &corrupted {
+                assert!(
+                    matches!(
+                        verify_pinned_certificate(input, &public),
+                        Err(CertError::Malformed)
+                    ),
+                    "{what}"
+                );
+                assert!(
+                    matches!(self_signed_public_key(input), Err(CertError::Malformed)),
+                    "{what}"
+                );
+            }
+        }
+
+        #[test]
+        fn compat_old_registry_certificates_still_pin_under_their_raw_public_key() {
+            use crate::compat_samples::{self as samples, unhex};
+            let vectors = samples::rfc_vectors();
+            let validity_from = b"\x17\x0d261128000000Z";
+            let validity_to = b"\x17\x0d361129000000Z";
+
+            // Registry certificates that `make_self_signed` produced for
+            // the TEST 1 and TEST 2 seeds on the OLD dependency set.
+            let frozen = [
+                (samples::OLD_REGISTRY_CERT_TEST_1, &vectors[0]),
+                (samples::OLD_REGISTRY_CERT_TEST_2, &vectors[1]),
+            ];
+            for (der_hex, vector) in frozen {
+                let der = unhex(der_hex);
+                assert_eq!(der.len(), 261);
+                assert_eq!(self_signed_public_key(&der).unwrap(), vector.public);
+                assert!(der
+                    .windows(validity_from.len())
+                    .any(|window| window == validity_from.as_slice()));
+                assert!(der
+                    .windows(validity_to.len())
+                    .any(|window| window == validity_to.as_slice()));
+
+                // Correct pin: the certificate's raw 32-byte public key.
+                verify_pinned_certificate(&der, &vector.public).expect("correct pin");
+
+                // Wrong pin: any other RFC key.
+                for other in &vectors {
+                    let result = verify_pinned_certificate(&der, &other.public);
+                    if other.public == vector.public {
+                        assert!(result.is_ok());
+                    } else {
+                        assert!(matches!(result, Err(CertError::KeyMismatch)));
+                    }
+                }
+
+                // Tampered self-signature.
+                let mut flipped = der.clone();
+                let last = flipped.len() - 1;
+                flipped[last] ^= 0x01;
+                assert!(matches!(
+                    verify_pinned_certificate(&flipped, &vector.public),
+                    Err(CertError::BadSignature)
+                ));
+                assert!(matches!(
+                    self_signed_public_key(&flipped),
+                    Err(CertError::BadSignature)
+                ));
+
+                // Corrupted DER.
+                let mut trailing = der.clone();
+                trailing.push(0x00);
+                for (input, what) in [
+                    (Vec::new(), "empty"),
+                    (der[..der.len() - 1].to_vec(), "truncated"),
+                    (trailing, "trailing byte"),
+                ] {
+                    assert!(
+                        matches!(
+                            verify_pinned_certificate(&input, &vector.public),
+                            Err(CertError::Malformed)
+                        ),
+                        "{what}"
+                    );
+                }
+            }
+
+            // A certificate built now for the same public seed: the same
+            // SPKI, so the same raw-key pin and the same self-signature
+            // check. (Its serial and dates differ; only those are compared
+            // structurally, never as a whole-DER equality.)
+            let key = DeviceKeyPair::from_seed(vectors[0].seed);
+            let bundle = make_self_signed(&key);
+            assert_eq!(
+                self_signed_public_key(&bundle.cert_der).unwrap(),
+                vectors[0].public
+            );
+            assert_eq!(bundle.fingerprint.to_hex(), samples::T1_FINGERPRINT);
+            assert_eq!(bundle.key_pkcs8_der, seed_pkcs8_der(&vectors[0].seed));
+            verify_pinned_certificate(&bundle.cert_der, &vectors[0].public)
+                .expect("a certificate built now pins the same way");
+        }
     }
 }
 
@@ -1455,6 +1630,11 @@ pub mod pairing_txn;
 /// Transactional `peers.book` writes with pairing-id replay protection
 /// (plan A.5 §5).
 pub mod peer_store;
+
+/// Frozen compatibility samples for the Ed25519 dependency boundary
+/// (RUSTSEC-2026-0620). Test-only.
+#[cfg(test)]
+mod compat_samples;
 
 #[cfg(test)]
 pub(crate) mod test_util {
@@ -1651,6 +1831,227 @@ mod tests {
 
         // Invalid public key encodings must not panic.
         let _ = DeviceKeyPair::verify(&[0xFFu8; PUBLIC_KEY_LEN], message, &signature);
+    }
+
+    // ---- frozen compatibility samples (RUSTSEC-2026-0620) --------------
+    //
+    // Values and their provenance: `crate::compat_samples`. Each sample is
+    // asserted twice: the dependency set still produces the frozen bytes,
+    // and the production verifier still accepts them unchanged.
+
+    #[test]
+    fn compat_rfc8032_test_vectors_reproduce_public_key_and_signature() {
+        for vector in crate::compat_samples::rfc_vectors() {
+            let key = DeviceKeyPair::from_seed(vector.seed);
+            assert_eq!(key.signing.to_bytes(), vector.seed, "{}", vector.name);
+            assert_eq!(
+                key.public_key(),
+                vector.public,
+                "{}: public key",
+                vector.name
+            );
+            assert_eq!(key.public_key().len(), PUBLIC_KEY_LEN);
+            let signature = key.sign(vector.message);
+            assert_eq!(signature, vector.signature, "{}: signature", vector.name);
+            assert_eq!(signature.len(), SIGNATURE_LEN);
+            assert!(
+                DeviceKeyPair::verify(&vector.public, vector.message, &vector.signature),
+                "{}: production verification",
+                vector.name
+            );
+            // The dalek type DeviceKeyPair wraps derives the same public key.
+            assert_eq!(
+                SigningKey::from_bytes(&vector.seed)
+                    .verifying_key()
+                    .to_bytes(),
+                vector.public,
+                "{}: SigningKey derives the RFC public key",
+                vector.name
+            );
+        }
+    }
+
+    #[test]
+    fn compat_rfc8032_test_1_fingerprint_and_pairing_code_are_frozen() {
+        use crate::compat_samples as samples;
+        let vectors = samples::rfc_vectors();
+        let frozen = [
+            samples::T1_FINGERPRINT,
+            samples::T2_FINGERPRINT,
+            samples::T3_FINGERPRINT,
+        ];
+        for (vector, fingerprint_hex) in vectors.iter().zip(frozen) {
+            let fingerprint = DeviceKeyPair::from_seed(vector.seed).fingerprint();
+            assert_eq!(fingerprint.to_hex(), fingerprint_hex, "{}", vector.name);
+            assert_eq!(
+                Fingerprint::from_public_key(&vector.public).to_hex(),
+                fingerprint_hex,
+                "{}",
+                vector.name
+            );
+            assert_eq!(Fingerprint::from_hex(fingerprint_hex), Some(fingerprint));
+        }
+
+        // TEST 1: the values the upgrade plan computed independently.
+        let test1 = Fingerprint::from_public_key(&vectors[0].public);
+        assert_eq!(test1.short_id(), samples::T1_SHORT_ID);
+        assert_eq!(pairing_code(&test1), samples::T1_PAIRING_CODE);
+        assert!(verify_pairing_code(&test1, "255-421"));
+        assert!(verify_pairing_code(&test1, "255421"));
+        assert!(!verify_pairing_code(&test1, "255-422"));
+        assert!(!verify_pairing_code(&test1, "421-255"));
+    }
+
+    #[test]
+    fn compat_rfc8032_signatures_reject_changed_message_signature_and_key() {
+        let vectors = crate::compat_samples::rfc_vectors();
+        for vector in &vectors {
+            let name = vector.name;
+            // The original message and signature under the right public key.
+            assert!(
+                DeviceKeyPair::verify(&vector.public, vector.message, &vector.signature),
+                "{name}"
+            );
+
+            // One bit of the message flipped (the empty message gains one zero byte).
+            let mut changed_message = vector.message.to_vec();
+            if changed_message.is_empty() {
+                changed_message.push(0x00);
+            } else {
+                changed_message[0] ^= 0x01;
+            }
+            assert!(
+                !DeviceKeyPair::verify(&vector.public, &changed_message, &vector.signature),
+                "{name}: changed message"
+            );
+
+            // One bit of the signature flipped: in R (bytes 0 and 31) and in S
+            // (bytes 32 and 63).
+            for byte in [0usize, 31, 32, 63] {
+                let mut changed_signature = vector.signature;
+                changed_signature[byte] ^= 0x01;
+                assert!(
+                    !DeviceKeyPair::verify(&vector.public, vector.message, &changed_signature),
+                    "{name}: signature byte {byte} flipped"
+                );
+            }
+
+            // The same signature under every RFC public key: only its own.
+            for other in &vectors {
+                let accepted =
+                    DeviceKeyPair::verify(&other.public, vector.message, &vector.signature);
+                assert_eq!(
+                    accepted,
+                    other.public == vector.public,
+                    "{name}: signature under the key of {}",
+                    other.name
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn compat_public_key_parsing_accepts_and_keeps_the_same_encodings() {
+        // Five encodings, one per category the two curve versions are
+        // compared on. Four parse, and `VerifyingKey` keeps the 32 input
+        // bytes (the non-canonical one too), so `to_bytes` returns them
+        // unchanged. The fifth is not a curve point.
+        let regular = crate::compat_samples::rfc_vectors()[0].public;
+
+        let mut identity = [0u8; 32]; // y = 1
+        identity[0] = 0x01;
+        let mut identity_sign_bit = identity; // x = 0 with the sign bit set
+        identity_sign_bit[31] = 0x80;
+        let mut order_two_sign_bit = [0xFFu8; 32]; // y = p - 1, sign bit set: x = 0 again
+        order_two_sign_bit[0] = 0xEC;
+        let mut identity_alias = [0xFFu8; 32]; // y = p + 1: non-canonical, the identity once reduced
+        identity_alias[0] = 0xEE;
+        identity_alias[31] = 0x7F;
+        let mut not_on_curve = [0u8; 32]; // y = 2: no x solves the curve equation
+        not_on_curve[0] = 0x02;
+
+        for (category, encoding) in [
+            ("regular RFC public key", regular),
+            ("identity", identity),
+            ("x = 0, sign bit set", identity_sign_bit),
+            ("order-2 point, sign bit set", order_two_sign_bit),
+            ("y = p + 1 (identity alias)", identity_alias),
+        ] {
+            let parsed = VerifyingKey::from_bytes(&encoding).expect(category);
+            assert_eq!(parsed.to_bytes(), encoding, "{category}: encoding kept");
+            assert_eq!(parsed.as_bytes(), &encoding, "{category}: encoding kept");
+            // Only the RFC key is a full-order point.
+            assert_eq!(parsed.is_weak(), encoding != regular, "{category}: order");
+        }
+        assert!(
+            VerifyingKey::from_bytes(&not_on_curve).is_err(),
+            "y = 2 must not decompress"
+        );
+
+        // The production verifier: the RFC key with its RFC signature, and
+        // no small-order or undecodable key at all.
+        let vector = &crate::compat_samples::rfc_vectors()[0];
+        assert!(DeviceKeyPair::verify(
+            &regular,
+            vector.message,
+            &vector.signature
+        ));
+        for encoding in [
+            identity,
+            identity_sign_bit,
+            order_two_sign_bit,
+            identity_alias,
+            not_on_curve,
+        ] {
+            assert!(
+                !DeviceKeyPair::verify(&encoding, vector.message, &vector.signature),
+                "{encoding:02x?}"
+            );
+        }
+    }
+
+    #[test]
+    fn compat_public_seed_file_and_peer_book_load_the_same_identity() {
+        use crate::compat_samples as samples;
+        let dir = TempDir::new("compat-load");
+        let vectors = samples::rfc_vectors();
+
+        // A 32-byte seed file holding a public RFC seed: read back as the
+        // same identity, and never treated as missing.
+        let seed_path = dir.path().join("device.seed");
+        fs::write(&seed_path, vectors[0].seed).unwrap();
+        let (loaded, created_new) = DeviceKeyPair::load_or_create(&seed_path).unwrap();
+        assert!(!created_new, "an existing seed file is not a new key");
+        assert_eq!(fs::read(&seed_path).unwrap(), vectors[0].seed);
+        let existing = DeviceKeyPair::load_existing(&seed_path).unwrap();
+        assert_eq!(existing.public_key(), vectors[0].public);
+        assert_eq!(existing.fingerprint().to_hex(), samples::T1_FINGERPRINT);
+        assert_eq!(existing.sign(vectors[0].message), vectors[0].signature);
+        assert_eq!(loaded.public_key(), existing.public_key());
+        assert_eq!(loaded.fingerprint(), existing.fingerprint());
+
+        // A peers.book written from the old fingerprints: the same records
+        // are found under the fingerprints the loaded identities compute.
+        let book_path = dir.path().join("peers.book");
+        let book_text = format!(
+            "AKPEERS1\n{}\talpha\t1700000000000\n{}\tbeta\t1700000001000\n",
+            samples::T1_FINGERPRINT,
+            samples::T3_FINGERPRINT
+        );
+        fs::write(&book_path, book_text).unwrap();
+        let book = PeerBook::load(&book_path).unwrap();
+        assert_eq!(book.iter().count(), 2);
+        let alpha = book
+            .get(&existing.fingerprint())
+            .expect("the old fingerprint still resolves");
+        assert_eq!(alpha.name, "alpha");
+        assert_eq!(alpha.paired_unix_ms, 1_700_000_000_000);
+        let redeemer = DeviceKeyPair::from_seed(vectors[2].seed);
+        let beta = book
+            .get(&redeemer.fingerprint())
+            .expect("the old fingerprint still resolves");
+        assert_eq!(beta.name, "beta");
+        assert_eq!(beta.paired_unix_ms, 1_700_000_001_000);
     }
 
     #[test]

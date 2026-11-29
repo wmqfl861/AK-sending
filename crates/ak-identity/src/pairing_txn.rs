@@ -679,4 +679,211 @@ mod tests {
         assert!(rendered.contains("now_unix_ms: 42"), "{rendered}");
         assert!(rendered.contains("expected_owner_nonce"), "{rendered}");
     }
+
+    // ---- frozen compatibility samples (RUSTSEC-2026-0620) --------------
+    //
+    // Values and their provenance: `crate::compat_samples`: a transcript
+    // built from public RFC 8032 keys and a synthetic invite code, plus the
+    // two endpoint proofs the OLD dependency set produced for it.
+
+    /// The frozen proofs, as a peer assembles them from a `PairCommit`.
+    fn compat_frozen_record() -> PairingRecord {
+        use crate::compat_samples as samples;
+        PairingRecord::from_pieces(
+            samples::pairing_transcript(),
+            samples::unhex_array(samples::PAIRING_TRANSCRIPT_DIGEST),
+            PairProofData {
+                mac: samples::unhex_array(samples::OWNER_PROOF_MAC),
+                signature: samples::unhex_array(samples::OWNER_PROOF_SIGNATURE),
+            },
+            PairProofData {
+                mac: samples::unhex_array(samples::REDEEMER_PROOF_MAC),
+                signature: samples::unhex_array(samples::REDEEMER_PROOF_SIGNATURE),
+            },
+        )
+    }
+
+    /// What this endpoint knows on its own for the frozen transcript.
+    fn compat_expectations<'a>(
+        auth_key: &'a [u8; 32],
+        transcript: &'a PairTranscript,
+    ) -> VerifyExpectations<'a> {
+        VerifyExpectations {
+            auth_key,
+            expected_owner_nonce: &transcript.owner_nonce,
+            expected_redeemer_nonce: &transcript.redeemer_nonce,
+            now_unix_ms: 1_700_000_000_000,
+        }
+    }
+
+    #[test]
+    fn compat_frozen_pairing_proofs_reproduce_and_verify() {
+        use crate::compat_samples as samples;
+        let vectors = samples::rfc_vectors();
+        let transcript = samples::pairing_transcript();
+        let code = InviteCode::from_secret(samples::invite_secret());
+
+        // The fixture itself: layout, digest and the two derivations.
+        let bytes = transcript.to_bytes();
+        assert_eq!(
+            bytes,
+            samples::unhex_array::<256>(samples::PAIRING_TRANSCRIPT)
+        );
+        assert_eq!(
+            transcript.transcript_digest(),
+            samples::unhex_array(samples::PAIRING_TRANSCRIPT_DIGEST)
+        );
+        assert_eq!(
+            code.lookup_digest(),
+            samples::unhex_array(samples::INVITE_LOOKUP_DIGEST)
+        );
+        let auth_key = code.auth_key();
+        assert_eq!(auth_key, samples::unhex_array(samples::INVITE_AUTH_KEY));
+
+        // 1. Built now: the same MACs and signatures as the frozen record.
+        let owner = DeviceKeyPair::from_seed(vectors[0].seed);
+        let redeemer = DeviceKeyPair::from_seed(vectors[2].seed);
+        let built = PairingRecord::build(transcript, &auth_key, &owner, &redeemer);
+        let frozen = compat_frozen_record();
+        assert_eq!(built, frozen, "a record built now is the frozen record");
+
+        // 2. The frozen proofs verify against this endpoint's own knowledge.
+        let verified = frozen
+            .verify_transcript(&compat_expectations(&auth_key, &transcript))
+            .expect("the frozen proofs verify");
+        assert_eq!(verified.pairing_id(), transcript.pairing_id);
+        assert_eq!(verified.owner_device_id(), vectors[0].public);
+        assert_eq!(verified.redeemer_device_id(), vectors[2].public);
+        assert_eq!(
+            verified.owner_fingerprint().to_hex(),
+            samples::T1_FINGERPRINT
+        );
+        assert_eq!(
+            verified.redeemer_fingerprint().to_hex(),
+            samples::T3_FINGERPRINT
+        );
+    }
+
+    #[test]
+    fn compat_frozen_pairing_proofs_reject_every_change() {
+        use crate::compat_samples as samples;
+        let vectors = samples::rfc_vectors();
+        let frozen = compat_frozen_record();
+        let transcript = frozen.transcript;
+        let digest = frozen.transcript_digest;
+        let auth_key = InviteCode::from_secret(samples::invite_secret()).auth_key();
+        let expectations = compat_expectations(&auth_key, &transcript);
+        assert!(frozen.verify_transcript(&expectations).is_ok());
+
+        // One bit of a signature: that side's proof fails, whichever it is.
+        for owner_side in [true, false] {
+            let mut record = frozen.clone();
+            let proof = if owner_side {
+                &mut record.owner_proof
+            } else {
+                &mut record.redeemer_proof
+            };
+            proof.signature[0] ^= 0x01;
+            assert_eq!(
+                record.verify_transcript(&expectations),
+                Err(PairingVerifyError::PublicKeyMismatch),
+                "signature flipped on the {} proof",
+                if owner_side { "owner" } else { "redeemer" }
+            );
+        }
+
+        // One bit of a MAC: the invite code no longer matches.
+        for owner_side in [true, false] {
+            let mut record = frozen.clone();
+            let proof = if owner_side {
+                &mut record.owner_proof
+            } else {
+                &mut record.redeemer_proof
+            };
+            proof.mac[31] ^= 0x01;
+            assert_eq!(
+                record.verify_transcript(&expectations),
+                Err(PairingVerifyError::InviteCodeMismatch)
+            );
+        }
+
+        // The transcript digest carried alongside.
+        let mut record = frozen.clone();
+        record.transcript_digest[0] ^= 0x01;
+        assert_eq!(
+            record.verify_transcript(&expectations),
+            Err(PairingVerifyError::TranscriptDigestMismatch)
+        );
+
+        let owner = DeviceKeyPair::from_seed(vectors[0].seed);
+        let owner_proof = frozen.owner_proof;
+        let redeemer_proof = frozen.redeemer_proof;
+
+        // The domain changed: the owner signs the right MAC with its own
+        // key, but over the redeemer's role domain.
+        let bytes = transcript.to_bytes();
+        let swapped_domain = PairingRecord::from_pieces(
+            transcript,
+            digest,
+            PairProofData {
+                mac: owner_proof.mac,
+                signature: owner.sign(&signed_message(
+                    REDEEMER_PROOF_DOMAIN,
+                    &bytes,
+                    &owner_proof.mac,
+                )),
+            },
+            redeemer_proof,
+        );
+        assert_eq!(
+            swapped_domain.verify_transcript(&expectations),
+            Err(PairingVerifyError::PublicKeyMismatch)
+        );
+
+        // The message changed under a kept signature. A coordination service
+        // that holds the invite secret can recompute the digest and both
+        // MACs over an edited transcript, so those checks pass; the original
+        // signature still does not cover the edited bytes.
+        let mut edited = transcript;
+        edited.code_revision += 1;
+        let edited_bytes = edited.to_bytes();
+        let edited_record = PairingRecord::from_pieces(
+            edited,
+            edited.transcript_digest(),
+            PairProofData {
+                mac: proof_mac(&auth_key, OWNER_PROOF_DOMAIN, &edited_bytes),
+                signature: owner_proof.signature,
+            },
+            PairProofData {
+                mac: proof_mac(&auth_key, REDEEMER_PROOF_DOMAIN, &edited_bytes),
+                signature: redeemer_proof.signature,
+            },
+        );
+        assert_eq!(
+            edited_record.verify_transcript(&expectations),
+            Err(PairingVerifyError::PublicKeyMismatch)
+        );
+
+        // The device key changed the same way: the redeemer's key in the
+        // transcript is replaced, the signature it must verify under is kept.
+        let mut substituted = transcript;
+        substituted.redeemer_device_id = vectors[1].public;
+        let substituted_bytes = substituted.to_bytes();
+        let substituted_record = PairingRecord::from_pieces(
+            substituted,
+            substituted.transcript_digest(),
+            PairProofData {
+                mac: proof_mac(&auth_key, OWNER_PROOF_DOMAIN, &substituted_bytes),
+                signature: owner_proof.signature,
+            },
+            PairProofData {
+                mac: proof_mac(&auth_key, REDEEMER_PROOF_DOMAIN, &substituted_bytes),
+                signature: redeemer_proof.signature,
+            },
+        );
+        assert_eq!(
+            substituted_record.verify_transcript(&expectations),
+            Err(PairingVerifyError::PublicKeyMismatch)
+        );
+    }
 }

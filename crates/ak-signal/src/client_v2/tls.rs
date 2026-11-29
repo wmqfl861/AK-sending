@@ -237,4 +237,60 @@ mod tests {
     fn hello_version_matches_frame_version() {
         assert_eq!(hello_version(), u16::from(VERSION));
     }
+
+    // ---- frozen compatibility samples (RUSTSEC-2026-0620) --------------
+    //
+    // The registry certificate that `ak_identity::tls::make_self_signed`
+    // produced on 2026-11-30 for the public RFC 8032 §7.1 TEST 2 seed with
+    // the OLD dependency set (ed25519-dalek 2.2.0). The verifier compares
+    // the certificate's raw 32-byte public key with the pin and never
+    // looks at validity dates.
+
+    const COMPAT_OLD_REGISTRY_CERTIFICATE: &str = "308201013081b4a003020102021439f713d0a644253f04529421b9f51b9b0897\
+                                                  9d08300506032b65703021311f301d06035504030c16726367656e2073656c66\
+                                                  207369676e65642063657274301e170d3236313132383030303030305a170d33\
+                                                  36313132393030303030305a3021311f301d06035504030c16726367656e2073\
+                                                  656c66207369676e65642063657274302a300506032b65700321003d4017c3e8\
+                                                  43895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c300506032b\
+                                                  65700341005a366627103dc3db5c95b7443185885e09f092be09bb43fdb13a67\
+                                                  42ead93b2260fa0fdf93736263963deb9706ea8007e7d3d83356d3f71b87f00b\
+                                                  a6d5d6ae00";
+    const COMPAT_REGISTRY_ID: &str =
+        "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c";
+    const COMPAT_WRONG_PIN: &str =
+        "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a";
+
+    fn compat_unhex(text: &str) -> Vec<u8> {
+        (0..text.len() / 2)
+            .map(|i| u8::from_str_radix(&text[2 * i..2 * i + 2], 16).expect("hex digit"))
+            .collect()
+    }
+
+    fn compat_bytes<const N: usize>(text: &str) -> [u8; N] {
+        compat_unhex(text).try_into().expect("hex length")
+    }
+
+    #[test]
+    fn compat_client_verifier_pins_the_old_registry_certificate_by_its_raw_public_key() {
+        let certificate = CertificateDer::from(compat_unhex(COMPAT_OLD_REGISTRY_CERTIFICATE));
+        let server_name = ServerName::try_from("localhost").unwrap();
+        let verify = |pinned: &[u8; 32]| {
+            PinnedRegistryVerifier {
+                pinned: *pinned,
+                schemes: provider().signature_verification_algorithms,
+            }
+            .verify_server_cert(&certificate, &[], &server_name, &[], UnixTime::now())
+        };
+
+        // The right pin: the certificate's raw public key.
+        verify(&compat_bytes::<32>(COMPAT_REGISTRY_ID)).expect("the old certificate pins");
+        // The wrong pin (another RFC key), with the existing reason.
+        let error = verify(&compat_bytes::<32>(COMPAT_WRONG_PIN)).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("certificate key does not match the pinned registry id"),
+            "{error}"
+        );
+    }
 }

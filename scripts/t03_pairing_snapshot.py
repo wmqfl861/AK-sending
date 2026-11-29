@@ -60,8 +60,8 @@ Stage markers
 -------------
 A parent that times a slow snapshot sets `AK_SNAPSHOT_STAGES` -- set, and
 not empty -- for this one process, and the script writes two lines to
-stderr, each flushed the moment it is written and ending in one `\\n` on
-every platform:
+stderr, each written out the moment it is written and ending in one `\\n`
+on every platform:
 
     AK_SNAPSHOT_STAGE=opening
     AK_SNAPSHOT_STAGE=closed:<ns>
@@ -72,10 +72,12 @@ after an error in the read; `<ns>` is how far a monotonic clock advanced
 between the two markers, in nanoseconds: on a clock of coarse steps a read
 shorter than a step reads 0. A database that could not be opened gets
 `opening` alone. The markers go to the bytes under `sys.stderr`, not to its
-text stream, which would end them `\\r\\n` on Windows; one that cannot be
-written is lost, and costs the snapshot nothing else. Without the variable
-nothing is written to stderr; errors are never written there, they go into
-the object.
+text stream, which would end them `\\r\\n` on Windows, and on through the
+unbuffered layer under them, which keeps nothing: no marker waits in a
+buffer. One that cannot be written is lost -- on a stderr nobody reads,
+every one is -- and costs the snapshot nothing else, its exit status
+included. Without the variable nothing is written to stderr; errors are
+never written there, they go into the object.
 """
 
 from __future__ import annotations
@@ -306,16 +308,21 @@ def _stage(line: str) -> None:
     """One stage marker on stderr: one ASCII line, written out at once.
 
     The parent that asked for markers reads them while the snapshot runs,
-    so each is flushed the moment it is written. It goes to the bytes under
-    `sys.stderr`: the text stream ends a line with the platform's own
-    sequence (`\\r\\n` on Windows), and a marker ends with `\\n` on every
-    platform. One that cannot be written is lost; it must not cost the
-    snapshot its object or its exit status.
+    so a marker must not wait anywhere on its way out. It goes to the
+    bytes under `sys.stderr` -- the text stream ends a line with the
+    platform's own sequence (`\\r\\n` on Windows) -- and from there to the
+    UNBUFFERED layer, the one the text stream's buffer writes to, which
+    keeps nothing of what it is given. Written to that buffer instead, a
+    marker stayed in it when the write underneath failed (a pipe whose
+    reader is gone): the interpreter flushes stderr once more on its way
+    out, that flush failed on the same bytes, and the exit status of the
+    snapshot turned from 0 into 120. One that cannot be written is lost; it
+    must not cost the snapshot its object or its exit status.
     """
     try:
-        pipe = sys.stderr.buffer
+        buffer = sys.stderr.buffer
+        pipe = getattr(buffer, "raw", buffer)  # under an unbuffered stderr the buffer is that layer itself
         pipe.write((line + "\n").encode("ascii"))
-        pipe.flush()
     except Exception:
         pass  # a diagnostic that could not be delivered: the snapshot goes on
 

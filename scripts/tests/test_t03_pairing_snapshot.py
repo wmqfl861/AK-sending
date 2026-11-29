@@ -969,14 +969,15 @@ class SnapshotTests(unittest.TestCase):
 class _Stderr:
     """Stands in for `sys.stderr` in a test.
 
-    The real stream is text over bytes, and `buffer` is the bytes. Here both are one
-    object, and every call on either is listed in `calls`, in order: a marker written
-    to the bytes and one written to the text are told apart by what was written.
+    The real stream is text over a buffered layer over an unbuffered one, and `buffer` is
+    the buffered one. Here all are one object: every call on any of them is listed in
+    `calls`, in order, and a marker written to the bytes is told by what was written.
     """
 
     def __init__(self, calls):
         self.calls = calls
         self.buffer = self
+        self.raw = self  # the unbuffered layer a marker goes to: here the same object
 
     def write(self, data):
         self.calls.append(("write", data))
@@ -991,6 +992,7 @@ class _Gone:
 
     def __init__(self):
         self.buffer = self
+        self.raw = self  # the layer a marker goes to: its write raises at once
 
     def write(self, data):
         raise OSError(22, "Invalid argument")
@@ -999,7 +1001,36 @@ class _Gone:
         raise OSError(22, "Invalid argument")
 
 
+def _stderr_over_a_buffer_that_cannot_be_flushed():
+    """A real text stderr over a REAL buffer whose layer underneath takes nothing.
+
+    A write to the buffer succeeds -- it returns the length and keeps the bytes until a
+    flush -- and the flush fails: the shape that left a marker waiting in the buffer, for
+    the interpreter's last flush to fail on again. `given`, on the buffer, lists what it
+    was asked to keep.
+    """
+    class Taking(io.RawIOBase):
+        def writable(self):
+            return True
+
+        def write(self, data):
+            raise OSError(22, "Invalid argument")
+
+    class Kept(io.BufferedWriter):
+        def __init__(self):
+            super().__init__(Taking())
+            self.given = []
+
+        def write(self, data):
+            self.given.append(bytes(data))
+            return super().write(data)
+
+    return io.TextIOWrapper(Kept(), encoding="utf-8", line_buffering=True)
+
+
 TWO_MARKERS = re.compile(rb"\AAK_SNAPSHOT_STAGE=opening\nAK_SNAPSHOT_STAGE=closed:([0-9]+)\n\Z")
+OPENING_ALONE = b"AK_SNAPSHOT_STAGE=opening\n"
+TWO_MARKERS_AT_ZERO = b"AK_SNAPSHOT_STAGE=opening\nAK_SNAPSHOT_STAGE=closed:0\n"
 
 
 class StageMarkerTests(unittest.TestCase):
@@ -1014,6 +1045,9 @@ class StageMarkerTests(unittest.TestCase):
         "spec.loader.exec_module(snapshot)\n"
         "sys.exit(snapshot.main(sys.argv[1:]))\n"
     )
+    # The same with the monotonic clock stopped too, so that the number in `closed:<ns>` is
+    # fixed: two readings alike give 0, for a read that did not cross a step of the clock.
+    STOPPED_MAIN = "import time\n" + f"time.monotonic_ns = lambda: {1_000_000_000_000}\n" + FROZEN_MAIN
 
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
@@ -1026,6 +1060,16 @@ class StageMarkerTests(unittest.TestCase):
         conn.close()
         self.garbage = Path(self._tmp.name) / "garbage.db"
         self.garbage.write_bytes(b"not a database " * 64)
+        self.missing = Path(self._tmp.name) / "nowhere.db"
+
+    # A database of the fixture: whether its snapshot succeeds, the `error_kind` when it does
+    # not, and how many markers a parent with a healthy stderr sees for it.
+    DATABASES = (
+        ("a database that is read", "db", True, None, 2),
+        ("a file that is not a database: opened, it fails its first statement, and is closed", "garbage", False,
+         "DatabaseError", 2),
+        ("a database that is not there: no URI is built for it", "missing", False, "missing", 0),
+    )
 
     @staticmethod
     def _environment(value):
@@ -1036,15 +1080,61 @@ class StageMarkerTests(unittest.TestCase):
             env["AK_SNAPSHOT_STAGES"] = value
         return env
 
-    def _child(self, *arguments, value=None, frozen=False):
+    def _child(self, *arguments, value=None, frozen=False, stopped=False, unbuffered=False):
         """A NEW `-I` interpreter running the script on `arguments`: exit status, stdout, stderr.
 
         The variable is absent, or set to `value`. `frozen`: the script's `main` under
-        `FROZEN_MAIN`, with the wall clock stopped, so that two runs print the same bytes.
+        `FROZEN_MAIN`, with the wall clock stopped, so that two runs print the same bytes;
+        `stopped`: under `STOPPED_MAIN`, the monotonic clock stopped as well.
+        `unbuffered`: the interpreter is started with `-u`, its stderr without a buffer.
         """
-        head = [sys.executable, "-I", "-c", self.FROZEN_MAIN, str(script)] if frozen else [sys.executable, "-I", str(script)]
+        head = [sys.executable, "-I", *(["-u"] if unbuffered else [])]
+        program = self.STOPPED_MAIN if stopped else self.FROZEN_MAIN if frozen else None
+        head += ["-c", program, str(script)] if program else [str(script)]
         done = subprocess.run([*head, *arguments], env=self._environment(value), stdin=subprocess.DEVNULL, capture_output=True)
         return done.returncode, done.stdout, done.stderr
+
+    def _child_stderr_reader_gone(self, *arguments, value=None, frozen=False, timeout=60):
+        """A NEW `-I` interpreter as `_child` starts it, its stderr on a pipe that nobody reads.
+
+        An OS pipe is made and its READ end is closed BEFORE the child is started; only
+        the write end is given to the child's stderr, so its first byte there meets a pipe
+        with no reader. The interpreter's buffering is left as it is (no `-u`, and `-I`
+        ignores PYTHONUNBUFFERED). stdout is read to the child's end and the child is
+        waited for: `(exit status, stdout)`. The parent's own copy of the write end is
+        closed as soon as the child is started. A child that has not ended after
+        `timeout` seconds is killed and waited for too, and `"timeout"` is its status.
+        """
+        read_end, write_end = os.pipe()
+        os.close(read_end)  # the reader is gone BEFORE there is a child
+        try:
+            head = [sys.executable, "-I", *(["-c", self.FROZEN_MAIN, str(script)] if frozen else [str(script)])]
+            child = subprocess.Popen([*head, *arguments], env=self._environment(value), stdin=subprocess.DEVNULL,
+                                     stdout=subprocess.PIPE, stderr=write_end)
+        finally:
+            os.close(write_end)  # from here only the child holds the write end, if there is a child
+        try:
+            stdout, _ = child.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            child.kill()
+            stdout, _ = child.communicate()
+            return "timeout", stdout
+        return child.returncode, stdout
+
+    @staticmethod
+    def _one_object(stdout):
+        """The one JSON object stdout holds, or None when it is not exactly one."""
+        try:
+            text = stdout.decode("utf-8")
+        except UnicodeDecodeError:
+            return None
+        if text.count("\n") != 1 or not text.endswith("\n"):
+            return None
+        try:
+            out = json.loads(text)
+        except ValueError:
+            return None
+        return out if isinstance(out, dict) else None
 
     def test_without_the_variable_nothing_reaches_stderr(self):
         """Without `AK_SNAPSHOT_STAGES` -- absent, or present and empty -- stderr is what
@@ -1106,15 +1196,10 @@ class StageMarkerTests(unittest.TestCase):
                 else:
                     self.assertEqual(marked[2], b"")
 
-    def test_opening_is_written_before_the_open_and_closed_after_the_close_each_flushed_at_once(self):
-        """What happens in one read, in order: `opening` is written and flushed; the
-        monotonic clock is read (that reading is the open time); the database is
-        opened and read; the connection is closed; the clock is read again;
-        `closed:<ns>` is written and flushed, `<ns>` the second reading less the
-        first. A marker goes to the bytes under `sys.stderr`, never to its text
-        stream. Red for a marker written late or early, for a number other than the
-        difference of the two readings, and for one left in a buffer."""
-        calls = []
+    def _one_read_traced(self, readings):
+        """`main` on the fixture's database under a traced connection and a monotonic clock that
+        returns `readings` in turn: the exit status, every call the trace made, what was printed."""
+        calls, clock = [], iter(readings)
         connect = snapshot.sqlite3.connect
 
         class Connection:
@@ -1133,26 +1218,44 @@ class StageMarkerTests(unittest.TestCase):
             calls.append("connect")
             return Connection(connect(*args, **kwargs))
 
-        readings = iter((1_000_000_000, 1_000_002_500))
-
         def monotonic_ns():
             calls.append("monotonic_ns")
-            return next(readings)
+            return next(clock)
 
-        stderr = _Stderr(calls)
         with unittest.mock.patch.dict(os.environ, {"AK_SNAPSHOT_STAGES": "1"}), \
                 unittest.mock.patch.object(snapshot.sqlite3, "connect", traced), \
                 unittest.mock.patch.object(snapshot.time, "monotonic_ns", monotonic_ns), \
-                contextlib.redirect_stderr(stderr), contextlib.redirect_stdout(io.StringIO()) as stdout:
+                contextlib.redirect_stderr(_Stderr(calls)), contextlib.redirect_stdout(io.StringIO()) as stdout:
             code = snapshot.main(["t03_pairing_snapshot.py", str(self.db)])
+        return code, calls, stdout.getvalue()
+
+    def test_opening_is_written_before_the_open_and_closed_after_the_close_each_written_out_at_once(self):
+        """What happens in one read, in order: `opening` is written out; the monotonic
+        clock is read (that reading is the open time); the database is opened and read;
+        the connection is closed; the clock is read again; `closed:<ns>` is written out,
+        `<ns>` the second reading less the first. A marker goes to the bytes under
+        `sys.stderr`, on to the layer under them that keeps nothing of what it is given:
+        written is written out, there is nothing to flush, and it never reaches the text
+        stream. Red for a marker written late or early, for a number other than the
+        difference of the two readings, and for one handed to a layer that may keep it."""
+        code, calls, text = self._one_read_traced((1_000_000_000, 1_000_002_500))
         self.assertEqual(code, 0)
-        self.assertTrue(json.loads(stdout.getvalue())["ok"])
+        self.assertTrue(json.loads(text)["ok"])
         self.assertEqual([call for call in calls if call != "execute"], [
-            ("write", b"AK_SNAPSHOT_STAGE=opening\n"), "flush", "monotonic_ns",
+            ("write", b"AK_SNAPSHOT_STAGE=opening\n"), "monotonic_ns",
             "connect", "close", "monotonic_ns",
-            ("write", b"AK_SNAPSHOT_STAGE=closed:2500\n"), "flush",
+            ("write", b"AK_SNAPSHOT_STAGE=closed:2500\n"),
         ])
         self.assertEqual((calls.count("connect"), calls.count("close")), (1, 1))
+        # The clock did not move between its two readings: `closed:0`, the whole marker. It says
+        # the read was shorter than a step of the clock, not that the close went unseen.
+        code, calls, text = self._one_read_traced((1_000_000_000, 1_000_000_000))
+        self.assertEqual(code, 0)
+        self.assertEqual([call for call in calls if call != "execute"], [
+            ("write", b"AK_SNAPSHOT_STAGE=opening\n"), "monotonic_ns",
+            "connect", "close", "monotonic_ns",
+            ("write", b"AK_SNAPSHOT_STAGE=closed:0\n"),
+        ])
 
     def test_no_closed_marker_without_a_connection_and_no_marker_without_a_uri(self):
         """When the connection is not opened, `opening` stands alone: no `closed`
@@ -1163,7 +1266,7 @@ class StageMarkerTests(unittest.TestCase):
         written before the URI is ready."""
         cases = (
             ("the database is not opened", snapshot.sqlite3, "connect",
-             sqlite3.OperationalError("unable to open database file"), [("write", b"AK_SNAPSHOT_STAGE=opening\n"), "flush"]),
+             sqlite3.OperationalError("unable to open database file"), [("write", b"AK_SNAPSHOT_STAGE=opening\n")]),
             ("the URI is refused", snapshot, "_read_only_uri", OSError("Bad path: x"), []),
         )
         for label, owner, attribute, failure, markers in cases:
@@ -1202,6 +1305,133 @@ class StageMarkerTests(unittest.TestCase):
             for shape, stderr in (("text only, no bytes under it", io.StringIO()), ("its reader is gone", _Gone())):
                 with self.subTest(database=label, stderr=shape):
                     self.assertEqual(run("1", stderr), baseline)
+
+    def test_a_stderr_pipe_with_no_reader_costs_the_markers_and_not_stdout_or_the_exit_status(self):
+        """The real thing. A NEW `-I` interpreter has AK_SNAPSHOT_STAGES set and its stderr
+        on a pipe whose read end the parent closed BEFORE the child was started: every
+        marker it writes meets a pipe with no reader. For a database that is read and for
+        a file that is not a database -- two markers each, on the two paths a snapshot can
+        take -- the control is taken first with a healthy stderr and the wall clock
+        stopped; then the stdout of the child on the broken pipe is read to its end and
+        the child is waited for. The exit status must be 0, and stdout the control's bytes:
+        the one JSON object, a success for the database and, for the file that is not one,
+        its own `ok: false` object. A database that is not there has no marker to lose and
+        answers the same. Written to the buffer under stderr, a marker stayed in it when
+        the write underneath failed; the interpreter flushes stderr once more on its way
+        out, that flush failed on the same bytes, and the exit status became 120. Red while
+        a lost marker costs the snapshot its exit status or its object."""
+        for label, attribute, read, kind, markers in self.DATABASES:
+            with self.subTest(database=label):
+                path = str(getattr(self, attribute))
+                code, stdout, stderr = self._child(path, value="1", frozen=True)  # the control
+                self.assertEqual(code, 0)
+                self.assertEqual(len(stderr.splitlines()), markers, stderr)
+                if markers:
+                    self.assertRegex(stderr, TWO_MARKERS, stderr)
+                else:
+                    self.assertEqual(stderr, b"")
+                code, broken_stdout = self._child_stderr_reader_gone(path, value="1", frozen=True)
+                self.assertEqual(code, 0, "the exit status of the snapshot is not 0 on a stderr nobody reads")
+                self.assertEqual(broken_stdout, stdout)
+                out = self._one_object(broken_stdout)
+                self.assertIsNotNone(out, broken_stdout)
+                self.assertEqual((out["ok"], out.get("error_kind")), (read, kind))
+
+    def test_with_a_healthy_stderr_each_marker_is_one_line_of_one_lf_and_a_still_clock_gives_closed_0(self):
+        """With a healthy stderr the markers arrive as written, for a database that is read
+        and for a file that is not a database -- which is opened, fails its first
+        statement and is closed, so the parent sees both markers and knows that the open
+        was reached and that the close came. In a child whose clocks are stopped stderr is
+        exactly `opening`, then `closed:0`: each one ASCII line ended by ONE `\\n` and by
+        no `\\r`, in this order and nothing else; the 0 says the read was shorter than a
+        step of the clock, not that the close went unseen. The same from an interpreter
+        started unbuffered, when there is no buffer under stderr: a marker then goes to
+        the layer the text stream writes to itself. Without the variable stderr is empty.
+        Red for a CR, another order, a sign or a space in the number, a third line, or
+        anything on a stderr that nobody asked a marker for."""
+        for label, attribute, read, kind, markers in self.DATABASES[:2]:
+            with self.subTest(database=label):
+                path = str(getattr(self, attribute))
+                for value in (None, ""):
+                    code, stdout, stderr = self._child(path, value=value, stopped=True)
+                    self.assertEqual((code, stderr), (0, b""))
+                code, stdout, stderr = self._child(path, value="1", stopped=True)
+                self.assertEqual((code, stderr), (0, TWO_MARKERS_AT_ZERO))
+                out = self._one_object(stdout)
+                self.assertEqual((out["ok"], out.get("error_kind")), (read, kind))
+        code, stdout, stderr = self._child(str(self.db), value="1", unbuffered=True)
+        self.assertEqual(code, 0)
+        self.assertRegex(stderr, TWO_MARKERS, stderr)
+        self.assertNotIn(b"\r", stderr)
+
+    @unittest.skipUnless(os.name == "nt", "the file is held without sharing it through CreateFileW")
+    def test_a_database_that_cannot_be_opened_leaves_opening_alone_whatever_its_stderr_is_worth(self):
+        """When the connection is not made, `opening` stands alone: no `closed` follows,
+        for nothing was closed, and the error is in the object. Here it is a real child
+        and a real refusal: this process holds the database and shares it with nobody, so
+        SQLite cannot open the file and `sqlite3.connect` fails. On a healthy stderr the
+        parent sees exactly `opening`; on a stderr nobody reads that one marker is lost as
+        two are, and the snapshot keeps the exit status 0 and the control's stdout. In the
+        end the handle is let go, and the database is read again, with both markers."""
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CreateFileW.restype = wintypes.HANDLE
+        kernel32.CreateFileW.argtypes = (wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p,
+                                         wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE)
+        kernel32.CloseHandle.argtypes = (wintypes.HANDLE,)
+        read_access, share_with_nobody, open_existing = 0x80000000, 0, 3
+        handle = kernel32.CreateFileW(str(self.db), read_access, share_with_nobody, None, open_existing, 0, None)
+        self.assertTrue(handle not in (None, 0, wintypes.HANDLE(-1).value),
+                        f"the database could not be held: {ctypes.FormatError()}")
+        try:
+            code, stdout, stderr = self._child(str(self.db), value="1", stopped=True)  # the control
+            out = self._one_object(stdout)
+            self.assertIsNotNone(out, stdout)
+            if out["ok"]:
+                self.skipTest("this file system lets the database be opened while another process holds it")
+            self.assertEqual((code, stderr), (0, OPENING_ALONE))
+            self.assertEqual((out["ok"], out.get("error_kind")), (False, "OperationalError"))
+            code, broken_stdout = self._child_stderr_reader_gone(str(self.db), value="1", frozen=True)
+            self.assertEqual(code, 0, "the exit status of the snapshot is not 0 on a stderr nobody reads")
+            self.assertEqual(broken_stdout, stdout)
+            self.assertFalse(self._one_object(broken_stdout)["ok"])
+        finally:
+            kernel32.CloseHandle(handle)  # let go: the database can be opened again
+        code, stdout, stderr = self._child(str(self.db), value="1", stopped=True)
+        self.assertEqual((code, stderr), (0, TWO_MARKERS_AT_ZERO))
+        self.assertTrue(self._one_object(stdout)["ok"])
+
+    def test_a_marker_is_never_left_in_a_buffer_for_the_interpreter_to_flush_at_exit(self):
+        """A controlled witness, in this process, to the real broken pipe. The stderr here
+        is real text over a REAL buffer whose layer underneath takes nothing: a write to
+        the buffer succeeds -- it returns the length and keeps the bytes until a flush --
+        and the flush fails. That is the shape that left a marker waiting in the buffer,
+        for the interpreter's last flush to fail on again and the exit status to turn
+        into 120. After a snapshot, of a database that is read and of a file that is not
+        one, the buffer has been given no marker byte, so the flush of the interpreter's
+        exit has nothing to fail on; the object is what a snapshot without the variable
+        prints, and `main` answers 0. Red while a marker is handed to a layer that keeps
+        it."""
+        for label, attribute, read, kind, markers in self.DATABASES[:2]:
+            def run(value, stderr):
+                with unittest.mock.patch.dict(os.environ, self._environment(value), clear=True), \
+                        contextlib.redirect_stderr(stderr), contextlib.redirect_stdout(io.StringIO()) as stdout:
+                    code = snapshot.main(["t03_pairing_snapshot.py", str(db)])
+                out = json.loads(stdout.getvalue())
+                return code, {key: item for key, item in out.items() if key != "now_unix_ms"}
+
+            with self.subTest(database=label):
+                db = str(getattr(self, attribute))
+                baseline = run(None, _Stderr([]))
+                self.assertEqual((baseline[0], baseline[1]["ok"], baseline[1].get("error_kind")), (0, read, kind))
+                stderr = _stderr_over_a_buffer_that_cannot_be_flushed()
+                self.assertEqual(run("1", stderr), baseline)
+                self.assertEqual(stderr.buffer.given, [],
+                                 "a marker was handed to the buffer: it would wait there for the interpreter's last flush")
+                stderr.buffer.flush()  # what the interpreter does on its way out
+                stderr.flush()
 
 
 if __name__ == "__main__":

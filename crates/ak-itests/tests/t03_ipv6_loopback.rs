@@ -3568,9 +3568,21 @@ fn the_punch_loop_never_waits_past_its_deadline() {
 #[test]
 fn the_punch_report_names_how_the_watching_ended_and_its_deadline() {
     const QUIC: u16 = 53421;
+    // The chain's first line is the report's zero, and it comes before
+    // everything the report times, as in a real chain. A chain without
+    // lines has its zero at the moment of the report — here after the
+    // joiner's exit — and the gates of 2026-11-29 on `e195b0f` read
+    // +2999 ms for a deadline that was right, and +0 ms for an exit that
+    // was before that zero.
     let chain = [(
         "receiver",
-        &LineLog::synthetic("receiver", &[], &[], false, Watched::Running),
+        &LineLog::synthetic(
+            "receiver",
+            &["starting".to_string()],
+            &[],
+            false,
+            Watched::Running,
+        ),
     )];
     let given = since_origin_ms() + 30_000;
     // A socket that refuses the switch: nothing is read, and the report
@@ -3609,13 +3621,17 @@ fn the_punch_report_names_how_the_watching_ended_and_its_deadline() {
         &mut joiner,
         &mut watch,
     );
-    assert_eq!(watched.deadline_ms, started + 3_000);
+    assert!(
+        (3_000..=3_002).contains(&(watched.deadline_ms - started)),
+        "the deadline the watching worked with: {}",
+        watched.deadline_ms - started
+    );
     let text = panic_text(|| {
         assert_punch_arrived(
             &watched,
             &watch,
             QUIC,
-            0,
+            started,
             started + 30_000,
             41,
             "receiver",
@@ -3628,15 +3644,24 @@ fn the_punch_report_names_how_the_watching_ended_and_its_deadline() {
     ] {
         assert!(text.contains(said), "the report lacks {said:?}:\n{text}");
     }
-    let before = text
-        .split("before +")
-        .nth(1)
-        .and_then(|rest| rest.split(" ms").next())
-        .and_then(|number| number.parse::<u128>().ok())
-        .expect("the deadline in the report");
-    assert!(
-        (3_000..=3_002).contains(&before),
-        "the deadline it worked with, +{before} ms:\n{text}"
+    // The deadline in the report is the joiner's exit plus the grace, both
+    // counted from the report's first line — which need not be where the
+    // watching began. The first form of this check compared the deadline
+    // with a plain 3000 and read +2999 ms for a deadline that was right
+    // (the gates of 2026-11-29 on `e195b0f`).
+    let number_after = |marker: &str| -> u128 {
+        text.split(marker)
+            .nth(1)
+            .and_then(|rest| rest.split(" ms").next())
+            .and_then(|number| number.trim_start_matches('+').parse::<u128>().ok())
+            .unwrap_or_else(|| panic!("no number after {marker:?} in:\n{text}"))
+    };
+    let before = number_after("before +");
+    let exit_at = number_after("joiner exit status exit code: 1 at +");
+    assert_eq!(
+        before,
+        exit_at + 3_000,
+        "the deadline the watching worked with, +{before} ms:\n{text}"
     );
 }
 

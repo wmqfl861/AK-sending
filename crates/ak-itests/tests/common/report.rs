@@ -2327,7 +2327,7 @@ thread_local! {
 }
 
 /// Now, from the real clock or from the one a test holds on this thread.
-fn clock_now() -> Instant {
+pub fn clock_now() -> Instant {
     HELD_CLOCK.with(|slot| match slot.borrow().as_ref() {
         Some(held) => held(),
         None => Instant::now(),

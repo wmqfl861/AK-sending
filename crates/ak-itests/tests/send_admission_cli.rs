@@ -844,7 +844,7 @@ struct Window {
 
 impl Window {
     fn open(for_: Duration) -> Window {
-        let started = Instant::now();
+        let started = common::report::clock_now();
         Window {
             started,
             deadline: started + for_,
@@ -857,9 +857,11 @@ impl Window {
         at >= self.started && at < self.deadline
     }
 
-    /// What is left of the window now.
+    /// What is left of the window now — on the clock a test may hold, as
+    /// the start was.
     fn left(&self) -> Duration {
-        self.deadline.saturating_duration_since(Instant::now())
+        self.deadline
+            .saturating_duration_since(common::report::clock_now())
     }
 
     /// `at` in milliseconds since the window started, for a report.
@@ -867,6 +869,71 @@ impl Window {
         at.saturating_duration_since(self.started).as_millis()
     }
 }
+
+/// Where a calibration has got to, for a test that holds its steps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CalibrationStep {
+    /// The connection is made; nothing is sent yet.
+    Connected,
+    /// The plane is subscribed; the Prepared is about to be sent.
+    AboutToSend,
+    /// The registry took the Prepared.
+    Sent,
+}
+
+/// What a test puts between the steps of a calibration.
+type CalibrationHook = Box<dyn FnMut(CalibrationStep)>;
+
+thread_local! {
+    /// What this thread's calibrations tell about each step while a test
+    /// holds them; `None` is nothing.
+    static CALIBRATION_STEP: std::cell::RefCell<Option<CalibrationHook>> =
+        const { std::cell::RefCell::new(None) };
+
+    /// How many Prepared the calibrations of this thread handed over.
+    static CALIBRATION_SENDS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Has the calibrations of this thread report each step to `hook`, until
+/// the guard is dropped (a test's fixture: a connection or a send that is
+/// slow).
+pub fn on_calibration_step(hook: impl FnMut(CalibrationStep) + 'static) -> impl Drop {
+    struct Set;
+    impl Drop for Set {
+        fn drop(&mut self) {
+            CALIBRATION_STEP.with(|slot| *slot.borrow_mut() = None);
+        }
+    }
+    CALIBRATION_STEP.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+    Set
+}
+
+/// How many Prepared the calibrations of this thread handed over.
+pub fn calibration_sends() -> u32 {
+    CALIBRATION_SENDS.with(std::cell::Cell::get)
+}
+
+fn calibration_step(step: CalibrationStep) {
+    if step == CalibrationStep::Sent {
+        CALIBRATION_SENDS.with(|sends| sends.set(sends.get() + 1));
+    }
+    CALIBRATION_STEP.with(|slot| {
+        if let Some(hook) = slot.borrow_mut().as_mut() {
+            hook(step);
+        }
+    });
+}
+
+/// What the calibration says when its window ends around its connection
+/// and its send (review 23): nothing is started or handed over late.
+const WINDOW_ENDED_CONNECTING: &str =
+    "the window ended before the connection was made: the Prepared was not sent";
+const WINDOW_ENDED_BEHIND_CONNECTION: &str =
+    "the window ended behind the connection: the Prepared was not sent";
+const WINDOW_ENDED_BEFORE_SEND: &str =
+    "the window ended before the Prepared was sent: it was not handed over";
+const WINDOW_ENDED_SENDING: &str =
+    "the window ended while the Prepared was being sent: it was not handed over";
 
 /// A step of the calibration that failed before its evidence could be
 /// looked for. The error's text is redacted.
@@ -1298,37 +1365,79 @@ async fn collect_calibration(registry: &RegistryProc, window: Window) -> Calibra
         *slot = u8::from_str_radix(&registry.fp_hex[index * 2..index * 2 + 2], 16)
             .expect("the registry's pin is hex");
     }
-    let client = match ak_session::pairing::RegistryClient::connect(
-        registry.addr,
-        registry_id,
-        &key,
-        "calibration",
+    // One absolute deadline for it all (review 23): the connection, the
+    // subscription, the send, the answer, the seal, the read and the
+    // verdict each take what is left of the window, and the clock is read
+    // again whenever an asynchronous step has come back.
+    let connected = tokio::time::timeout(
+        window.left(),
+        ak_session::pairing::RegistryClient::connect(
+            registry.addr,
+            registry_id,
+            &key,
+            "calibration",
+        ),
     )
-    .await
-    {
-        Ok(client) => client,
-        Err(error) => {
+    .await;
+    let client = match connected {
+        Ok(Ok(client)) => client,
+        Ok(Err(error)) => {
             // No panic here: this is the calibration's own thread, which
             // holds no process. The verdict and the report come from the
             // thread that holds the chain.
             calibration.stage = Some(Stage::Reach(redact(&error.to_string())));
             return calibration;
         }
+        Err(_) => {
+            calibration.stage = Some(Stage::Reach(WINDOW_ENDED_CONNECTING.to_string()));
+            return calibration;
+        }
     };
+    calibration_step(CalibrationStep::Connected);
+    // Back — but inside the window? A connection that came back after the
+    // deadline starts nothing.
+    if window.left().is_zero() {
+        calibration.stage = Some(Stage::Reach(WINDOW_ENDED_BEHIND_CONNECTION.to_string()));
+        return calibration;
+    }
     let mut plane = client.subscribe_plane();
-    if let Err(stage) = send_calibration_prepared(&client).await {
+    calibration_step(CalibrationStep::AboutToSend);
+    if window.left().is_zero() {
+        calibration.stage = Some(Stage::Reach(WINDOW_ENDED_BEFORE_SEND.to_string()));
+        return calibration;
+    }
+    let sent = match tokio::time::timeout(window.left(), send_calibration_prepared(&client)).await {
+        Ok(Ok(())) => {
+            calibration_step(CalibrationStep::Sent);
+            Ok(())
+        }
+        Ok(Err(stage)) => Err(stage),
+        // Not ended inside the window: dropped, and so not handed over later.
+        Err(_) => Err(Stage::Reach(WINDOW_ENDED_SENDING.to_string())),
+    };
+    if let Err(stage) = sent {
         calibration.stage = Some(stage);
         return calibration;
     }
-    // The answer, inside what is left of the window.
-    calibration.taken = tokio::time::timeout(window.left(), plane.recv())
-        .await
-        .ok()
-        .flatten()
-        .map(|value| Seen {
+    // The answer, inside what is left of the window. One that comes only
+    // behind the deadline is still recorded — with the moment it came, so
+    // the verdict says it is late — and is not looked away (review 23); the
+    // look behind the deadline is short and bounded.
+    calibration.taken = match tokio::time::timeout(window.left(), plane.recv()).await {
+        Ok(Some(value)) => Some(Seen {
             value,
             at: Instant::now(),
-        });
+        }),
+        Ok(None) => None,
+        Err(_) => tokio::time::timeout(Duration::from_millis(100), plane.recv())
+            .await
+            .ok()
+            .flatten()
+            .map(|value| Seen {
+                value,
+                at: Instant::now(),
+            }),
+    };
     // The calibration is done with its connection. Closed, the registry
     // logs the device's `disconnected` — behind the two DEBUG lines it
     // wrote for this request, on the same pipe: when that line is read,
@@ -1479,45 +1588,57 @@ fn the_calibration_is_red_without_any_of_its_four_parts() {
     let red = |missing: Vec<Missing>| Err(CalibrationFailure { missing });
     assert_eq!(verdict(&whole), Ok(()));
 
-    // Each piece on its own: named, and nothing else.
-    let mut cases: Vec<(&str, Calibration, Vec<Missing>)> = Vec::new();
+    // Each piece on its own: named, and nothing else. The first of two
+    // tables — built, and (review 23 found) once built and not run behind
+    // the second one's name.
+    let mut pieces: Vec<(&str, Calibration, Vec<Missing>)> = Vec::new();
     let mut broken = whole.clone();
     broken.decision = None;
-    cases.push((
+    pieces.push((
         "no decision line",
         broken,
         vec![Missing::NotSeen(Piece::DecisionLine)],
     ));
     let mut broken = whole.clone();
     broken.notice = None;
-    cases.push((
+    pieces.push((
         "no notice",
         broken,
         vec![Missing::NotSeen(Piece::NoticeLine)],
     ));
     let mut broken = whole.clone();
     broken.taken = None;
-    cases.push((
+    pieces.push((
         "the client took nothing",
         broken,
         vec![Missing::NotSeen(Piece::AnswerTaken)],
     ));
     let mut broken = whole.clone();
     broken.snapshot = None;
-    cases.push((
+    pieces.push((
         "the database was not read",
         broken,
         vec![Missing::Lookup("the database was not read".to_string())],
     ));
-    // The lines of another registry instance: none of this one's.
+    // The lines of another registry instance: none of this one's — the raw
+    // line through the reader says so before the case is built.
+    let other_instance = "v2 registry server listening on tls 127.0.0.1:9";
+    assert_eq!(
+        calibration_lines_in(
+            &[TimedLine::read_at(at(50), other_instance.to_string())],
+            &device,
+        ),
+        (false, false),
+        "another instance's line is no decision and no notice"
+    );
     let mut broken = whole.clone();
     broken.registry_err = Seen {
-        value: vec!["v2 registry server listening on tls 127.0.0.1:9".to_string()],
+        value: vec![other_instance.to_string()],
         at: at(50),
     };
     broken.decision = None;
     broken.notice = None;
-    cases.push((
+    pieces.push((
         "another instance's log",
         broken,
         vec![
@@ -1525,20 +1646,24 @@ fn the_calibration_is_red_without_any_of_its_four_parts() {
             Missing::NotSeen(Piece::NoticeLine),
         ],
     ));
-    // A notice to another device, and a dropped notice: not enqueued to the calibration device.
+    // A notice to another device, and a dropped notice: not enqueued to the
+    // calibration device — the raw line through the reader says so.
+    let to_another = format!(
+        "pairing {prefix} notice 1 to the requester 22222222: prepared answered \
+         unavailable: no transaction on record; enqueued (connection 1)"
+    );
+    assert_eq!(
+        calibration_lines_in(&[TimedLine::read_at(at(120), to_another.clone())], &device),
+        (false, false),
+        "a notice to another device is no notice line"
+    );
     let mut broken = whole.clone();
     broken.notice = None;
     broken.registry_err = Seen {
-        value: vec![
-            decision_line.clone(),
-            format!(
-                "pairing {prefix} notice 1 to the requester 22222222: prepared answered \
-                 unavailable: no transaction on record; enqueued (connection 1)"
-            ),
-        ],
+        value: vec![decision_line.clone(), to_another],
         at: at(120),
     };
-    cases.push((
+    pieces.push((
         "a notice to another device",
         broken,
         vec![Missing::NotSeen(Piece::NoticeLine)],
@@ -1571,7 +1696,7 @@ fn the_calibration_is_red_without_any_of_its_four_parts() {
         },
         at: at(100),
     });
-    cases.push((
+    pieces.push((
         "the client took another pairing's answer",
         broken,
         vec![Missing::AnotherAnswer],
@@ -1600,7 +1725,7 @@ fn the_calibration_is_red_without_any_of_its_four_parts() {
                 })
             }
         }
-        cases.push((name, broken, vec![Missing::Late(piece)]));
+        pieces.push((name, broken, vec![Missing::Late(piece)]));
     }
     // The four are in time, but the verdict is not.
     assert_eq!(
@@ -1617,7 +1742,7 @@ fn the_calibration_is_red_without_any_of_its_four_parts() {
             "pinned TLS dial failed".to_string()
         ))])
     );
-    // Each way a read is no normal zero-row lookup.
+    // The second table: each way a read is no normal zero-row lookup.
     let one_row = ZERO_ROWS.replacen(
         "\"matches\": 0, \"row\": null",
         "\"matches\": 1, \"row\": {\"state\": \"aborted\"}",
@@ -1627,7 +1752,7 @@ fn the_calibration_is_red_without_any_of_its_four_parts() {
     // 2026-11-29, the second supplementary plan): both have to be said.
     let no_count = ZERO_ROWS.replacen("\"matches\": 0, \"row\": null", "\"row\": null", 1);
     let no_row = ZERO_ROWS.replacen("\"matches\": 0, \"row\": null", "\"matches\": 0", 1);
-    let cases: Vec<(&str, &str, &str)> = vec![
+    let lookups: Vec<(&str, &str, &str)> = vec![
         ("the database could not be read", "{\"ok\": false, \"error_kind\": \"missing\"}", "`ok` is false"),
         ("the transactions table is not there", "{\"ok\": true, \"pairing_transactions\": {\"present\": false}}", "the transactions table is not there to look in"),
         ("no lookups", "{\"ok\": true, \"pairing_transactions\": {\"rows\": 0}}", "the snapshot has no lookups"),
@@ -1638,15 +1763,52 @@ fn the_calibration_is_red_without_any_of_its_four_parts() {
         ("the lookup does not say whether it prints a row", &no_row, "the lookup does not say whether it prints a row"),
         ("not one object", "not json", "the output is not one JSON object"),
     ];
-    for (name, text, why) in cases {
+    // Both tables run, each case by its own name, and each missing set is
+    // compared whole; the names run are compared too, so that a table
+    // cannot be built and left behind again (review 23).
+    let mut ran: Vec<&str> = Vec::new();
+    let mut wrong: Vec<String> = Vec::new();
+    for (name, broken, missing) in &pieces {
+        ran.push(name);
+        if verdict(broken) != red(missing.clone()) {
+            wrong.push(format!("the pieces, {name}: not the missing set expected"));
+        }
+    }
+    for (name, text, why) in &lookups {
+        ran.push(name);
         let mut broken = whole.clone();
         broken.snapshot = Some(read(text));
-        assert_eq!(
-            verdict(&broken),
-            red(vec![Missing::Lookup(why.to_string())]),
-            "{name}"
-        );
+        if verdict(&broken) != red(vec![Missing::Lookup(why.to_string())]) {
+            wrong.push(format!("the lookups, {name}: not the missing set expected"));
+        }
     }
+    assert_eq!(
+        ran,
+        [
+            "no decision line",
+            "no notice",
+            "the client took nothing",
+            "the database was not read",
+            "another instance's log",
+            "a notice to another device",
+            "the client took another pairing's answer",
+            "the decision line is late",
+            "the notice is late",
+            "the answer is late",
+            "the database read is late",
+            "the database could not be read",
+            "the transactions table is not there",
+            "no lookups",
+            "another alias",
+            "one row",
+            "two lookups",
+            "the lookup does not say how many rows",
+            "the lookup does not say whether it prints a row",
+            "not one object",
+        ],
+        "the cases run, by name and in order"
+    );
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
     // A read that could not run to an end: its failure says why, and what
     // was timed before it was given up.
     let mut broken = whole.clone();
@@ -1806,6 +1968,261 @@ async fn the_calibration_on_a_real_registry_passes_inside_one_window() {
         read.stages.describe()
     );
     eprintln!("t03 calibration: {}", read.stages.describe());
+}
+
+/// A stand-in for the snapshot script: `body` is Python, written to a file
+/// of its own in `dir`.
+fn stand_in_snapshot(dir: &std::path::Path, body: &str) -> std::path::PathBuf {
+    let script = dir.join("stand-in-snapshot.py");
+    std::fs::write(&script, body).expect("write the stand-in script");
+    script
+}
+
+/// Whether the registry logged the calibration's decision (it answers a
+/// Prepared for a pairing that is in no database on one certain exit).
+fn registry_decided_the_calibration(registry: &RegistryProc) -> bool {
+    registry
+        .proc
+        .stdout
+        .lines_of(Stream::Stderr)
+        .iter()
+        .any(|line| line.text.contains("no transaction to prepare"))
+}
+
+/// Plan of 2026-11-30 (after review 23), section F.1: the connection, the
+/// send, the answer, the seal, the read and the verdict all live on one
+/// absolute deadline. A connection that comes back only after the window
+/// starts nothing: no Prepared is handed over, the registry decides
+/// nothing, the read does not run, and the verdict names that step alone.
+/// The connection is real; the clock is held so that it is back, as far as
+/// the calibration can see, a second past the deadline.
+#[tokio::test]
+async fn a_connection_that_comes_back_after_the_window_sends_nothing() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let server_dir = tmp.path().join("server");
+    std::fs::create_dir_all(&server_dir).expect("server dir");
+    let registry = RegistryProc::spawn(
+        "late-connection",
+        &server_dir,
+        &tmp.path().join("registry.db"),
+    );
+    let base = Instant::now();
+    let late = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&late);
+    let held = common::report::hold_clock(move || {
+        if flag.load(Ordering::SeqCst) {
+            base + CALIBRATION_WINDOW + Duration::from_secs(1)
+        } else {
+            base
+        }
+    });
+    let set_late = Arc::clone(&late);
+    let hook = on_calibration_step(move |step| {
+        if step == CalibrationStep::Connected {
+            set_late.store(true, Ordering::SeqCst);
+        }
+    });
+    let window = Window::open(CALIBRATION_WINDOW);
+    let before = counts();
+    let calibration = collect_calibration(&registry, window).await;
+    let own = cost(before, counts());
+    // The clock is released before anything real is waited for.
+    drop(hook);
+    drop(held);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let step = Stage::Reach(WINDOW_ENDED_BEHIND_CONNECTION.to_string());
+    let mut wrong: Vec<String> = Vec::new();
+    if calibration.stage.as_ref() != Some(&step) {
+        wrong.push("the calibration does not end on the late connection".to_string());
+    }
+    let sends = calibration_sends();
+    if sends != 0 {
+        wrong.push(format!("the calibration handed over {sends} Prepared"));
+    }
+    if registry_decided_the_calibration(&registry) {
+        wrong.push("the registry decided the calibration's Prepared".to_string());
+    }
+    if calibration.snapshot.is_some() || own != (0, 0, 0) {
+        wrong.push(format!(
+            "something was read: a snapshot is {}, the counts are {own:?}",
+            if calibration.snapshot.is_some() {
+                "there"
+            } else {
+                "not there"
+            }
+        ));
+    }
+    if calibration_verdict(&calibration, Instant::now())
+        != Err(CalibrationFailure {
+            missing: vec![Missing::Stage(step.clone())],
+        })
+    {
+        wrong.push("the verdict does not name that step alone".to_string());
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+}
+
+/// Plan of 2026-11-30 (after review 23), section F.1: the deadline is
+/// looked at again when the asynchronous steps have returned and right
+/// before the Prepared is really sent. A send that cannot start inside the
+/// window is not sent: the registry decides nothing, and the verdict names
+/// that step alone. A real registry, a real connection, a short window and
+/// a hook that waits past it between the subscription and the send.
+#[tokio::test]
+async fn a_prepared_that_cannot_start_inside_the_window_is_not_sent() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let server_dir = tmp.path().join("server");
+    std::fs::create_dir_all(&server_dir).expect("server dir");
+    let registry = RegistryProc::spawn("late-send", &server_dir, &tmp.path().join("registry.db"));
+    let _hook = on_calibration_step(|step| {
+        if step == CalibrationStep::AboutToSend {
+            std::thread::sleep(Duration::from_millis(2_500));
+        }
+    });
+    let window = Window::open(Duration::from_secs(2));
+    let before = counts();
+    let calibration = collect_calibration(&registry, window).await;
+    let own = cost(before, counts());
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let step = Stage::Reach(WINDOW_ENDED_BEFORE_SEND.to_string());
+    let mut wrong: Vec<String> = Vec::new();
+    if calibration.stage.as_ref() != Some(&step) {
+        wrong.push("the calibration does not end on the late send".to_string());
+    }
+    let sends = calibration_sends();
+    if sends != 0 {
+        wrong.push(format!("the calibration handed over {sends} Prepared"));
+    }
+    if registry_decided_the_calibration(&registry) {
+        wrong.push("the registry decided the calibration's Prepared".to_string());
+    }
+    if calibration.snapshot.is_some() || own != (0, 0, 0) {
+        wrong.push("something was read".to_string());
+    }
+    if calibration_verdict(&calibration, Instant::now())
+        != Err(CalibrationFailure {
+            missing: vec![Missing::Stage(step.clone())],
+        })
+    {
+        wrong.push("the verdict does not name that step alone".to_string());
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+}
+
+/// Plan of 2026-11-30 (after review 23), section F.1: the control with
+/// DEBUG off is red on its own when its connection fails — a real one, to
+/// the right address with the wrong pin. The dependency comes first: the
+/// step that failed, and only it — not the two DEBUG lines; then the
+/// counts that apply: nothing was read.
+#[tokio::test]
+async fn the_debug_off_control_is_red_itself_when_its_connection_fails() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let server_dir = tmp.path().join("server");
+    std::fs::create_dir_all(&server_dir).expect("server dir");
+    let mut registry = RegistryProc::spawn_with_log(
+        "wrong-pin",
+        &server_dir,
+        &tmp.path().join("registry.db"),
+        "info",
+    );
+    registry.fp_hex = registry
+        .fp_hex
+        .chars()
+        .map(|digit| if digit == '0' { '1' } else { '0' })
+        .collect();
+    let window = Window::open(CALIBRATION_WINDOW);
+    let before = counts();
+    let calibration = collect_calibration(&registry, window).await;
+    let own = cost(before, counts());
+
+    let mut wrong: Vec<String> = Vec::new();
+    let Some(Stage::Reach(why)) = calibration.stage.as_ref() else {
+        panic!(
+            "the control does not end on its connection:\n{}",
+            calibration.describe()
+        );
+    };
+    let _ = why;
+    if calibration_verdict(&calibration, Instant::now())
+        != Err(CalibrationFailure {
+            missing: vec![Missing::Stage(calibration.stage.clone().expect("the step"))],
+        })
+    {
+        wrong.push("the verdict does not name the failed connection alone".to_string());
+    }
+    if calibration.snapshot.is_some() || own != (0, 0, 0) {
+        wrong.push("something was read".to_string());
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+}
+
+/// Plan of 2026-11-30 (after review 23), section F.1: the control with
+/// DEBUG off is red on its own when its read of the database is no normal
+/// zero-row lookup — here the database says it cannot be read. Besides the
+/// two DEBUG lines the control is about, the verdict names the read, and
+/// nothing else; then the counts that apply: the one read.
+#[tokio::test]
+async fn the_debug_off_control_is_red_itself_when_the_database_cannot_be_read() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let server_dir = tmp.path().join("server");
+    std::fs::create_dir_all(&server_dir).expect("server dir");
+    let registry = RegistryProc::spawn_with_log(
+        "quiet-unreadable",
+        &server_dir,
+        &tmp.path().join("registry.db"),
+        "info",
+    );
+    let script = stand_in_snapshot(
+        tmp.path(),
+        "import sys\nsys.stdout.buffer.write(b'{\"ok\": false, \"error_kind\": \"missing\"}')\n",
+    );
+    let _held = common::report::hold_snapshot_script(script);
+    let window = Window::open(CALIBRATION_WINDOW);
+    let before = counts();
+    let calibration = collect_calibration(&registry, window).await;
+    let own = cost(before, counts());
+
+    let mut wrong: Vec<String> = Vec::new();
+    if calibration.stage.is_some() {
+        wrong.push("a step failed before the read".to_string());
+    }
+    // What the read said of itself is the reason the verdict gives.
+    let why = match &calibration.snapshot.as_ref().expect("the read").value {
+        Err(failure) => failure.report(),
+        Ok(_) => panic!(
+            "the stand-in's answer is no failure:\n{}",
+            calibration.describe()
+        ),
+    };
+    let verdict = calibration_verdict(&calibration, Instant::now());
+    // With DEBUG off the two DEBUG lines are missing anyway; the control is
+    // red here for the read as well, and for nothing else.
+    if verdict
+        != (Err(CalibrationFailure {
+            missing: vec![
+                Missing::NotSeen(Piece::DecisionLine),
+                Missing::NotSeen(Piece::NoticeLine),
+                Missing::Lookup(why),
+            ],
+        }))
+    {
+        wrong.push(format!(
+            "the verdict does not name the read: {}",
+            verdict
+                .err()
+                .map(|failure| failure.to_string())
+                .unwrap_or_default()
+        ));
+    }
+    if own != (0, 0, 1) {
+        wrong.push(format!(
+            "the counts are {own:?}, not one read and nothing else"
+        ));
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
 }
 
 /// Plan of 2026-11-28 (round 23, section F): a Prepared that cannot be

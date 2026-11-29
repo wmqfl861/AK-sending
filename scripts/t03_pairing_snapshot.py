@@ -39,7 +39,9 @@ changed.
 The `file:` URI it is opened with is built here for a plain local path -- on
 Windows a drive's absolute path or one without a drive, elsewhere any path
 that does not begin with two slashes -- percent-encoded once with
-`urllib.parse` alone. A path of another shape (a UNC share, an extended
+`urllib.parse` alone. On Windows the drive letter is the one the standard
+library of the running Python writes: in upper case before 3.14, as given
+from 3.14 on. A path of another shape (a UNC share, an extended
 `\\\\?\\` path, ...) is converted by the standard library's `pathname2url`,
 which is imported for that path alone. `urllib.request` brings in
 `http.client` and `ssl` and was most of what the interpreter loaded at
@@ -112,6 +114,15 @@ def _standard_uri(path) -> str:
     return "file:" + urllib.request.pathname2url(path) + "?mode=ro"
 
 
+def _drive_letter(drive: str) -> str:
+    """A drive letter as `pathname2url` of THIS interpreter writes it.
+
+    Python 3.11 to 3.13 put it in upper case; 3.14 keeps it as the path had
+    it (https://docs.python.org/3.14/library/urllib.request.html#urllib.request.pathname2url).
+    """
+    return drive if sys.version_info >= (3, 14) else drive.upper()
+
+
 def _read_only_uri(path: str) -> str:
     """`file:` URI that opens an existing database without creating it.
 
@@ -121,12 +132,13 @@ def _read_only_uri(path: str) -> str:
 
     A plain local path is encoded here with `urllib.parse` alone, to the URI
     the standard library makes of it. On Windows that is a drive's absolute
-    path (`C:\\dir\\db`, either separator, the drive in upper case) or a path
-    without a drive. Anywhere else it is every path that does not begin with
-    two slashes. A path of another shape -- a UNC share, an extended `\\\\?\\`
-    path, one relative to the current directory of its drive (`C:dir`), one
-    with a second colon, not a `str` -- is left to the standard library's
-    conversion, imported for it alone.
+    path (`C:\\dir\\db`, either separator, the drive letter as the running
+    Python's `pathname2url` writes it: in upper case before 3.14, as given
+    from 3.14 on) or a path without a drive. Anywhere else it is every path
+    that does not begin with two slashes. A path of another shape -- a UNC
+    share, an extended `\\\\?\\` path, one relative to the current directory
+    of its drive (`C:dir`), one with a second colon, not a `str` -- is left
+    to the standard library's conversion, imported for it alone.
     """
     if not isinstance(path, str):
         return _standard_uri(path)
@@ -135,8 +147,8 @@ def _read_only_uri(path: str) -> str:
         drive, tail = plain[:1], plain[2:]
         if drive.isascii() and drive.isalpha() and plain[1:2] == ":" and tail[:1] == "/":
             if ":" in tail:
-                return _standard_uri(path)  # a second colon names a stream: refused there
-            return "file:///" + drive.upper() + ":" + quote_from_bytes(tail.encode("utf-8"), "/") + "?mode=ro"
+                return _standard_uri(path)  # a second colon names a stream: left to the standard library
+            return "file:///" + _drive_letter(drive) + ":" + quote_from_bytes(tail.encode("utf-8"), "/") + "?mode=ro"
         if ":" in plain or plain.startswith("//"):
             return _standard_uri(path)
         encoding, errors = "utf-8", "strict"  # what `urllib.parse.quote` encodes a `str` with

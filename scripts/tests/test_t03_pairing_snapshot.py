@@ -584,21 +584,33 @@ class SnapshotTests(unittest.TestCase):
         self.assertTrue(out["ok"], out)
         self._assert_the_fixture(out)
 
+    @staticmethod
+    def _drive_spellings(path):
+        """The database's path as it is and -- on Windows, where a drive is the same drive
+        in either case -- once more with its drive letter in lower case."""
+        if os.name == "nt" and path.drive[1:] == ":" and path.drive[0].isupper():
+            return [path, Path(path.drive.lower() + str(path)[len(path.drive):])]
+        return [path]
+
     def test_a_full_snapshot_in_a_new_interpreter_imports_no_urllib_request(self):
         """A full snapshot of a real temporary database at a plain path, run by a NEW `-I`
         interpreter, imports no `urllib.request`. With `http.client` and `ssl` behind it,
         that import was most of what the interpreter loaded before its first read.
         `-X importtime` has the interpreter list on stderr every module it imports;
         the LIST is checked, never a duration: no number of milliseconds holds across
-        machines. Red while the script imports `urllib.request` for a plain path."""
+        machines. Red while the script imports `urllib.request` for a plain path.
+        The database is given under both spellings of its drive letter, upper and lower
+        case: each is a plain path, and each snapshot is of this database."""
         self._create()
-        code, stdout, stderr = self._new_interpreter("-X", "importtime", str(script), str(self.db))
-        self._assert_a_normal_snapshot(code, stdout)
-        # One line per import, `import time:  self [us] |  cumulative [us] |  name`, a nested name indented.
-        names = [name.decode("ascii", "replace").strip()
-                 for name in re.findall(rb"^import time:\s+\d+\s+\|\s+\d+\s+\|\s*(\S[^\r\n]*)", stderr, re.M)]
-        self.assertIn("sqlite3", names, stderr)  # this run's own list
-        self.assertNotIn("urllib.request", names, "urllib.request was imported for a plain path")
+        for db in self._drive_spellings(self.db):
+            with self.subTest(drive=db.drive):
+                code, stdout, stderr = self._new_interpreter("-X", "importtime", str(script), str(db))
+                self._assert_a_normal_snapshot(code, stdout)
+                # One line per import, `import time:  self [us] |  cumulative [us] |  name`, a nested name indented.
+                names = [name.decode("ascii", "replace").strip()
+                         for name in re.findall(rb"^import time:\s+\d+\s+\|\s+\d+\s+\|\s*(\S[^\r\n]*)", stderr, re.M)]
+                self.assertIn("sqlite3", names, stderr)  # this run's own list
+                self.assertNotIn("urllib.request", names, "urllib.request was imported for a plain path")
 
     # Run in a child: the script as `__main__` (what `python -I script db` does), its stdout
     # kept aside, then what the interpreter holds in `sys.modules` once it has run.
@@ -623,18 +635,21 @@ class SnapshotTests(unittest.TestCase):
         """The same full snapshot in a NEW `-I` interpreter, read from the interpreter
         itself: `urllib.request` is not in its `sys.modules` once the script has run.
         A second witness to the import list, for the plain path of a real database.
-        Red while the script imports `urllib.request` for a plain path."""
+        Red while the script imports `urllib.request` for a plain path.
+        The database is given under both spellings of its drive letter, upper and lower case."""
         self._create()
-        code, stdout, stderr = self._new_interpreter("-c", self.MODULES_PROBE, str(script), str(self.db))
-        self.assertEqual(stderr, b"")
-        lines = stdout.decode("utf-8").splitlines()
-        self.assertEqual(len(lines), 2, stdout)  # the snapshot, then the probe's own line
-        self._assert_a_normal_snapshot(code, lines[0].encode("utf-8"))
-        self.assertTrue(lines[1].startswith("MODULES_PROBE "), lines[1])
-        report = json.loads(lines[1][len("MODULES_PROBE "):])
-        self.assertEqual(report["code"], 0)
-        self.assertFalse(report["loaded_before"], "the probe itself loaded urllib.request: it would prove nothing")
-        self.assertFalse(report["loaded_after"], "urllib.request was in sys.modules after a snapshot of a plain path")
+        for db in self._drive_spellings(self.db):
+            with self.subTest(drive=db.drive):
+                code, stdout, stderr = self._new_interpreter("-c", self.MODULES_PROBE, str(script), str(db))
+                self.assertEqual(stderr, b"")
+                lines = stdout.decode("utf-8").splitlines()
+                self.assertEqual(len(lines), 2, stdout)  # the snapshot, then the probe's own line
+                self._assert_a_normal_snapshot(code, lines[0].encode("utf-8"))
+                self.assertTrue(lines[1].startswith("MODULES_PROBE "), lines[1])
+                report = json.loads(lines[1][len("MODULES_PROBE "):])
+                self.assertEqual(report["code"], 0)
+                self.assertFalse(report["loaded_before"], "the probe itself loaded urllib.request: it would prove nothing")
+                self.assertFalse(report["loaded_after"], "urllib.request was in sys.modules after a snapshot of a plain path")
 
     # Paths of the plain shape (the Windows ones are ordinary relative names elsewhere):
     # what the script encodes itself, without `urllib.request`.
@@ -647,20 +662,32 @@ class SnapshotTests(unittest.TestCase):
         "\udcffx", "a\ud800 b.db",  # lone surrogates: refused on Windows, encoded on POSIX, as before
     ]
 
+    @staticmethod
+    def _drive_by_the_rule_of_this_interpreter(letter):
+        """A drive letter as `pathname2url` of THIS interpreter writes it: Python 3.11 to
+        3.13 put it in upper case, 3.14 keeps it as it was given."""
+        return letter.upper() if sys.version_info < (3, 14) else letter
+
     def test_a_plain_path_is_encoded_once_by_urllib_parse_alone(self):
         """A plain local path -- on Windows a drive's absolute path or one without a
         drive, elsewhere every path that does not begin with two slashes -- is encoded
         here, ONCE, with `urllib.parse` alone. For each of these the URI is the standard
         library's, and `urllib.request` is not imported to build it: its import is made
         to fail for the duration. A literal `%` is `%25`, so a name holding `%20` is
-        `%2520`: encoded twice, a space would be `%2520` and the file would not be found."""
+        `%2520`: encoded twice, a space would be `%2520` and the file would not be found.
+        On Windows the drive letter follows the rule of the interpreter's own standard
+        library: a path given with a lower-case drive has the URI that interpreter's
+        `pathname2url` gives it, with an upper-case letter before Python 3.14 and with the
+        letter as given from 3.14 on. Red while the letter is written one fixed way."""
         self.assertEqual(snapshot._read_only_uri("a b/100%/a%20b/#x/q?.db"), "file:a%20b/100%25/a%2520b/%23x/q%3F.db?mode=ro")
         self.assertEqual(snapshot._read_only_uri("缓存/x~y@z.db"), "file:%E7%BC%93%E5%AD%98/x~y%40z.db?mode=ro")
         self.assertEqual(snapshot._read_only_uri(""), "file:?mode=ro")
         if os.name == "nt":
-            # The drive in upper case, every `\\` a `/`, `///` before the drive and none without one.
+            # Every `\` a `/`, `///` before the drive and none without one; the drive letter
+            # as this interpreter's `pathname2url` writes it.
             self.assertEqual(snapshot._read_only_uri(r"c:\DIR\a b\100%\a%20b\#x\q?.db"),
-                             "file:///C:/DIR/a%20b/100%25/a%2520b/%23x/q%3F.db?mode=ro")
+                             "file:///" + self._drive_by_the_rule_of_this_interpreter("c")
+                             + ":/DIR/a%20b/100%25/a%2520b/%23x/q%3F.db?mode=ro")
             self.assertEqual(snapshot._read_only_uri(r"\dir\a b.db"), "file:/dir/a%20b.db?mode=ro")
         else:
             self.assertEqual(snapshot._read_only_uri("/tmp/a b/100%/a%20b/#x/q?.db"),
@@ -695,10 +722,17 @@ class SnapshotTests(unittest.TestCase):
         if os.name == "nt":
             self.assertEqual(snapshot._read_only_uri(r"\\server\share\dir\x.db"), "file://server/share/dir/x.db?mode=ro")
             self.assertEqual(snapshot._read_only_uri(r"\\?\C:\dir\x.db"), "file:///C:/dir/x.db?mode=ro")
-            # Relative to the current directory of the drive: left relative, as it was given.
-            self.assertEqual(snapshot._read_only_uri("c:dir\\x.db"), "file:///C:dir/x.db?mode=ro")
-            # A second colon names a stream: refused, as before, naming the path as it was converted.
-            self.assertEqual(outcome(snapshot._read_only_uri, r"C:\dir\x.db:stream"), (OSError, "Bad path: C:/dir/x.db:stream"))
+            # Relative to the current directory of the drive: left relative, as it was given,
+            # the drive letter too, by the rule of this interpreter's standard library.
+            self.assertEqual(snapshot._read_only_uri("c:dir\\x.db"),
+                             "file:///" + self._drive_by_the_rule_of_this_interpreter("c") + ":dir/x.db?mode=ro")
+            # A second colon names a stream. The answer is the standard library's own (the loop
+            # above): before Python 3.14 a refusal, naming the path as it was converted; from
+            # 3.14 on a URI, for it no longer refuses one.
+            stream = outcome(standard_uri, r"C:\dir\x.db:stream")
+            self.assertEqual(outcome(snapshot._read_only_uri, r"C:\dir\x.db:stream"), stream)
+            if sys.version_info < (3, 14):
+                self.assertEqual(stream, (OSError, "Bad path: C:/dir/x.db:stream"))
             other = r"\\server\share\dir\x.db"
         else:
             # Two leading slashes name a host: one more pair keeps SQLite from reading them as one.
@@ -786,6 +820,150 @@ class SnapshotTests(unittest.TestCase):
                     self.assertEqual(outcome(snapshot._read_only_uri, path), outcome(standard_uri, path))
         finally:
             os.chdir(former)
+
+    # The two rules a Python has had for a drive letter. Both are driven here on whatever
+    # interpreter runs the tests: the script reads the version when it builds a URI.
+    DRIVE_RULES = (
+        ("Python 3.11 to 3.13: upper case", (3, 12, 10, "final", 0), True),
+        ("Python 3.14: as given", (3, 14, 0, "final", 0), False),
+    )
+    # A drive's absolute path: either separator, the drive in either case, a tail of what the
+    # encoding deals with, a tail the standard library refuses, and no tail at all.
+    DRIVE_PATHS = [
+        r"C:\dir\registry.db", "C:/dir/registry.db", r"c:\DIR\Registry.DB", "c:/dir/registry.db", "Z:/q", "z:\\",
+        r"d:\a b\100%\x#y?\z\db.sqlite", r"e:\temp dir\100% done\hash#dir\缓存\a%20b\q?.db",
+        "F:/é ü ☃.db", "g:/\U0001F600.db", "H:/x~y", "i:/x@y", "J:/x+y=z&w", "K:/x[y]", "L:/\udcffx",
+        "M:\\", "n:/", "O:\\dir\\", "p:/dir/",
+    ]
+
+    @staticmethod
+    def _uri_under_a_drive_rule(path, upper_cases):
+        """The standard library's URI for a drive's absolute path, its drive letter by a rule.
+
+        Every Python the script supports converts a path whose drive letter is in UPPER case
+        alike, so the conversion of THIS interpreter is taken for that spelling. A rule
+        changes the one byte of the drive letter and nothing else -- the rest of the path,
+        the encoding and `?mode=ro` are shared -- so under the rule that keeps the case the
+        letter is put back as the path had it. What the standard library refuses is refused
+        under either rule: its refusal is given as it is.
+        """
+        given = path[:1]
+        reference = outcome(standard_uri, given.upper() + path[1:])
+        head = "file:///"
+        if not upper_cases and isinstance(reference, str):
+            reference = head + given + reference[len(head) + 1:]
+        return reference
+
+    @unittest.skipUnless(os.name == "nt", "a drive letter is a Windows shape")
+    def test_the_drive_letter_is_written_by_the_rule_of_this_interpreter_s_standard_library(self):
+        """The drive letter of a plain path is the one `pathname2url` of THIS interpreter
+        writes: before Python 3.14 the letter in upper case, from 3.14 on the letter as the
+        path had it. Under the interpreter's own rule the URI is the standard library's for
+        each path of DRIVE_PATHS. Then the two rules are driven on this machine -- one path
+        with a lower-case drive is `file:///C:/...` under the first and `file:///c:/...`
+        under the second -- and under either every URI is the standard library's with the
+        one drive byte as the rule writes it; nothing else differs between the rules. The
+        paths stay plain under a rule: `urllib.request` is not imported for them. Red while
+        the letter is written one fixed way, whichever Python the script runs on."""
+        for path in self.DRIVE_PATHS:
+            with self.subTest(rule="this interpreter's own", path=ascii(path)):
+                expected = outcome(standard_uri, path)
+                with unittest.mock.patch.dict(sys.modules, {"urllib.request": None}):  # its import fails
+                    self.assertEqual(outcome(snapshot._read_only_uri, path), expected)
+        # Driven: the script is told it runs on that Python.
+        with unittest.mock.patch.object(snapshot.sys, "version_info", (3, 12, 10, "final", 0)):
+            self.assertEqual(snapshot._read_only_uri(r"c:\dir\x.db"), "file:///C:/dir/x.db?mode=ro")
+        with unittest.mock.patch.object(snapshot.sys, "version_info", (3, 14, 0, "final", 0)):
+            self.assertEqual(snapshot._read_only_uri(r"c:\dir\x.db"), "file:///c:/dir/x.db?mode=ro")
+        for label, version, upper_cases in self.DRIVE_RULES:
+            for path in self.DRIVE_PATHS:
+                with self.subTest(rule=label, path=ascii(path)):
+                    expected = self._uri_under_a_drive_rule(path, upper_cases)
+                    with unittest.mock.patch.dict(sys.modules, {"urllib.request": None}), \
+                            unittest.mock.patch.object(snapshot.sys, "version_info", version):
+                        self.assertEqual(outcome(snapshot._read_only_uri, path), expected)
+
+    @unittest.skipUnless(os.name == "nt", "a drive letter is a Windows shape")
+    def test_an_upper_and_a_lower_case_drive_open_the_same_database_under_either_drive_rule(self):
+        """A temporary database under a name that holds a space, a literal `%`, a name
+        `%20`, a `#` and non-ASCII text has a number of relations of its own. Two decoys
+        lie under the names its URI would decode to if it were not encoded at all (`a b`)
+        and if it were encoded twice (`a%2520b`), with other numbers. The database is
+        addressed through its drive in upper case and in lower case, under each of the two
+        drive rules: each of the four URIs is the standard library's for its rule, ends in
+        `?mode=ro`, encodes each of those characters ONCE, and, opened by SQLite itself,
+        reads the target's own number, never a decoy's. Through the script's own read, under
+        this interpreter's rule, SQLite is given the standard library's URI for either
+        spelling. A database that is not there stays missing under either spelling and
+        either rule: `mode=ro` does not create it. Red when a rule is not followed, for a
+        second encoding, or for a decoy read in place of the database."""
+        drive, rest = str(self._tmp.name)[:1], str(self._tmp.name)[1:]
+        if not (drive.isascii() and drive.isalpha() and rest[:1] == ":"):
+            self.skipTest("the temporary directory is not on a drive")
+        upper, lower = drive.upper(), drive.lower()
+        tail = r"\a%20b\100% done\hash#dir\缓存\registry.db"
+        # Each character of the name ONCE in the URI: a space `%20`, a literal `%` `%25`, a
+        # name holding `%20` therefore `%2520`, a `#` `%23`, non-ASCII as UTF-8; the query last.
+        encoded = "/a%2520b/100%25%20done/hash%23dir/%E7%BC%93%E5%AD%98/registry.db?mode=ro"
+        head = "file:///"
+
+        def database_at(path, relations, mark):
+            """The fixture's database at `path`, with `relations` relations in all, its own number."""
+            self.db = Path(path)
+            self.db.parent.mkdir(parents=True, exist_ok=True)
+            self._create()
+            conn = sqlite3.connect(str(self.db))
+            conn.executemany("INSERT INTO pairing_relations VALUES (?)",
+                             [(bytes([mark, more >> 8, more & 255]) + b"\x00" * 13,) for more in range(relations - 1)])
+            conn.commit()
+            conn.close()
+
+        target = upper + rest + tail
+        database_at(target, 7, 0xD4)
+        database_at(upper + rest + r"\a b\100% done\hash#dir\缓存\registry.db", 70, 0xD5)
+        database_at(upper + rest + r"\a%2520b\100%25 done\hash%23dir\缓存\registry.db", 700, 0xD6)
+        for label, version, upper_cases in self.DRIVE_RULES:
+            for letter in (upper, lower):
+                with self.subTest(rule=label, drive=letter):
+                    path = letter + rest + tail
+                    expected = self._uri_under_a_drive_rule(path, upper_cases)
+                    with unittest.mock.patch.dict(sys.modules, {"urllib.request": None}), \
+                            unittest.mock.patch.object(snapshot.sys, "version_info", version):
+                        uri = snapshot._read_only_uri(path)
+                    self.assertEqual(uri, expected)
+                    self.assertEqual(uri[:len(head) + 1], head + (upper if upper_cases else letter))
+                    self.assertTrue(uri.endswith(encoded), uri)
+                    conn = sqlite3.connect(uri, uri=True)
+                    try:
+                        found = conn.execute("SELECT COUNT(*) FROM pairing_relations").fetchone()[0]
+                    finally:
+                        conn.close()
+                    self.assertEqual(found, 7, "another database was opened")
+        for letter in (upper, lower):
+            with self.subTest(read="the script's own", drive=letter):
+                path = letter + rest + tail
+                connect = unittest.mock.Mock(wraps=snapshot.sqlite3.connect)
+                with unittest.mock.patch.object(snapshot.sqlite3, "connect", connect):
+                    out = snapshot.read_snapshot(path, NOW)
+                self.assertTrue(out["ok"], out)
+                self.assertEqual(out["pairing_relations"], {"rows": 7})
+                self.assertEqual(out["invite_codes"]["rows"], 1)
+                self.assertEqual(connect.call_args.args[0], standard_uri(path))
+        nowhere = lower + rest + r"\nowhere\registry.db"
+        out = snapshot.read_snapshot(nowhere, NOW)
+        self.assertEqual((out["ok"], out["error_kind"]), (False, "missing"))
+        self.assertFalse(Path(nowhere).exists(), "mode=ro must not create the database")
+        for label, version, upper_cases in self.DRIVE_RULES:
+            with self.subTest(rule=label, missing="through the URI alone"):
+                with unittest.mock.patch.object(snapshot.sys, "version_info", version):
+                    uri = snapshot._read_only_uri(nowhere)
+                with self.assertRaises(sqlite3.OperationalError):
+                    conn = sqlite3.connect(uri, uri=True)
+                    try:
+                        conn.execute("SELECT COUNT(*) FROM sqlite_master")
+                    finally:
+                        conn.close()
+                self.assertFalse(Path(nowhere).exists(), "mode=ro must not create the database")
 
 
 class _Stderr:

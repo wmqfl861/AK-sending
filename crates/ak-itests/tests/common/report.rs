@@ -2151,12 +2151,29 @@ fn live_processes() -> Vec<LineLog> {
 /// each once, with the registry database of this thread: what a chain test
 /// panics with when one of its waits fails.
 pub fn live_report() -> String {
+    frozen_live().render()
+}
+
+/// Every process this test thread holds, frozen once, with more logs in the
+/// same copy: [`frozen_live`], then `extra` — a one-shot that ran on
+/// another thread, whose held processes are that thread's. The thread's own
+/// processes come first, whole; a log already among them (the same
+/// instance twice, or the bare stderr of a process listed) is left out by
+/// [`freeze`], and two processes that share only a name both stay.
+pub fn frozen_live_with(extra: &[(&str, &LineLog)]) -> Frozen {
     let live = live_processes();
-    let logs: Vec<(&str, &LineLog)> = live
+    let mut logs: Vec<(&str, &LineLog)> = live
         .iter()
         .map(|log| (log.name.as_deref().unwrap_or("process"), log))
         .collect();
-    freeze(&logs).render()
+    logs.extend_from_slice(extra);
+    freeze(&logs)
+}
+
+/// Every process this test thread holds, frozen once: for a test that
+/// decides on the copy and prints that same copy.
+pub fn frozen_live() -> Frozen {
+    frozen_live_with(&[])
 }
 
 /// The failure of a wait for a child's exit: the report of every process
@@ -2231,7 +2248,7 @@ pub fn run_python(args: &[&str]) -> std::io::Result<std::process::ExitStatus> {
 
 /// One read of the registry database: the snapshot script's output and
 /// when the read ran.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct TimedSnapshot {
     /// The script's output: one JSON object.
     pub text: String,
@@ -2242,7 +2259,7 @@ pub struct TimedSnapshot {
 /// Why the registry database could not be read. None of these says "no
 /// such row": a report prints the reason, and a lookup that needs the
 /// answer treats each as a failure of the lookup.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum SnapshotFailure {
     /// No database was given.
     NoDatabase,
@@ -2560,6 +2577,95 @@ fn without_member(text: &str, key: &str) -> String {
     }
 }
 
+/// The members of one JSON object, by structure: each name and its raw
+/// value. `None` when `text` is not one object and nothing else.
+pub fn json_members(text: &str) -> Option<Vec<(String, String)>> {
+    let mut at = 0;
+    skip_json_space(text, &mut at);
+    if text.as_bytes().get(at) != Some(&b'{') {
+        return None;
+    }
+    at += 1;
+    let mut members = Vec::new();
+    let mut state = 0;
+    loop {
+        skip_json_space(text, &mut at);
+        match (text.as_bytes().get(at), state) {
+            (Some(b'"'), 0 | 2) => {
+                let name = json_string(text, &mut at)?;
+                skip_json_space(text, &mut at);
+                if text.as_bytes().get(at) != Some(&b':') {
+                    return None;
+                }
+                at += 1;
+                skip_json_space(text, &mut at);
+                let from = at;
+                if !json_skip(text, &mut at) {
+                    return None;
+                }
+                members.push((name.to_string(), text[from..at].to_string()));
+                state = 1;
+            }
+            (Some(b','), 1) => {
+                at += 1;
+                state = 2;
+            }
+            (Some(b'}'), 0 | 1) => {
+                at += 1;
+                break;
+            }
+            _ => return None,
+        }
+    }
+    skip_json_space(text, &mut at);
+    (at == text.len()).then_some(members)
+}
+
+/// The elements of one JSON array, each raw. `None` when `text` is not
+/// one array and nothing else.
+pub fn json_elements(text: &str) -> Option<Vec<String>> {
+    let mut at = 0;
+    skip_json_space(text, &mut at);
+    if text.as_bytes().get(at) != Some(&b'[') {
+        return None;
+    }
+    at += 1;
+    let mut elements = Vec::new();
+    let mut state = 0;
+    loop {
+        skip_json_space(text, &mut at);
+        match (text.as_bytes().get(at), state) {
+            (Some(b']'), 0 | 1) => {
+                at += 1;
+                break;
+            }
+            (Some(_), 0 | 2) => {
+                let from = at;
+                if !json_skip(text, &mut at) {
+                    return None;
+                }
+                elements.push(text[from..at].to_string());
+                state = 1;
+            }
+            (Some(b','), 1) => {
+                at += 1;
+                state = 2;
+            }
+            _ => return None,
+        }
+    }
+    skip_json_space(text, &mut at);
+    (at == text.len()).then_some(elements)
+}
+
+/// A member of one JSON object by structure, raw.
+pub fn json_member_text(text: &str, key: &str) -> Option<String> {
+    json_members(text)?
+        .into_iter()
+        .find(|(name, _)| name == key)
+        .map(|(_, value)| value)
+}
+
 /// What every CLI child of a chain runs with (Q-N3, 2026-11-27): the
 /// endpoints' pairing trace on stderr (`AK_PAIR_DIAG` turns it on inside
 /// `ak-cli task`; `RUST_LOG` keeps everything else at warnings).
@@ -2567,6 +2673,33 @@ pub const PAIR_DIAG_ENV: &[(&str, &str)] = &[
     ("AK_PAIR_DIAG", "1"),
     ("RUST_LOG", "warn,ak_pair_diag=info"),
 ];
+
+/// Why a child could not be brought to a known end by [`Proc::stop_child`]:
+/// the error's kind and OS code. A report prints these, never the message,
+/// which can carry a path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StopFailure {
+    pub kind: std::io::ErrorKind,
+    pub code: Option<i32>,
+}
+
+impl StopFailure {
+    fn of(error: &std::io::Error) -> StopFailure {
+        StopFailure {
+            kind: error.kind(),
+            code: error.raw_os_error(),
+        }
+    }
+}
+
+impl std::fmt::Display for StopFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.code {
+            Some(code) => write!(f, "{:?} (os error {code})", self.kind),
+            None => write!(f, "{:?}", self.kind),
+        }
+    }
+}
 
 /// A resident CLI child with captured stdout/stderr and a WRITABLE stdin
 /// (the receive consent prompt reads real terminal input). A watcher
@@ -2735,6 +2868,38 @@ impl Proc {
         let mut child = self.child.lock().unwrap_or_else(|p| p.into_inner());
         let _ = child.kill();
         let _ = child.wait();
+    }
+
+    /// [`Self::stop_child`] on this process.
+    pub fn stop(&self) -> Result<(), StopFailure> {
+        Self::stop_child(&self.child)
+    }
+
+    /// Bring a child to a known end from whoever holds its handle, any
+    /// time, under the child's own lock: one that already exited is left
+    /// as it ended — the status a report shows is the one it came to by
+    /// itself — and one still running is killed and reaped. A kill that
+    /// fails is read again, for the child may have exited meanwhile; what
+    /// is still an error comes back as its class, for the caller to report
+    /// it and go on with the next child. Calling it again changes nothing.
+    pub fn stop_child(child: &Arc<Mutex<Child>>) -> Result<(), StopFailure> {
+        let mut child = child.lock().unwrap_or_else(|p| p.into_inner());
+        match child.try_wait() {
+            Ok(Some(_)) => return Ok(()),
+            Ok(None) => {}
+            Err(error) => return Err(StopFailure::of(&error)),
+        }
+        if let Err(error) = child.kill() {
+            return match child.try_wait() {
+                Ok(Some(_)) => Ok(()),
+                Ok(None) => Err(StopFailure::of(&error)),
+                Err(later) => Err(StopFailure::of(&later)),
+            };
+        }
+        child
+            .wait()
+            .map(|_| ())
+            .map_err(|error| StopFailure::of(&error))
     }
 }
 

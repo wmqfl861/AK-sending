@@ -32,11 +32,9 @@
 //! `ak-cli` binary built from this workspace.
 #![forbid(unsafe_code)]
 
-use std::io::Read;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use ak_engine::{AdmissionDecision, AdmissionRequest, ReceiveSpec};
@@ -49,126 +47,303 @@ mod common;
 // section F): both pipes and the exit status of every process, frozen
 // once for a report, and the registry database sampled next to it.
 use common::report::{
-    argv_summary, live_report, redact, registry_snapshot_about, Proc, RegistryProc, Stream,
+    counts, freeze, frozen_live, frozen_live_with, hold, json_elements, json_members, live_report,
+    redact, registry_snapshot_about_until, settle, Frozen, LineLog, Proc, RegistryProc,
+    SnapshotFailure, StopFailure, Stream, TimedLine, TimedSnapshot, Watched,
 };
-
-// ---- CLI binary location / build -------------------------------------------
-
-fn workspace_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(Path::parent)
-        .expect("crates/ak-itests has a workspace root two levels up")
-        .to_path_buf()
-}
-
-fn cargo_bin() -> PathBuf {
-    if let Some(cargo) = std::env::var_os("CARGO") {
-        return PathBuf::from(cargo);
-    }
-    let fallback = std::env::var_os("USERPROFILE")
-        .map(|home| {
-            PathBuf::from(home).join(".cargo").join(if cfg!(windows) {
-                "bin\\cargo.exe"
-            } else {
-                "bin/cargo"
-            })
-        })
-        .filter(|path| path.exists());
-    fallback.unwrap_or_else(|| PathBuf::from("cargo"))
-}
-
-/// Path of the `ak-cli` executable, building it once if needed.
-fn cli_exe() -> PathBuf {
-    static EXE: OnceLock<PathBuf> = OnceLock::new();
-    EXE.get_or_init(|| {
-        let root = workspace_root();
-        let target_dir = std::env::var_os("CARGO_TARGET_DIR")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| root.join("target"));
-        let exe = target_dir.join("debug").join(if cfg!(windows) {
-            "ak-cli.exe"
-        } else {
-            "ak-cli"
-        });
-        // Always ask cargo for a freshness check so a stale binary can
-        // never make these tests assert against old code.
-        let output = Command::new(cargo_bin())
-            .args(["build", "-p", "ak-cli"])
-            .current_dir(&root)
-            .output()
-            .unwrap_or_else(|err| panic!("cannot run cargo build -p ak-cli: {err}"));
-        assert!(
-            output.status.success(),
-            "cargo build -p ak-cli failed:\n{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        assert!(exe.exists(), "cargo build produced no {}", exe.display());
-        exe
-    })
-    .clone()
-}
 
 // ---- process plumbing -------------------------------------------------------
 
-/// Result of one one-shot CLI run.
+/// Result of one one-shot CLI run: how it ended, what its pipes gave by the
+/// time its end was seen, and its whole log. The log is what a failure
+/// freezes — on the thread that judges, next to that thread's chain, for a
+/// thread's held processes are its own and a one-shot that ran on another
+/// thread is not among them. Nothing is settled, frozen or read where it
+/// ran (plan of 2026-11-28, round 23, section F).
+#[derive(Clone)]
 struct RunOutcome {
+    /// A command was started.
+    started: bool,
     success: bool,
     stdout: String,
     stderr: String,
+    /// Both pipes and the exit status, as a report shows them.
+    log: LineLog,
+    /// (settles, freezes, snapshot script runs) that running it cost the
+    /// thread it ran on, after minus before.
+    own_counts: (u32, u32, u32),
 }
 
-/// Run `ak-cli <args>` to completion (killed and failed after `timeout`).
-fn run_cli(args: &[&str], timeout: Duration) -> RunOutcome {
-    let cli = cli_exe();
-    let mut child = Command::new(&cli)
-        .args(args)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap_or_else(|err| {
-            let owned: Vec<String> = args.iter().map(|text| text.to_string()).collect();
-            panic!("spawn ({}): {err}", argv_summary(&owned))
-        });
-    let stdout_handle = {
-        let pipe = child.stdout.take().expect("stdout piped");
-        std::thread::spawn(move || read_all(pipe))
-    };
-    let stderr_handle = {
-        let pipe = child.stderr.take().expect("stderr piped");
-        std::thread::spawn(move || read_all(pipe))
-    };
-    let deadline = Instant::now() + timeout;
-    let status = loop {
-        if let Some(status) = child.try_wait().expect("try wait on cli child") {
-            break Some(status);
+impl RunOutcome {
+    /// No command ran: the chain is over and starts nothing more.
+    fn not_started(tag: &str) -> RunOutcome {
+        RunOutcome {
+            started: false,
+            success: false,
+            stdout: String::new(),
+            stderr: String::new(),
+            log: LineLog::default().named(tag),
+            own_counts: (0, 0, 0),
         }
-        if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            break None;
+    }
+
+    fn name(&self) -> &str {
+        self.log.name.as_deref().unwrap_or("one-shot")
+    }
+
+    /// How it ended, for the first line of a failure.
+    fn class(&self) -> String {
+        if !self.started {
+            return "not started: its chain is over".to_string();
         }
-        std::thread::sleep(Duration::from_millis(50));
-    };
-    RunOutcome {
-        success: status.is_some_and(|status| status.success()),
-        stdout: stdout_handle.join().expect("stdout reader"),
-        stderr: stderr_handle.join().expect("stderr reader"),
+        match self.log.watched() {
+            Watched::Exited(status) => format!("it ended with {status}"),
+            Watched::Unwatched(_) => "its end is not known: nothing could watch it".to_string(),
+            Watched::Running => "it has not ended".to_string(),
+        }
+    }
+
+    /// What the pipes gave, to the last line: it can still be in a pipe
+    /// when the exit is first seen.
+    fn read_to_end(&mut self) {
+        settle(&[&self.log]);
+        self.stdout = self.log.snapshot().join("\n");
+        self.stderr = self
+            .log
+            .lines_of(Stream::Stderr)
+            .into_iter()
+            .map(|line| line.text)
+            .collect::<Vec<_>>()
+            .join("\n");
+    }
+
+    /// This command alone, as a report shows it.
+    fn report(&self) -> String {
+        freeze(&[(self.name(), &self.log)]).render()
+    }
+
+    /// This command next to this thread's processes and `others`, frozen
+    /// once: what its failure prints.
+    fn frozen_next_to(&self, others: &[(&str, &LineLog)]) -> Frozen {
+        let mut logs: Vec<(&str, &LineLog)> = vec![(self.name(), &self.log)];
+        logs.extend_from_slice(others);
+        frozen_live_with(&logs)
     }
 }
 
+/// Run `ak-cli <args>` to completion (killed and failed after `timeout`),
+/// as a process the reports of the running thread name while it lives;
+/// `tag` names it in them. Through a chain (`Some`) it is one of the
+/// chain's one-shots: it starts unless the chain is over, and it is on the
+/// chain's list until it is over.
+fn run_cli(tag: &str, args: &[&str], timeout: Duration, sends: Option<&Sends>) -> RunOutcome {
+    let owned: Vec<String> = args.iter().map(|text| text.to_string()).collect();
+    let before = counts();
+    let Some((mut run, registered)) = launch(sends, tag, &owned) else {
+        return RunOutcome::not_started(tag);
+    };
+    let deadline = Instant::now() + timeout;
+    while run.exit_status().is_none() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    if run.exit_status().is_none() {
+        run.kill();
+        // The watcher sees the kill; the report then says how it ended.
+        let until = Instant::now() + Duration::from_secs(1);
+        while run.exit_status().is_none() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+    let outcome = RunOutcome {
+        started: true,
+        success: run.exit_status().is_some_and(|status| status.success()),
+        stdout: run.stdout.snapshot().join("\n"),
+        stderr: run
+            .stdout
+            .lines_of(Stream::Stderr)
+            .into_iter()
+            .map(|line| line.text)
+            .collect::<Vec<_>>()
+            .join("\n"),
+        log: run.stdout.clone(),
+        own_counts: {
+            let after = counts();
+            (after.0 - before.0, after.1 - before.1, after.2 - before.2)
+        },
+    };
+    drop(registered);
+    outcome
+}
+
+/// One one-shot a chain has in flight: what stops it, and what a report
+/// reads of it.
+#[derive(Clone)]
+struct InFlight {
+    label: String,
+    child: Arc<Mutex<std::process::Child>>,
+    log: LineLog,
+}
+
+/// The one-shots of one chain and the moment the chain stops starting
+/// them, behind one lock: whether the chain is over and "start one and
+/// write it down" are decided together, so a send that arrives after the
+/// chain ended starts nothing (plan of 2026-11-28, round 23, section F).
+/// The list also notes, in order, what ended the chain — for the test of
+/// the guard, which reads it after the chain is gone.
+#[derive(Clone, Default)]
+struct Sends {
+    state: Arc<Mutex<SendsState>>,
+}
+
+#[derive(Default)]
+struct SendsState {
+    /// The chain is over: nothing more is started through it.
+    closed: bool,
+    running: Vec<InFlight>,
+    /// The logs of the one-shots that ended: a failure's report shows
+    /// every send the matrix started, also one that ended before the
+    /// verdict.
+    ended: Vec<(String, LineLog)>,
+    /// How many were started: what the test of the closed list reads.
+    started: u32,
+    /// How the chain ended, in order.
+    steps: Vec<&'static str>,
+    /// How many reports the thread that closed the list had frozen by
+    /// then: the diagnostics of a failure come before anything is stopped.
+    freezes_when_closed: Option<u32>,
+}
+
+impl Sends {
+    /// Start a one-shot of the chain, unless the chain is over: then
+    /// `None`, and nothing was started. The registration leaves with the
+    /// caller and takes the command off the list when it is over, however
+    /// that is.
+    fn launch(&self, tag: &str, args: &[String]) -> Option<(Proc, Registered<'_>)> {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if state.closed {
+            return None;
+        }
+        let run = Proc::spawn(tag, args);
+        state.started += 1;
+        state.running.push(InFlight {
+            label: tag.to_string(),
+            child: Arc::clone(&run.child),
+            log: run.stdout.clone(),
+        });
+        let registered = Registered {
+            sends: Some(self),
+            child: Arc::clone(&run.child),
+            label: tag.to_string(),
+            log: run.stdout.clone(),
+        };
+        Some((run, registered))
+    }
+
+    /// A one-shot is over: off the running by its own handle, its log kept
+    /// for the verdict.
+    fn finished(&self, child: &Arc<Mutex<std::process::Child>>, label: &str, log: LineLog) {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        state
+            .running
+            .retain(|flight| !Arc::ptr_eq(&flight.child, child));
+        state.ended.push((label.to_string(), log));
+    }
+
+    /// The chain is over: from here nothing starts, and what is in flight
+    /// is handed out to be stopped. The first step of the end is noted
+    /// with the freezes this thread made before it.
+    fn close(&self) -> Vec<InFlight> {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        state.closed = true;
+        state.steps.push("list closed");
+        state.freezes_when_closed = Some(counts().1);
+        std::mem::take(&mut state.running)
+    }
+
+    /// Note one step of how the chain ended.
+    fn step(&self, what: &'static str) {
+        self.state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .steps
+            .push(what);
+    }
+
+    /// How the chain ended, in order, and how many reports were frozen
+    /// before its list closed.
+    fn in_order(&self) -> (Vec<&'static str>, Option<u32>) {
+        let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        (state.steps.clone(), state.freezes_when_closed)
+    }
+
+    /// Every one-shot started through the list, running or ended: its
+    /// label and both its pipes with its exit status.
+    fn logs(&self) -> Vec<(String, LineLog)> {
+        let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        state
+            .running
+            .iter()
+            .map(|flight| (flight.label.clone(), flight.log.clone()))
+            .chain(state.ended.iter().cloned())
+            .collect()
+    }
+
+    /// The one started last, while it runs: for a test that holds its
+    /// handle.
+    fn last_running(&self) -> Option<InFlight> {
+        self.state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .running
+            .last()
+            .cloned()
+    }
+
+    fn started(&self) -> u32 {
+        self.state.lock().unwrap_or_else(|p| p.into_inner()).started
+    }
+}
+
+/// A started one-shot's place on its chain's list, for as long as it runs.
+struct Registered<'a> {
+    sends: Option<&'a Sends>,
+    child: Arc<Mutex<std::process::Child>>,
+    label: String,
+    log: LineLog,
+}
+
+impl Drop for Registered<'_> {
+    fn drop(&mut self) {
+        if let Some(sends) = self.sends {
+            sends.finished(&self.child, &self.label, self.log.clone());
+        }
+    }
+}
+
+/// Start a one-shot of a chain (`Some`), or one on its own (`None`).
+fn launch<'a>(
+    sends: Option<&'a Sends>,
+    tag: &'a str,
+    args: &'a [String],
+) -> Option<(Proc, Registered<'a>)> {
+    let Some(sends) = sends else {
+        let run = Proc::spawn(tag, args);
+        let registered = Registered {
+            sends: None,
+            child: Arc::clone(&run.child),
+            label: tag.to_string(),
+            log: run.stdout.clone(),
+        };
+        return Some((run, registered));
+    };
+    sends.launch(tag, args)
+}
 /// One CLI child of this file's chains, with the pairing trace on (the
 /// shared `Proc::spawn` does that for every child). It is registered for
 /// the reports of this thread from its first moment.
 fn spawn_proc(tag: &str, args: &[&str]) -> Proc {
     let owned: Vec<String> = args.iter().map(|text| text.to_string()).collect();
     Proc::spawn(tag, &owned)
-}
-
-fn read_all(mut pipe: impl Read) -> String {
-    let mut buf = Vec::new();
-    let _ = pipe.read_to_end(&mut buf);
-    String::from_utf8_lossy(&buf).into_owned()
 }
 
 /// Extract `"field":"value"` or `"field":number` from a JSON line (the
@@ -379,14 +554,16 @@ async fn cli_send_with_ready_relation_falls_back_to_legacy_receiver() {
     );
     assert!(
         sent.success,
-        "send failed:\nstdout:\n{}\nstderr:\n{}",
-        sent.stdout, sent.stderr
+        "send failed:\nstdout:\n{}\nstderr:\n{}\n{}",
+        redact(&sent.stdout),
+        redact(&sent.stderr),
+        sent.report()
     );
     // The fallback is explicit, never a silent path choice.
     assert!(
         sent.stdout.contains("legacy transfer protocol"),
         "the legacy retry must be observable:\n{}",
-        sent.stdout
+        redact(&sent.stdout)
     );
     // The daemon committed exactly the one real job (the probe never
     // became a transfer) and the payload is byte-identical.
@@ -409,13 +586,15 @@ async fn cli_send_with_ready_relation_falls_back_to_legacy_receiver() {
     daemon.kill();
 }
 
-/// Run the real `ak-cli send` subprocess against `addr`, pining `fp`.
+/// Run the real `ak-cli send` subprocess against `addr`, pining `fp`, and
+/// read it to its last line: these tests read what the send said.
 fn run_send(id_dir: &Path, src: &Path, addr: SocketAddr, fp: &Fingerprint) -> RunOutcome {
     let dir_text = id_dir.to_string_lossy().into_owned();
     let src_text = src.to_string_lossy().into_owned();
     let addr_text = addr.to_string();
     let fp_text = fp.to_hex();
-    run_cli(
+    let mut sent = run_cli(
+        "send",
         &[
             "send",
             &src_text,
@@ -429,7 +608,10 @@ fn run_send(id_dir: &Path, src: &Path, addr: SocketAddr, fp: &Fingerprint) -> Ru
             "30",
         ],
         Duration::from_secs(60),
-    )
+        None,
+    );
+    sent.read_to_end();
+    sent
 }
 
 // ---- passing tests: sender-side admission against real receivers ------------
@@ -462,14 +644,16 @@ async fn cli_send_with_ready_relation_runs_admission_and_completes() {
     let sent = run_send(&identity.id_dir, &src, receiver.addr, &receiver.fingerprint);
     assert!(
         sent.success,
-        "send failed:\nstdout:\n{}\nstderr:\n{}",
-        sent.stdout, sent.stderr
+        "send failed:\nstdout:\n{}\nstderr:\n{}\n{}",
+        redact(&sent.stdout),
+        redact(&sent.stderr),
+        sent.report()
     );
     // The send announced the relation-driven path before connecting.
     assert!(
         sent.stdout.contains("requesting scheduler admission"),
         "the relation lookup must be observable:\n{}",
-        sent.stdout
+        redact(&sent.stdout)
     );
 
     let report = tokio::time::timeout(Duration::from_secs(10), receiver.task)
@@ -532,7 +716,7 @@ async fn cli_send_admission_denied_reports_busy_without_silent_retry() {
             !sent.success,
             "{tag}: a denied admission must fail the send"
         );
-        let err_text = format!("{}\n{}", sent.stderr, sent.stdout);
+        let err_text = format!("{}\n{}", redact(&sent.stderr), redact(&sent.stdout));
         assert!(
             err_text.contains("BUSY"),
             "{tag}: the denial must read as BUSY:\n{err_text}"
@@ -582,117 +766,517 @@ struct CreatedCode {
     display: String,
 }
 
-fn parse_created_code(stdout: &str) -> CreatedCode {
-    let display = stdout
+fn parse_created_code(stdout: &str) -> Result<CreatedCode, String> {
+    stdout
         .lines()
         .find_map(|line| line.trim().strip_prefix("AKI1-"))
-        .map(|rest| format!("AKI1-{rest}"))
-        .unwrap_or_else(|| panic!("no AKI1- code line in:\n{}", redact(stdout)));
-    CreatedCode { display }
+        .map(|rest| CreatedCode {
+            display: format!("AKI1-{rest}"),
+        })
+        .ok_or_else(|| "its output names no AKI1- code line".to_string())
 }
 
-// ---- calibration of the capture (plan of 2026-11-28, section F) -----------
+/// The code an `invite create` named, for the chain. A create that ended
+/// badly is the panic — on the thread that holds the chain, with how it
+/// ended and one freeze of the create next to the chain's — and so is one
+/// that ended well and named no code. The code is read once from what the
+/// pipes gave when the exit was seen and, when that names none, again from
+/// the frozen create: it can be the last line still in the pipe at that
+/// moment. The raw code is for parsing; a failure shows the redacted
+/// render only (plan of 2026-11-28, round 23, section F).
+fn created_code(run: RunOutcome) -> CreatedCode {
+    if !run.success {
+        panic!(
+            "invite create failed ({}):\n{}",
+            run.class(),
+            run.frozen_next_to(&[]).render()
+        );
+    }
+    if let Ok(code) = parse_created_code(&run.stdout) {
+        return code;
+    }
+    let frozen = run.frozen_next_to(&[]);
+    let again = frozen
+        .process(run.name())
+        .and_then(|create| parse_created_code(&create.out_text()).ok());
+    again.unwrap_or_else(|| {
+        panic!(
+            "invite create ended well but its output names no AKI1- code line:\n{}",
+            frozen.render()
+        )
+    })
+}
+
+/// An exit status with `code`, for a log a test states by hand: a real
+/// process is run for it.
+fn exit_status(code: i32) -> std::process::ExitStatus {
+    let mut command = std::process::Command::new(if cfg!(windows) { "cmd" } else { "sh" });
+    if cfg!(windows) {
+        command.args(["/C", "exit", &code.to_string()]);
+    } else {
+        command.args(["-c", &format!("exit {code}")]);
+    }
+    command.status().expect("a process to exit with the code")
+}
+
+// ---- calibration of the capture (plan of 2026-11-28, round 23, section F) --
 
 /// The pairing the calibration asks the registry about: synthetic, not
 /// zero, and in no database.
 const CALIBRATION_PAIRING: [u8; 16] = [0xA5; 16];
 
-/// What the calibration collected on one registry instance.
-#[derive(Clone)]
-struct Calibration {
-    /// The registry's stderr when the calibration ended.
-    registry_err: Vec<String>,
-    /// What the calibration client took off the wire for the synthetic
-    /// pairing, if it took anything.
-    taken: Option<ak_signal::protocol_v2::CtrlMessage>,
-    /// The calibration device's first four bytes, as the notice line names
-    /// the device.
-    device: [u8; 4],
-    /// The snapshot's look at the control pairing.
-    transactions: String,
-    /// Why the calibration identity could not reach the registry, when it
-    /// could not: then nothing else was collected. Carried back instead of
-    /// a panic, so the verdict and the report come from the test's own
-    /// thread, which holds the registry.
-    unreached: Option<String>,
+/// The alias the calibration's lookup of the database goes under.
+const CALIBRATION_ALIAS: &str = "calibration";
+
+/// How long a calibration may take: from before its first connection to
+/// its verdict.
+const CALIBRATION_WINDOW: Duration = Duration::from_secs(10);
+
+/// The calibration's window, made by the test's thread before anything is
+/// connected: one start, one deadline. Every wait of the calibration uses
+/// what is left of it, and a piece of evidence counts only when it was
+/// observed inside it.
+#[derive(Clone, Copy, Debug)]
+struct Window {
+    started: Instant,
+    deadline: Instant,
 }
 
-/// Which of the registry's two calibration lines are on its stderr: the
-/// decision for the synthetic pairing, and the notice queued to the
+impl Window {
+    fn open(for_: Duration) -> Window {
+        let started = Instant::now();
+        Window {
+            started,
+            deadline: started + for_,
+        }
+    }
+
+    /// Whether `at` is inside the window: from its start, before its
+    /// deadline.
+    fn holds(&self, at: Instant) -> bool {
+        at >= self.started && at < self.deadline
+    }
+
+    /// What is left of the window now.
+    fn left(&self) -> Duration {
+        self.deadline.saturating_duration_since(Instant::now())
+    }
+
+    /// `at` in milliseconds since the window started, for a report.
+    fn since(&self, at: Instant) -> u128 {
+        at.saturating_duration_since(self.started).as_millis()
+    }
+}
+
+/// A step of the calibration that failed before its evidence could be
+/// looked for. The error's text is redacted.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Stage {
+    /// The calibration identity could not reach this registry.
+    Reach(String),
+    /// The Prepared for the synthetic pairing could not be sent.
+    Send(String),
+}
+
+impl std::fmt::Display for Stage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Stage::Reach(error) => write!(
+                f,
+                "the calibration identity could not reach the registry: {error}"
+            ),
+            Stage::Send(error) => write!(
+                f,
+                "the Prepared for the calibration pairing could not be sent: {error}"
+            ),
+        }
+    }
+}
+
+/// One piece of evidence with the moment it was observed, or finished.
+#[derive(Clone)]
+struct Seen<T> {
+    value: T,
+    at: Instant,
+}
+
+/// The calibration's four pieces of evidence.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Piece {
+    /// The registry's decision line for the calibration pairing (a DEBUG line).
+    DecisionLine,
+    /// The notice enqueued to the calibration device (a DEBUG line).
+    NoticeLine,
+    /// The pairing-scoped `unavailable` for the calibration object, taken
+    /// by the calibration client.
+    AnswerTaken,
+    /// A normal zero-row lookup of the calibration alias in this
+    /// instance's database.
+    ZeroRowSnapshot,
+}
+
+impl Piece {
+    fn name(self) -> &'static str {
+        match self {
+            Piece::DecisionLine => "the registry's decision line for the calibration pairing",
+            Piece::NoticeLine => "the notice enqueued to the calibration device",
+            Piece::AnswerTaken => {
+                "the `unavailable` the calibration client took for the calibration object"
+            }
+            Piece::ZeroRowSnapshot => {
+                "the zero-row lookup of the calibration alias in this registry's database"
+            }
+        }
+    }
+}
+
+/// What the calibration collected on one registry instance, in one window.
+#[derive(Clone)]
+struct Calibration {
+    window: Window,
+    /// The calibration device's first four bytes, as the notice line names
+    /// it.
+    device: [u8; 4],
+    /// The registry's stderr as the worker read it last, and when.
+    registry_err: Seen<Vec<String>>,
+    /// When the decision line was first seen on the registry's stderr.
+    decision: Option<Instant>,
+    /// When the notice line was first seen on the registry's stderr.
+    notice: Option<Instant>,
+    /// What the calibration client took off the wire for the synthetic
+    /// pairing, and when.
+    taken: Option<Seen<ak_signal::protocol_v2::CtrlMessage>>,
+    /// The read of this instance's database for the calibration alias:
+    /// what it said, and when it had ended.
+    snapshot: Option<Seen<Result<TimedSnapshot, SnapshotFailure>>>,
+    /// The step that failed before the pieces could be looked for.
+    stage: Option<Stage>,
+}
+
+/// Why one piece of the calibration's evidence cannot count.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Missing {
+    /// A step failed before the pieces could be looked for.
+    Stage(Stage),
+    /// Not observed.
+    NotSeen(Piece),
+    /// Observed, but after the window had closed.
+    Late(Piece),
+    /// Taken, but not a pairing-scoped `unavailable` for the calibration
+    /// object.
+    AnotherAnswer,
+    /// The read of the database is no normal zero-row lookup for the
+    /// calibration alias: why.
+    Lookup(String),
+    /// The four are in time, but the verdict came after the window had
+    /// closed.
+    VerdictLate,
+}
+
+impl Missing {
+    fn describe(&self) -> String {
+        match self {
+            Missing::Stage(stage) => format!("a step failed: {stage}"),
+            Missing::NotSeen(piece) => format!("{} was not observed", piece.name()),
+            Missing::Late(piece) => {
+                format!(
+                    "{} was observed only after the window had closed",
+                    piece.name()
+                )
+            }
+            Missing::AnotherAnswer => "what the calibration client took is no \
+                 pairing-scoped `unavailable` for the calibration object"
+                .to_string(),
+            Missing::Lookup(why) => {
+                format!("{} cannot count: {why}", Piece::ZeroRowSnapshot.name())
+            }
+            Missing::VerdictLate => "the verdict came only after the window had closed".to_string(),
+        }
+    }
+}
+
+/// Why the calibration is red: exactly what cannot count, and nothing
+/// else.
+#[derive(Debug, PartialEq, Eq)]
+struct CalibrationFailure {
+    missing: Vec<Missing>,
+}
+
+impl std::fmt::Display for CalibrationFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        for missing in &self.missing {
+            writeln!(f, "{}", missing.describe())?;
+        }
+        Ok(())
+    }
+}
+
+/// Which of the registry's two calibration lines are among `lines`: the
+/// decision for the synthetic pairing, and the notice enqueued to the
 /// calibration device.
-fn calibration_lines(registry_err: &[String], device: &[u8; 4]) -> (bool, bool) {
+fn calibration_lines_in(lines: &[TimedLine], device: &[u8; 4]) -> (bool, bool) {
     let prefix = hex_of(&CALIBRATION_PAIRING[..4]);
     let device = hex_of(device);
-    let decision = registry_err.iter().any(|line| {
-        line.contains(&format!(
+    let decision = lines.iter().any(|line| {
+        line.text.contains(&format!(
             "answered unavailable: no transaction to prepare (pairing {prefix})"
         ))
     });
-    let notice = registry_err.iter().any(|line| {
-        line.contains(&format!("pairing {prefix} notice "))
-            && line.contains(&format!(" to the requester {device}: "))
-            && line.contains("; enqueued")
+    let notice = lines.iter().any(|line| {
+        line.text.contains(&format!("pairing {prefix} notice "))
+            && line.text.contains(&format!(" to the requester {device}: "))
+            && line.text.contains("; enqueued")
     });
     (decision, notice)
 }
 
+/// Whether the read says, by structure, what a normal zero-row lookup says:
+/// `ok` is true, the transactions table is there, and the alias has
+/// exactly one lookup, with `matches` 0 and a JSON `null` row. Else why
+/// it does not — which is never "no such transaction".
+fn zero_row_lookup(
+    read: &Seen<Result<TimedSnapshot, SnapshotFailure>>,
+    alias: &str,
+) -> Result<(), String> {
+    let snapshot = match &read.value {
+        Ok(snapshot) => snapshot,
+        Err(failure) => return Err(failure.report()),
+    };
+    let members = json_members(&snapshot.text).ok_or("the output is not one JSON object")?;
+    let member = |name: &str| {
+        members
+            .iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.as_str())
+    };
+    if member("ok") != Some("true") {
+        return Err(format!("`ok` is {}", member("ok").unwrap_or("not there")));
+    }
+    match member("pairing_transactions").and_then(json_members) {
+        Some(transactions)
+            if transactions
+                .iter()
+                .any(|(key, value)| key == "present" && value == "false") =>
+        {
+            return Err("the transactions table is not there to look in".to_string());
+        }
+        None => return Err("the snapshot says nothing of the transactions table".to_string()),
+        Some(_) => {}
+    }
+    let lookups = member("about")
+        .and_then(json_elements)
+        .ok_or("the snapshot has no lookups")?;
+    let wanted = format!("\"{alias}\"");
+    let mine: Vec<&String> = lookups
+        .iter()
+        .filter(|raw| {
+            json_members(raw).is_some_and(|fields| {
+                fields
+                    .iter()
+                    .any(|(key, value)| key == "alias" && *value == wanted)
+            })
+        })
+        .collect();
+    let [mine] = mine.as_slice() else {
+        return Err(match mine.len() {
+            0 => format!("no lookup for the alias {alias:?}"),
+            _ => format!("{} lookups for the alias {alias:?}", mine.len()),
+        });
+    };
+    for (key, value) in json_members(mine).expect("a lookup is an object") {
+        match key.as_str() {
+            "matches" if value != "0" => return Err(format!("the lookup names {value} row(s)")),
+            "row" if value != "null" => return Err("the lookup prints a row".to_string()),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 /// Whether the calibration proves that this registry's decisions are being
-/// captured. Four things must be there: the registry's decision line for
-/// the synthetic pairing, the notice queued to the calibration device,
-/// the `unavailable` the calibration client took for that pairing, and
-/// no row for it in the snapshot. Anything missing is red — also the lines
-/// of another registry instance, which hold none of this one's.
-fn calibration_verdict(calibration: &Calibration) -> Result<(), String> {
+/// captured — decided by the thread that holds the chain, at `decided_at`.
+/// Four pieces of evidence must have been observed inside the calibration's
+/// window: the registry's decision line, the notice enqueued to the
+/// calibration device, the `unavailable` the calibration client took, and a
+/// normal zero-row lookup in this instance's database; and the verdict
+/// itself must be inside the window too. Anything else is red, and the
+/// failure says exactly what cannot count — also the lines of another
+/// registry instance, which hold none of this one's.
+fn calibration_verdict(
+    calibration: &Calibration,
+    decided_at: Instant,
+) -> Result<(), CalibrationFailure> {
     use ak_signal::protocol_v2::{CtrlMessage, ErrorScope, PAIR_UNAVAILABLE};
-    if let Some(reason) = &calibration.unreached {
-        return Err(format!(
-            "the calibration identity could not reach the registry: {reason}"
-        ));
+    if let Some(stage) = &calibration.stage {
+        return Err(CalibrationFailure {
+            missing: vec![Missing::Stage(stage.clone())],
+        });
     }
-    let (decision, notice) = calibration_lines(&calibration.registry_err, &calibration.device);
-    let taken = matches!(
-        calibration.taken,
-        Some(CtrlMessage::PairError {
-            scope: ErrorScope::Pairing,
-            object_id,
-            code: PAIR_UNAVAILABLE,
-            ..
-        }) if object_id == CALIBRATION_PAIRING
-    );
-    let no_row = calibration
-        .transactions
-        .contains("\"alias\": \"calibration\", \"matches\": 0, \"row\": null");
+    let window = calibration.window;
     let mut missing = Vec::new();
-    if !decision {
-        missing.push("the registry's decision line for the pairing");
+    let in_time = |missing: &mut Vec<Missing>, piece: Piece, at: Instant| {
+        if !window.holds(at) {
+            missing.push(Missing::Late(piece));
+        }
+    };
+    match calibration.decision {
+        Some(at) => in_time(&mut missing, Piece::DecisionLine, at),
+        None => missing.push(Missing::NotSeen(Piece::DecisionLine)),
     }
-    if !notice {
-        missing.push("the notice queued to the calibration device");
+    match calibration.notice {
+        Some(at) => in_time(&mut missing, Piece::NoticeLine, at),
+        None => missing.push(Missing::NotSeen(Piece::NoticeLine)),
     }
-    if !taken {
-        missing.push("the `unavailable` the calibration client took");
+    match &calibration.taken {
+        Some(seen) => {
+            in_time(&mut missing, Piece::AnswerTaken, seen.at);
+            if !matches!(
+                &seen.value,
+                CtrlMessage::PairError {
+                    scope: ErrorScope::Pairing,
+                    object_id,
+                    code: PAIR_UNAVAILABLE,
+                    ..
+                } if *object_id == CALIBRATION_PAIRING
+            ) {
+                missing.push(Missing::AnotherAnswer);
+            }
+        }
+        None => missing.push(Missing::NotSeen(Piece::AnswerTaken)),
     }
-    if !no_row {
-        missing.push("zero rows for the control pairing in the snapshot");
+    match &calibration.snapshot {
+        Some(seen) => {
+            in_time(&mut missing, Piece::ZeroRowSnapshot, seen.at);
+            if let Err(why) = zero_row_lookup(seen, CALIBRATION_ALIAS) {
+                missing.push(Missing::Lookup(why));
+            }
+        }
+        None => missing.push(Missing::Lookup("the database was not read".to_string())),
+    }
+    if !window.holds(decided_at) {
+        missing.push(Missing::VerdictLate);
     }
     if missing.is_empty() {
         Ok(())
     } else {
-        Err(format!(
-            "the calibration on this registry is missing: {}",
-            missing.join(", ")
-        ))
+        Err(CalibrationFailure { missing })
     }
 }
 
-/// Run the calibration on `registry`. A calibration identity subscribes to
-/// the plane and sends a Prepared for a pairing that does not exist — the
-/// registry's one certain exit for that — then the registry's stderr, the
-/// client's answer and the snapshot are collected within one bounded
-/// window. It proves only that this registry instance and this capture
-/// path work; a natural attempt is aligned on its own lines.
-async fn collect_calibration(registry: &RegistryProc) -> Calibration {
+impl Calibration {
+    /// What the calibration saw, for a report: when each piece was
+    /// observed, the step that failed, what the database said and what the
+    /// registry's stderr held — all redacted.
+    fn describe(&self) -> String {
+        let window = self.window;
+        let when = |at: Instant| {
+            format!(
+                "+{} ms{}",
+                window.since(at),
+                if window.holds(at) {
+                    ""
+                } else {
+                    " (after the window)"
+                }
+            )
+        };
+        let mut text = format!(
+            "the calibration's window is {} ms long\n",
+            (window.deadline - window.started).as_millis()
+        );
+        if let Some(stage) = &self.stage {
+            text.push_str(&format!("the step that failed: {stage}\n"));
+        }
+        for (piece, at) in [
+            (Piece::DecisionLine, self.decision),
+            (Piece::NoticeLine, self.notice),
+            (Piece::AnswerTaken, self.taken.as_ref().map(|seen| seen.at)),
+            (
+                Piece::ZeroRowSnapshot,
+                self.snapshot.as_ref().map(|seen| seen.at),
+            ),
+        ] {
+            text.push_str(&match at {
+                Some(at) => format!("{} observed at {}\n", piece.name(), when(at)),
+                None => format!("{} not observed\n", piece.name()),
+            });
+        }
+        if let Some(seen) = &self.snapshot {
+            let said = match &seen.value {
+                Ok(snapshot) => snapshot.text.clone(),
+                Err(failure) => failure.report(),
+            };
+            text.push_str(&format!("the database said: {}\n", redact(&said)));
+        }
+        text.push_str(&format!(
+            "the registry's stderr as read at {}:\n{}\n",
+            when(self.registry_err.at),
+            redact(&self.registry_err.value.join("\n"))
+        ));
+        text
+    }
+}
+
+/// Read the registry's stderr once: the same read decides both DEBUG
+/// lines and is what a report quotes.
+fn read_calibration_lines(registry: &RegistryProc, calibration: &mut Calibration) {
+    let lines = registry.proc.stdout.lines_of(Stream::Stderr);
+    let now = Instant::now();
+    let (decision, notice) = calibration_lines_in(&lines, &calibration.device);
+    if decision && calibration.decision.is_none() {
+        calibration.decision = Some(now);
+    }
+    if notice && calibration.notice.is_none() {
+        calibration.notice = Some(now);
+    }
+    calibration.registry_err = Seen {
+        value: lines.into_iter().map(|line| line.text).collect(),
+        at: now,
+    };
+}
+
+/// Send the calibration's Prepared for the synthetic pairing — the
+/// registry's one certain exit for that. A failure comes back as the
+/// stage, with the error redacted.
+async fn send_calibration_prepared(
+    client: &ak_session::pairing::RegistryClient,
+) -> Result<(), Stage> {
+    client
+        .send_pair_prepared(CALIBRATION_PAIRING, [0x5A; 32], [0u8; 64])
+        .await
+        .map_err(|error| Stage::Send(redact(&error.to_string())))
+}
+
+/// Run the calibration on `registry`, inside `window`. It proves only that
+/// this registry instance and this capture path work; a natural attempt is
+/// aligned on its own lines.
+///
+/// A calibration identity connects to this registry's address and pin,
+/// subscribes to the plane first, and sends a Prepared for a pairing that
+/// is in no database. Then, each inside what is left of the window: the
+/// answer it takes; the registry's two DEBUG lines — read from the same
+/// stderr once the calibration's connection is closed, for the registry's
+/// `disconnected` line comes behind them on the same pipe and seals the
+/// reading; and one read of this instance's database for the calibration
+/// alias. The worker returns what it collected; the thread that holds the
+/// chain gives the verdict (`calibrate`).
+async fn collect_calibration(registry: &RegistryProc, window: Window) -> Calibration {
     let key = DeviceKeyPair::generate();
+    let device: [u8; 4] = key.public_key()[..4].try_into().expect("four bytes");
+    let mut calibration = Calibration {
+        window,
+        device,
+        registry_err: Seen {
+            value: Vec::new(),
+            at: Instant::now(),
+        },
+        decision: None,
+        notice: None,
+        taken: None,
+        snapshot: None,
+        stage: None,
+    };
+    read_calibration_lines(registry, &mut calibration);
     let mut registry_id = [0u8; 32];
     for (index, slot) in registry_id.iter_mut().enumerate() {
         *slot = u8::from_str_radix(&registry.fp_hex[index * 2..index * 2 + 2], 16)
@@ -709,233 +1293,365 @@ async fn collect_calibration(registry: &RegistryProc) -> Calibration {
         Ok(client) => client,
         Err(error) => {
             // No panic here: this is the calibration's own thread, which
-            // holds no process. The registry's lines are read through the
-            // shared log, and the verdict is given on the test's thread.
-            return Calibration {
-                registry_err: registry
-                    .proc
-                    .stdout
-                    .lines_of(Stream::Stderr)
-                    .into_iter()
-                    .map(|line| line.text)
-                    .collect(),
-                taken: None,
-                device: key.public_key()[..4].try_into().expect("four bytes"),
-                transactions: String::new(),
-                unreached: Some(redact(&error.to_string())),
-            };
+            // holds no process. The verdict and the report come from the
+            // thread that holds the chain.
+            calibration.stage = Some(Stage::Reach(redact(&error.to_string())));
+            return calibration;
         }
     };
     let mut plane = client.subscribe_plane();
-    client
-        .send_pair_prepared(CALIBRATION_PAIRING, [0x5A; 32], [0u8; 64])
+    if let Err(stage) = send_calibration_prepared(&client).await {
+        calibration.stage = Some(stage);
+        return calibration;
+    }
+    // The answer, inside what is left of the window.
+    calibration.taken = tokio::time::timeout(window.left(), plane.recv())
         .await
-        .expect("the calibration client sends its Prepared");
-    let started = Instant::now();
-    let deadline = started + Duration::from_secs(10);
-    let mut taken = None;
-    let registry_err = loop {
-        if taken.is_none() {
-            let left = deadline.saturating_duration_since(Instant::now());
-            if let Ok(Some(message)) = tokio::time::timeout(left, plane.recv()).await {
-                taken = Some(message);
-            }
+        .ok()
+        .flatten()
+        .map(|value| Seen {
+            value,
+            at: Instant::now(),
+        });
+    // The calibration is done with its connection. Closed, the registry
+    // logs the device's `disconnected` — behind the two DEBUG lines it
+    // wrote for this request, on the same pipe: when that line is read,
+    // the two are in, or they were never written.
+    client.close().await;
+    let disconnected = format!("v2 device {} disconnected", hex_of(&device));
+    loop {
+        read_calibration_lines(registry, &mut calibration);
+        let sealed = calibration
+            .registry_err
+            .value
+            .iter()
+            .any(|line| line.contains(&disconnected));
+        if (calibration.decision.is_some() && calibration.notice.is_some()) || sealed {
+            break;
         }
-        let registry_err = registry
-            .proc
-            .stdout
-            .lines_of(Stream::Stderr)
-            .into_iter()
-            .map(|line| line.text)
-            .collect::<Vec<_>>();
-        // With all three parts in, the registry's stderr is read once more
-        // after a short grace, so a line written right behind the notice
-        // is not cut off.
-        let (decision, notice) = calibration_lines(
-            &registry_err,
-            &key.public_key()[..4].try_into().expect("four bytes"),
-        );
-        if taken.is_some() && decision && notice {
-            std::thread::sleep(Duration::from_millis(150));
-            break registry
-                .proc
-                .stdout
-                .lines_of(Stream::Stderr)
-                .into_iter()
-                .map(|line| line.text)
-                .collect::<Vec<_>>();
+        let left = window.left();
+        if left.is_zero() {
+            break;
         }
-        if Instant::now() >= deadline {
-            break registry_err;
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    };
-    let answered_ms = started.elapsed().as_millis();
-    let transactions = registry_snapshot_about(
+        tokio::time::sleep(left.min(Duration::from_millis(10))).await;
+    }
+    // The one read of the database, bound by the window's deadline: when
+    // that has passed, the interpreter is killed and the read says so.
+    let snapshot = registry_snapshot_about_until(
         &registry.db,
         &[(
-            "calibration",
+            CALIBRATION_ALIAS,
             CALIBRATION_PAIRING[..4].try_into().expect("four bytes"),
         )],
+        window.deadline,
     );
-    let looked_up_ms = started.elapsed().as_millis();
-    client.close().await;
-    // How long each part took, for the handoff's timings.
-    eprintln!(
-        "t03 calibration: the answer, the decision line and the notice were in after {answered_ms} ms; \
-         the snapshot lookup ended at {looked_up_ms} ms; the calibration connection closed at {} ms",
-        started.elapsed().as_millis()
-    );
-    let device: [u8; 4] = key.public_key()[..4].try_into().expect("four bytes");
-    Calibration {
-        registry_err,
-        taken,
-        device,
-        transactions,
-        unreached: None,
-    }
+    calibration.snapshot = Some(Seen {
+        value: snapshot,
+        at: Instant::now(),
+    });
+    calibration
 }
 
-/// Run the calibration on a thread of its own (the chain fixture is
-/// synchronous) and demand that it passes.
+/// Run the calibration on `registry` on a thread of its own (the chain
+/// fixture is synchronous) and demand that it passes: the window is made
+/// here, before anything is connected, and the verdict is given here, by
+/// the thread that holds the chain. A red calibration is the panic, with
+/// what cannot count, what the calibration saw and the chain's report.
 fn calibrate(registry: &RegistryProc) {
-    let calibration = std::thread::scope(|scope| {
+    let window = Window::open(CALIBRATION_WINDOW);
+    let collected = std::thread::scope(|scope| {
         scope
             .spawn(|| {
                 tokio::runtime::Runtime::new()
                     .expect("a runtime for the calibration")
-                    .block_on(collect_calibration(registry))
+                    .block_on(collect_calibration(registry, window))
             })
             .join()
-            .expect("the calibration thread")
     });
-    if let Err(missing) = calibration_verdict(&calibration) {
-        panic!("{missing}\n{}", live_report());
+    let calibration = collected.unwrap_or_else(|_| {
+        panic!(
+            "the calibration on this registry is red: its worker failed; {}",
+            live_report()
+        )
+    });
+    if let Err(failure) = calibration_verdict(&calibration, Instant::now()) {
+        panic!(
+            "the calibration on this registry is red:\n{failure}\n{}{}",
+            calibration.describe(),
+            live_report()
+        );
     }
 }
 
-/// Plan of 2026-11-28, section F: the verdict is red whenever one of its
-/// four parts is missing — among others with the lines of another registry
-/// instance, which have none of this one's.
+/// The text a closure panicked with.
+fn panic_text(run: impl FnOnce()) -> String {
+    let payload = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run))
+        .expect_err("the assertion must fail");
+    if let Some(text) = payload.downcast_ref::<String>() {
+        return text.clone();
+    }
+    if let Some(text) = payload.downcast_ref::<&str>() {
+        return (*text).to_string();
+    }
+    panic!("the panic carried neither a String nor a &str");
+}
+
+/// A snapshot as the script prints one for a normal zero-row lookup.
+const ZERO_ROWS: &str = "{\"about\": [{\"alias\": \"calibration\", \"matches\": 0, \"row\": null}], \
+     \"invite_codes\": {\"by_state\": {}, \"row_detail\": [], \"rows\": 0, \"truncated\": false}, \
+     \"ok\": true, \"pairing_relations\": {\"rows\": 0}, \
+     \"pairing_transactions\": {\"by_state\": {}, \"row_detail\": [], \"rows\": 0, \"truncated\": false}}";
+
+/// Plan of 2026-11-28 (round 23, section F): the verdict is red whenever a
+/// piece of its evidence cannot count — not seen, seen after the window,
+/// another answer, a read that is no normal zero-row lookup, a step that
+/// failed — and the failure names exactly what cannot count. The pieces
+/// are placed by hand on one window's clock.
 #[test]
 fn the_calibration_is_red_without_any_of_its_four_parts() {
     use ak_signal::protocol_v2::{CtrlMessage, ErrorScope, PAIR_UNAVAILABLE};
-    let prefix = hex_of(&CALIBRATION_PAIRING[..4]);
+    let started = Instant::now();
+    let window = Window {
+        started,
+        deadline: started + Duration::from_secs(10),
+    };
+    let at = |ms: u64| started + Duration::from_millis(ms);
     let device = [0x11u8; 4];
-    let decision = format!(
+    let prefix = hex_of(&CALIBRATION_PAIRING[..4]);
+    let decision_line = format!(
         "[.. DEBUG ak_signal::server_v2::engine::pairing] prepared from 1a2b3c4d \
          answered unavailable: no transaction to prepare (pairing {prefix})"
     );
-    let notice = format!(
+    let notice_line = format!(
         "[.. DEBUG ak_signal::server_v2::engine] pairing {prefix} notice 1 to the requester {}: \
-         prepared answered unavailable: no transaction on record; enqueued",
+         prepared answered unavailable: no transaction on record; enqueued (connection 1)",
         hex_of(&device)
     );
-    let taken = || {
-        Some(CtrlMessage::PairError {
+    let answer = || Seen {
+        value: CtrlMessage::PairError {
             request_id: [0u8; 16],
             scope: ErrorScope::Pairing,
             object_id: CALIBRATION_PAIRING,
             code: PAIR_UNAVAILABLE,
             retry_after_ms: 0,
-        })
+        },
+        at: at(100),
+    };
+    let read = |text: &str| Seen {
+        value: Ok(TimedSnapshot {
+            text: text.to_string(),
+            started: at(150),
+            ended: at(250),
+        }),
+        at: at(250),
     };
     let whole = Calibration {
-        registry_err: vec![decision.clone(), notice.clone()],
-        taken: taken(),
+        window,
         device,
-        transactions: "{\"about\": [{\"alias\": \"calibration\", \"matches\": 0, \"row\": null}]}"
-            .to_string(),
-        unreached: None,
+        registry_err: Seen {
+            value: vec![decision_line.clone(), notice_line.clone()],
+            at: at(120),
+        },
+        decision: Some(at(110)),
+        notice: Some(at(120)),
+        taken: Some(answer()),
+        snapshot: Some(read(ZERO_ROWS)),
+        stage: None,
     };
-    assert_eq!(calibration_verdict(&whole), Ok(()));
-    let other_device = Calibration {
-        device: [0x22u8; 4],
-        ..whole.clone()
+    let verdict = |calibration: &Calibration| calibration_verdict(calibration, at(300));
+    let red = |missing: Vec<Missing>| Err(CalibrationFailure { missing });
+    assert_eq!(verdict(&whole), Ok(()));
+
+    // Each piece on its own: named, and nothing else.
+    let mut cases: Vec<(&str, Calibration, Vec<Missing>)> = Vec::new();
+    let mut broken = whole.clone();
+    broken.decision = None;
+    cases.push((
+        "no decision line",
+        broken,
+        vec![Missing::NotSeen(Piece::DecisionLine)],
+    ));
+    let mut broken = whole.clone();
+    broken.notice = None;
+    cases.push((
+        "no notice",
+        broken,
+        vec![Missing::NotSeen(Piece::NoticeLine)],
+    ));
+    let mut broken = whole.clone();
+    broken.taken = None;
+    cases.push((
+        "the client took nothing",
+        broken,
+        vec![Missing::NotSeen(Piece::AnswerTaken)],
+    ));
+    let mut broken = whole.clone();
+    broken.snapshot = None;
+    cases.push((
+        "the database was not read",
+        broken,
+        vec![Missing::Lookup("the database was not read".to_string())],
+    ));
+    // The lines of another registry instance: none of this one's.
+    let mut broken = whole.clone();
+    broken.registry_err = Seen {
+        value: vec!["v2 registry server listening on tls 127.0.0.1:9".to_string()],
+        at: at(50),
     };
-    let mut other_pairing = whole.clone();
-    other_pairing.taken = Some(CtrlMessage::PairError {
-        request_id: [0u8; 16],
-        scope: ErrorScope::Pairing,
-        object_id: [0x5A; 16],
-        code: PAIR_UNAVAILABLE,
-        retry_after_ms: 0,
+    broken.decision = None;
+    broken.notice = None;
+    cases.push((
+        "another instance's log",
+        broken,
+        vec![
+            Missing::NotSeen(Piece::DecisionLine),
+            Missing::NotSeen(Piece::NoticeLine),
+        ],
+    ));
+    // A notice to another device, and a dropped notice: not enqueued to the calibration device.
+    let mut broken = whole.clone();
+    broken.notice = None;
+    broken.registry_err = Seen {
+        value: vec![
+            decision_line.clone(),
+            format!(
+                "pairing {prefix} notice 1 to the requester 22222222: prepared answered \
+                 unavailable: no transaction on record; enqueued (connection 1)"
+            ),
+        ],
+        at: at(120),
+    };
+    cases.push((
+        "a notice to another device",
+        broken,
+        vec![Missing::NotSeen(Piece::NoticeLine)],
+    ));
+    let (decision, notice) = calibration_lines_in(
+        &[TimedLine::read_at(
+            at(1),
+            format!(
+                "pairing {prefix} notice 1 to the requester {}: prepared answered unavailable: \
+                 no transaction on record; dropped: the device is offline",
+                hex_of(&device)
+            ),
+        )],
+        &device,
+    );
+    assert_eq!(
+        (decision, notice),
+        (false, false),
+        "a dropped notice is no notice line"
+    );
+    // Another pairing's answer.
+    let mut broken = whole.clone();
+    broken.taken = Some(Seen {
+        value: CtrlMessage::PairError {
+            request_id: [0u8; 16],
+            scope: ErrorScope::Pairing,
+            object_id: [0x5A; 16],
+            code: PAIR_UNAVAILABLE,
+            retry_after_ms: 0,
+        },
+        at: at(100),
     });
-    let broken = [
-        (
-            "no decision line",
-            Calibration {
-                registry_err: vec![notice.clone()],
-                ..whole.clone()
-            },
-        ),
-        (
-            "no notice",
-            Calibration {
-                registry_err: vec![decision.clone()],
-                ..whole.clone()
-            },
-        ),
-        (
-            "another instance's log",
-            Calibration {
-                registry_err: vec!["v2 registry server listening on tls 127.0.0.1:9".to_string()],
-                ..whole.clone()
-            },
-        ),
-        ("a notice to another device", other_device),
-        (
-            "the client took nothing",
-            Calibration {
-                taken: None,
-                ..whole.clone()
-            },
-        ),
-        ("the client took another pairing's answer", other_pairing),
-        (
-            "a dropped notice",
-            Calibration {
-                registry_err: vec![
-                    decision,
-                    notice.replace("enqueued", "dropped: the outbound queue is full"),
-                ],
-                ..whole.clone()
-            },
-        ),
-        (
-            "a row exists for the control pairing",
-            Calibration {
-                transactions:
-                    "{\"about\": [{\"alias\": \"calibration\", \"matches\": 1, \"row\": {}}]}"
-                        .to_string(),
-                ..whole.clone()
-            },
-        ),
+    cases.push((
+        "the client took another pairing's answer",
+        broken,
+        vec![Missing::AnotherAnswer],
+    ));
+    // Each piece after the window closed; the deadline itself is outside.
+    for (name, piece, place) in [
+        ("the decision line is late", Piece::DecisionLine, 0),
+        ("the notice is late", Piece::NoticeLine, 1),
+        ("the answer is late", Piece::AnswerTaken, 2),
+        ("the database read is late", Piece::ZeroRowSnapshot, 3),
+    ] {
+        let mut broken = whole.clone();
+        match place {
+            0 => broken.decision = Some(window.deadline),
+            1 => broken.notice = Some(window.deadline + Duration::from_millis(1)),
+            2 => {
+                broken.taken = Some(Seen {
+                    at: window.deadline,
+                    ..answer()
+                })
+            }
+            _ => {
+                broken.snapshot = Some(Seen {
+                    at: window.deadline,
+                    ..read(ZERO_ROWS)
+                })
+            }
+        }
+        cases.push((name, broken, vec![Missing::Late(piece)]));
+    }
+    // The four are in time, but the verdict is not.
+    assert_eq!(
+        calibration_verdict(&whole, window.deadline),
+        red(vec![Missing::VerdictLate])
+    );
+    // A step that failed: it alone is named, whatever else is there.
+    assert_eq!(
+        verdict(&Calibration {
+            stage: Some(Stage::Reach("pinned TLS dial failed".to_string())),
+            ..whole.clone()
+        }),
+        red(vec![Missing::Stage(Stage::Reach(
+            "pinned TLS dial failed".to_string()
+        ))])
+    );
+    // Each way a read is no normal zero-row lookup.
+    let one_row = ZERO_ROWS.replacen(
+        "\"matches\": 0, \"row\": null",
+        "\"matches\": 1, \"row\": {\"state\": \"aborted\"}",
+        1,
+    );
+    let cases: Vec<(&str, &str, &str)> = vec![
+        ("the database could not be read", "{\"ok\": false, \"error_kind\": \"missing\"}", "`ok` is false"),
+        ("the transactions table is not there", "{\"ok\": true, \"pairing_transactions\": {\"present\": false}}", "the transactions table is not there to look in"),
+        ("no lookups", "{\"ok\": true, \"pairing_transactions\": {\"rows\": 0}}", "the snapshot has no lookups"),
+        ("another alias", "{\"ok\": true, \"pairing_transactions\": {\"rows\": 0}, \"about\": [{\"alias\": \"other\", \"matches\": 0, \"row\": null}]}", "no lookup for the alias \"calibration\""),
+        ("one row", &one_row, "the lookup names 1 row(s)"),
+        ("two lookups", "{\"ok\": true, \"pairing_transactions\": {\"rows\": 0}, \"about\": [{\"alias\": \"calibration\", \"matches\": 0, \"row\": null}, {\"alias\": \"calibration\", \"matches\": 0, \"row\": null}]}", "2 lookups for the alias \"calibration\""),
+        ("not one object", "not json", "the output is not one JSON object"),
     ];
-    for (name, calibration) in broken {
-        assert!(
-            calibration_verdict(&calibration).is_err(),
-            "{name}: {:?}",
-            calibration_verdict(&calibration)
+    for (name, text, why) in cases {
+        let mut broken = whole.clone();
+        broken.snapshot = Some(read(text));
+        assert_eq!(
+            verdict(&broken),
+            red(vec![Missing::Lookup(why.to_string())]),
+            "{name}"
         );
     }
-    // An identity that could not reach the registry names that, and not
-    // the three parts it never got to look for.
-    let unreachable = calibration_verdict(&Calibration {
-        unreached: Some("pinned TLS dial failed".to_string()),
-        ..whole.clone()
+    // A read that could not run to an end.
+    let mut broken = whole.clone();
+    broken.snapshot = Some(Seen {
+        value: Err(SnapshotFailure::TimedOut {
+            cleanup: Duration::ZERO,
+        }),
+        at: at(200),
     });
-    assert_eq!(
-        unreachable,
-        Err(
-            "the calibration identity could not reach the registry: pinned TLS dial failed"
-                .to_string()
-        )
+    assert!(
+        matches!(verdict(&broken), Err(CalibrationFailure { missing }) if matches!(&missing[..], [Missing::Lookup(why)] if why.contains("within its budget"))),
+        "{}",
+        verdict(&broken).unwrap_err()
+    );
+    // The failure reads, and names what cannot count.
+    let mut broken = whole.clone();
+    broken.decision = None;
+    let text = verdict(&broken).unwrap_err().to_string();
+    assert!(
+        text.contains("the registry's decision line for the calibration pairing was not observed"),
+        "{text}"
     );
 }
 
-/// …and on a real registry whose DEBUG lines are not written: the decision
-/// and the notice are two of those lines.
+/// …and on a real registry whose DEBUG lines are not written: the answer
+/// is taken, the database gives a normal zero row — both inside the
+/// window — and exactly the two DEBUG lines are missing. Anything else
+/// wrong, a connection that fails or a database that cannot be read, is
+/// not this verdict.
 #[tokio::test]
 async fn the_calibration_on_a_real_registry_is_red_without_its_debug_lines() {
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -947,12 +1663,175 @@ async fn the_calibration_on_a_real_registry_is_red_without_its_debug_lines() {
         &tmp.path().join("registry.db"),
         "info",
     );
-    let calibration = collect_calibration(&registry).await;
-    let verdict = calibration_verdict(&calibration);
+    let window = Window::open(CALIBRATION_WINDOW);
+    let before = counts();
+    let calibration = collect_calibration(&registry, window).await;
+    assert_eq!(
+        cost(before, counts()),
+        (0, 0, 1),
+        "the calibration itself settles nothing, freezes nothing and reads the database once"
+    );
+    assert!(calibration.stage.is_none(), "{}", calibration.describe());
     assert!(
-        verdict.is_err(),
-        "without the registry's DEBUG lines the calibration must be red; the registry said:\n{}",
-        redact(&calibration.registry_err.join("\n"))
+        calibration
+            .taken
+            .as_ref()
+            .is_some_and(|seen| window.holds(seen.at)),
+        "{}",
+        calibration.describe()
+    );
+    assert!(
+        calibration.snapshot.as_ref().is_some_and(|seen| {
+            window.holds(seen.at) && zero_row_lookup(seen, CALIBRATION_ALIAS).is_ok()
+        }),
+        "{}",
+        calibration.describe()
+    );
+    assert_eq!(
+        calibration_verdict(&calibration, Instant::now()),
+        Err(CalibrationFailure {
+            missing: vec![
+                Missing::NotSeen(Piece::DecisionLine),
+                Missing::NotSeen(Piece::NoticeLine),
+            ]
+        }),
+        "{}",
+        calibration.describe()
+    );
+}
+
+/// …and green on a real registry that writes its DEBUG lines: the four
+/// pieces and the verdict, all inside one window. The times are printed
+/// for the handoff.
+#[tokio::test]
+async fn the_calibration_on_a_real_registry_passes_inside_one_window() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let server_dir = tmp.path().join("server");
+    std::fs::create_dir_all(&server_dir).expect("server dir");
+    let registry = RegistryProc::spawn(
+        "calibrated-registry",
+        &server_dir,
+        &tmp.path().join("registry.db"),
+    );
+    let window = Window::open(CALIBRATION_WINDOW);
+    // What the calibration itself cost this thread, apart from any report:
+    // no settle, no freeze, and its one read of the database.
+    let before = counts();
+    let calibration = collect_calibration(&registry, window).await;
+    let own = cost(before, counts());
+    let decided_at = Instant::now();
+    assert_eq!(
+        calibration_verdict(&calibration, decided_at),
+        Ok(()),
+        "{}",
+        calibration.describe()
+    );
+    assert_eq!(
+        own,
+        (0, 0, 1),
+        "what the calibration itself settled, froze and read"
+    );
+    let (read_from, read_to) = match &calibration.snapshot.as_ref().expect("read").value {
+        Ok(snapshot) => (window.since(snapshot.started), window.since(snapshot.ended)),
+        Err(_) => (0, 0),
+    };
+    eprintln!(
+        "t03 calibration: decision +{} ms, notice +{} ms, answer +{} ms, database read \
+         +{read_from} to +{read_to} ms, verdict +{} ms (window {} ms)",
+        window.since(calibration.decision.expect("decision")),
+        window.since(calibration.notice.expect("notice")),
+        window.since(calibration.taken.as_ref().expect("answer").at),
+        window.since(decided_at),
+        (window.deadline - window.started).as_millis()
+    );
+}
+
+/// Plan of 2026-11-28 (round 23, section F): a Prepared that cannot be
+/// sent, on a connection that is closed, comes back as a stage — to the
+/// thread that decides — and the verdict names that stage and nothing
+/// else.
+#[tokio::test]
+async fn a_prepared_that_cannot_be_sent_comes_back_as_a_stage() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let server_dir = tmp.path().join("server");
+    std::fs::create_dir_all(&server_dir).expect("server dir");
+    let registry = RegistryProc::spawn(
+        "closed-connection",
+        &server_dir,
+        &tmp.path().join("registry.db"),
+    );
+    let key = DeviceKeyPair::generate();
+    let mut registry_id = [0u8; 32];
+    for (index, slot) in registry_id.iter_mut().enumerate() {
+        *slot = u8::from_str_radix(&registry.fp_hex[index * 2..index * 2 + 2], 16)
+            .expect("the registry's pin is hex");
+    }
+    let client = ak_session::pairing::RegistryClient::connect(
+        registry.addr,
+        registry_id,
+        &key,
+        "send-refused",
+    )
+    .await
+    .expect("the registry is up");
+    client.close().await;
+    let stage = send_calibration_prepared(&client)
+        .await
+        .expect_err("a closed connection cannot send");
+    assert!(matches!(stage, Stage::Send(_)), "{stage:?}");
+    let started = Instant::now();
+    let calibration = Calibration {
+        window: Window {
+            started,
+            deadline: started + CALIBRATION_WINDOW,
+        },
+        device: key.public_key()[..4].try_into().expect("four bytes"),
+        registry_err: Seen {
+            value: Vec::new(),
+            at: started,
+        },
+        decision: None,
+        notice: None,
+        taken: None,
+        snapshot: None,
+        stage: Some(stage),
+    };
+    assert_eq!(
+        calibration_verdict(&calibration, Instant::now()),
+        Err(CalibrationFailure {
+            missing: vec![Missing::Stage(
+                calibration.stage.clone().expect("the stage")
+            )]
+        })
+    );
+}
+
+/// …and a registry that is not there: the stage of reaching it.
+#[tokio::test]
+async fn a_registry_that_cannot_be_reached_comes_back_as_a_stage() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let server_dir = tmp.path().join("server");
+    std::fs::create_dir_all(&server_dir).expect("server dir");
+    let mut registry = RegistryProc::spawn(
+        "gone-registry",
+        &server_dir,
+        &tmp.path().join("registry.db"),
+    );
+    registry.proc.kill();
+    let window = Window::open(CALIBRATION_WINDOW);
+    let calibration = collect_calibration(&registry, window).await;
+    assert!(
+        matches!(calibration.stage, Some(Stage::Reach(_))),
+        "{}",
+        calibration.describe()
+    );
+    assert!(
+        matches!(
+            calibration_verdict(&calibration, Instant::now()),
+            Err(CalibrationFailure { missing }) if matches!(&missing[..], [Missing::Stage(Stage::Reach(_))])
+        ),
+        "{}",
+        calibration.describe()
     );
 }
 
@@ -960,15 +1839,18 @@ async fn the_calibration_on_a_real_registry_is_red_without_its_debug_lines() {
 /// subprocess against a real registry: the matrix fixture of tests 4–6.
 /// The owner's NDJSON stream is the interval-evidence source.
 struct DaemonChain {
-    tmp: tempfile::TempDir,
     #[allow(dead_code)]
     registry: RegistryProc,
     redeemer_dirs: Vec<PathBuf>,
     owner: Proc,
-    #[allow(dead_code)]
     redeemers: Vec<Proc>,
     owner_fp: String,
     owner_port: u16,
+    /// The one-shots of this chain, and when it stopped starting them.
+    sends: Sends,
+    /// Last of all: it is removed once the processes are over, for they
+    /// hold its files open while they run.
+    tmp: tempfile::TempDir,
 }
 
 impl DaemonChain {
@@ -987,6 +1869,7 @@ impl DaemonChain {
         let owner_dir = tmp.path().join("owner");
         std::fs::create_dir_all(&server_dir).expect("server dir");
         std::fs::create_dir_all(&owner_dir).expect("owner dir");
+        let sends = Sends::default();
         let registry = RegistryProc::spawn(tag, &server_dir, &tmp.path().join("registry.db"));
         // Before any natural redeem: from here on, every report of this
         // thread shows what this registry decided, without the
@@ -1004,6 +1887,7 @@ impl DaemonChain {
         let mut created = Vec::new();
         for _ in 0..codes {
             let run = run_cli(
+                "invite-create",
                 &[
                     "invite",
                     "create",
@@ -1016,14 +1900,9 @@ impl DaemonChain {
                     &fp,
                 ],
                 Duration::from_secs(30),
+                Some(&sends),
             );
-            assert!(
-                run.success,
-                "invite create failed:\n{}\n{}",
-                redact(&run.stderr),
-                live_report()
-            );
-            created.push(parse_created_code(&run.stdout));
+            created.push(created_code(run));
         }
 
         let owner = spawn_proc(
@@ -1054,7 +1933,7 @@ impl DaemonChain {
             Stream::Stderr,
             "pairing service: answering redeems",
             Duration::from_secs(30),
-            &[],
+            &[("registry", &registry.proc.stdout)],
         );
         let listening = owner
             .stdout
@@ -1100,38 +1979,123 @@ impl DaemonChain {
             );
             // The redeemer's listening event fires only after its redeem
             // committed the owner into peers.book (the pairing barrier).
-            proc.stdout
-                .wait_for("\"type\":\"listening\"", Duration::from_secs(60));
+            proc.stdout.wait_for_reporting(
+                "\"type\":\"listening\"",
+                Duration::from_secs(60),
+                &[("registry", &registry.proc.stdout)],
+            );
             redeemer_dirs.push(dir);
             redeemer_procs.push(proc);
         }
 
         DaemonChain {
-            tmp,
             registry,
             redeemer_dirs,
             owner,
             redeemers: redeemer_procs,
             owner_fp,
             owner_port,
+            sends,
+            tmp,
+        }
+    }
+
+    /// Run a one-shot of this chain: on the chain's list from before it
+    /// starts until it is over, and not started once the chain is over.
+    fn one_shot(&self, tag: &str, args: &[&str], timeout: Duration) -> RunOutcome {
+        run_cli(tag, args, timeout, Some(&self.sends))
+    }
+
+    /// End the chain. Its list closes first, so that nothing more starts;
+    /// then every process is stopped and reaped, the one-shots in flight
+    /// first, then the redeemers, the owner and the registry. The thread
+    /// that runs the test does this when the test is over — also when the
+    /// test failed while another of its threads still holds the chain: the
+    /// first matrix run of 2026-11-28 left three processes behind, and the
+    /// pipe that captured the test binary's output did not close until
+    /// they were killed by hand. A child that cannot be brought to its end
+    /// is named by its role and its error's class; the others are ended
+    /// all the same, and nothing here panics over the failure being
+    /// reported.
+    fn stop(&self) {
+        let in_flight = self.sends.close();
+        let mut ended: Vec<(String, Result<(), StopFailure>)> = in_flight
+            .iter()
+            .map(|flight| (flight.label.clone(), Proc::stop_child(&flight.child)))
+            .collect();
+        ended.extend(
+            self.redeemers
+                .iter()
+                .enumerate()
+                .map(|(index, redeemer)| (format!("redeemer {index}"), redeemer.stop())),
+        );
+        ended.push(("owner".to_string(), self.owner.stop()));
+        ended.push(("registry".to_string(), self.registry.proc.stop()));
+        for (role, result) in ended {
+            if let Err(failure) = result {
+                eprintln!("the chain's {role} could not be stopped: {failure}");
+            }
+        }
+        self.sends.step("processes stopped");
+    }
+
+    /// Every one-shot the chain started, running or ended: its label and
+    /// both its pipes with its exit status.
+    fn one_shots(&self) -> Vec<(String, LineLog)> {
+        self.sends.logs()
+    }
+
+    /// The chain's one-shots next to this thread's processes, frozen once:
+    /// what a failure on this thread prints when it is not about one send.
+    fn report(&self) -> String {
+        frozen_live_with(&listed(&self.one_shots())).render()
+    }
+
+    /// A chain whose four roles are processes that only wait — `ak-cli
+    /// stun-server` on a loopback port of its own each — for the tests of
+    /// how a test thread's leaving ends its chain: no registry is started
+    /// and nothing is paired.
+    fn of_waiters(tag: &str, tmp: tempfile::TempDir) -> DaemonChain {
+        let waiter = |role: String| {
+            let role = role.as_str();
+            let waiter = spawn_proc(role, &["stun-server", "--bind", "127.0.0.1", "--port", "0"]);
+            waiter
+                .stdout
+                .wait_for("stun responder on udp", Duration::from_secs(30));
+            waiter
+        };
+        let registry = waiter(format!("{tag}-registry"));
+        let owner = waiter(format!("{tag}-owner"));
+        let redeemers = (0..2)
+            .map(|index| waiter(format!("{tag}-redeemer-{index}")))
+            .collect();
+        DaemonChain {
+            registry: RegistryProc {
+                proc: registry,
+                addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+                fp_hex: String::new(),
+                db: PathBuf::new(),
+            },
+            redeemer_dirs: Vec::new(),
+            owner,
+            redeemers,
+            owner_fp: String::new(),
+            owner_port: 0,
+            sends: Sends::default(),
+            tmp,
         }
     }
 
     /// Launch one real `ak-cli send` from redeemer `index` to the owner
     /// (the redeemer's identity directory carries its Ready relation, so
     /// the send requests scheduler admission). Runs concurrently when
-    /// spawned on threads by the caller. `file_tag` names the source file:
-    /// concurrent sends from the SAME redeemer must pass distinct tags —
-    /// two threads rewriting one `matrix-src-N.bin` (truncate + rewrite)
-    /// race the running sender's chunk reads into
+    /// spawned on threads by the caller. `file_tag` names the source file,
+    /// independent of the redeemer index: `dual_policy` sends twice from
+    /// redeemer 0, and concurrent sends from the SAME redeemer must pass
+    /// distinct tags — two threads rewriting one `matrix-src-N.bin`
+    /// (truncate + rewrite) race the running sender's chunk reads into
     /// `Error: source changed during transfer` (observed on CI and loaded
     /// hosts; the send CLI legitimately refuses a mid-transfer mutation).
-    fn send_from(&self, index: usize, bytes: usize) -> RunOutcome {
-        self.send_from_file(index, index, bytes)
-    }
-
-    /// `send_from` with an explicit source-file tag (redeemer index and
-    /// file tag are independent: `dual_policy` sends twice from redeemer 0).
     fn send_from_file(&self, index: usize, file_tag: usize, bytes: usize) -> RunOutcome {
         let src = self.tmp.path().join(format!("matrix-src-{file_tag}.bin"));
         std::fs::write(&src, payload(bytes)).expect("write matrix source");
@@ -1140,7 +2104,8 @@ impl DaemonChain {
         let fp = self.owner_fp.clone();
         let src_text = src.to_string_lossy().into_owned();
         let dir_text = id_dir.to_string_lossy().into_owned();
-        run_cli(
+        self.one_shot(
+            &format!("send-{file_tag}"),
             &[
                 "send",
                 &src_text,
@@ -1155,6 +2120,15 @@ impl DaemonChain {
             ],
             Duration::from_secs(180),
         )
+    }
+}
+
+/// The chain's last moment: after it, its fields go in their order — the
+/// processes, which are over and only let go of, then the list, then the
+/// directory.
+impl Drop for DaemonChain {
+    fn drop(&mut self) {
+        self.sends.step("chain released");
     }
 }
 
@@ -1173,11 +2147,11 @@ impl DaemonChain {
 /// parallel completion (CI runs 43029286253/43069873077/43077330860 each
 /// tripped a different ambiguity). Serial-vs-parallel semantics live in
 /// the ORDER alone.
-fn job_concurrency(owner: &Proc) -> (usize, usize) {
+fn job_concurrency(owner_events: &str) -> (usize, usize) {
     let mut in_flight = 0usize;
     let mut max_in_flight = 0usize;
     let mut started = 0usize;
-    for line in owner.stdout.snapshot() {
+    for line in owner_events.lines() {
         if line.contains("\"type\":\"job_started\"") {
             started += 1;
             in_flight += 1;
@@ -1189,6 +2163,163 @@ fn job_concurrency(owner: &Proc) -> (usize, usize) {
     (max_in_flight, started)
 }
 
+/// The final verdict of the matrix tests, read from one frozen copy of the
+/// chain: two jobs completed, and the most that were in flight at once —
+/// overlapping for the cross-code matrix, never more than one for the
+/// others. A failure prints that same copy (plan of 2026-11-28, round 23,
+/// section F: the count and the report cannot disagree).
+fn check_concurrency(frozen: &Frozen, owner: &str, overlapping: bool) {
+    let owner = frozen.process(owner).unwrap_or_else(|| {
+        panic!(
+            "the owner {owner:?} is not among the frozen processes:\n{}",
+            frozen.render()
+        )
+    });
+    let (max_in_flight, started) = job_concurrency(&owner.out_text());
+    assert_eq!(
+        started,
+        2,
+        "two completed tasks; the owner's events and the chain:\n{}",
+        frozen.render()
+    );
+    if overlapping {
+        assert!(
+            max_in_flight >= 2,
+            "cross-code tasks must run concurrently (max in-flight {max_in_flight}):\n{}",
+            frozen.render()
+        );
+    } else {
+        assert!(
+            max_in_flight <= 1,
+            "same-code tasks must be serialized (max in-flight {max_in_flight}):\n{}",
+            frozen.render()
+        );
+    }
+}
+
+/// The failure of one send of the chain: the panic — on the thread that
+/// holds the chain — with how the send ended, and the send next to
+/// `one_shots` (every one-shot the chain started, this one included) and
+/// this thread's processes, frozen once and redacted (plan of 2026-11-28,
+/// round 23, section F).
+fn send_failed(label: &str, sent: &RunOutcome, one_shots: &[(&str, &LineLog)]) -> ! {
+    panic!(
+        "{label} send failed ({}):\n{}",
+        sent.class(),
+        sent.frozen_next_to(one_shots).render()
+    )
+}
+
+/// One-shots as a report lists them.
+fn listed(one_shots: &[(String, LineLog)]) -> Vec<(&str, &LineLog)> {
+    one_shots
+        .iter()
+        .map(|(label, log)| (label.as_str(), log))
+        .collect()
+}
+
+/// What a thread that panicked said, when it said something.
+fn said(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(text) = payload.downcast_ref::<String>() {
+        return text.clone();
+    }
+    if let Some(text) = payload.downcast_ref::<&str>() {
+        return (*text).to_string();
+    }
+    "something that is neither a String nor a &str".to_string()
+}
+
+/// A chain for as long as the test thread runs it, with the threads that
+/// send for it. The send threads started and not yet waited for are the
+/// guard's: a failure on the test thread finds them here. However that
+/// thread goes — back, or through a panic — the chain ends the same way:
+/// its list closes, its processes are stopped and reaped, the send threads
+/// are waited for, and the chain itself goes last (plan of 2026-11-28,
+/// round 23, section F). Not covered: the test binary itself killed or
+/// crashed, which unwinds nothing.
+struct RunningChain {
+    chain: Arc<DaemonChain>,
+    /// Started and not yet taken, in the order they were started.
+    sends: Vec<(&'static str, std::thread::JoinHandle<RunOutcome>)>,
+}
+
+impl RunningChain {
+    fn spawn(
+        tag: &str,
+        codes: usize,
+        redeemers: usize,
+        same_code: &str,
+        cross_code: &str,
+    ) -> RunningChain {
+        RunningChain {
+            chain: Arc::new(DaemonChain::spawn(
+                tag, codes, redeemers, same_code, cross_code,
+            )),
+            sends: Vec::new(),
+        }
+    }
+
+    /// Start one thread for the guard: it runs `run`, and what it brings
+    /// back is waited for by [`Self::sends_ended_well`] — or by the guard
+    /// when the test thread goes first.
+    fn start(&mut self, label: &'static str, run: impl FnOnce() -> RunOutcome + Send + 'static) {
+        self.sends.push((label, std::thread::spawn(run)));
+    }
+
+    /// Start one real send on a thread of its own, `delay` from now.
+    fn send(
+        &mut self,
+        label: &'static str,
+        redeemer: usize,
+        file_tag: usize,
+        bytes: usize,
+        delay: Duration,
+    ) {
+        let chain = Arc::clone(&self.chain);
+        self.start(label, move || {
+            std::thread::sleep(delay);
+            chain.send_from_file(redeemer, file_tag, bytes)
+        });
+    }
+
+    /// Wait for the threads the guard holds, in the order they were
+    /// started. The first send that did not end well is the panic, with how
+    /// it ended and every send next to the chain, frozen once; so is a
+    /// thread that panicked. The threads not yet taken stay the guard's.
+    fn sends_ended_well(&mut self) {
+        while !self.sends.is_empty() {
+            let (label, thread) = self.sends.remove(0);
+            let sent = thread.join().unwrap_or_else(|payload| {
+                panic!(
+                    "the thread of {label} panicked; {}:\n{}",
+                    redact(&said(payload.as_ref())),
+                    self.chain.report()
+                )
+            });
+            if !sent.success {
+                send_failed(label, &sent, &listed(&self.chain.one_shots()));
+            }
+        }
+    }
+}
+
+impl std::ops::Deref for RunningChain {
+    type Target = DaemonChain;
+    fn deref(&self) -> &DaemonChain {
+        &self.chain
+    }
+}
+
+impl Drop for RunningChain {
+    fn drop(&mut self) {
+        self.chain.stop();
+        for (_, thread) in self.sends.drain(..) {
+            let _ = thread.join();
+        }
+        self.chain.sends.step("threads joined");
+    }
+}
+
 /// Test 4 — same-code serial: one owner code, two redeemers sending to
 /// the owner simultaneously; the owner's two task activity intervals
 /// must NOT overlap (contract §2: each code holds at most one active
@@ -1196,37 +2327,15 @@ fn job_concurrency(owner: &Proc) -> (usize, usize) {
 /// ordering, not merely both jobs finishing.
 #[tokio::test]
 async fn same_code_serial_two_redeemers_never_overlap() {
-    let chain = Arc::new(DaemonChain::spawn("same-code", 1, 2, "serial", "parallel"));
-    let owner = &chain.owner;
-
-    let first = {
-        let chain = Arc::clone(&chain);
-        std::thread::spawn(move || chain.send_from(0, 2 * 1024 * 1024))
-    };
-    let second = {
-        let chain = Arc::clone(&chain);
-        std::thread::spawn(move || chain.send_from(1, 2 * 1024 * 1024))
-    };
-    for (label, outcome) in [("redeemer-0", first), ("redeemer-1", second)] {
-        let sent = outcome.join().expect("send thread");
-        assert!(
-            sent.success,
-            "{label} send failed:\n{}\n{}\n{}",
-            redact(&sent.stdout),
-            redact(&sent.stderr),
-            live_report()
-        );
-    }
-
-    owner
+    let mut chain = RunningChain::spawn("same-code", 1, 2, "serial", "parallel");
+    chain.send("redeemer-0", 0, 0, 2 * 1024 * 1024, Duration::ZERO);
+    chain.send("redeemer-1", 1, 1, 2 * 1024 * 1024, Duration::ZERO);
+    chain.sends_ended_well();
+    chain
+        .owner
         .stdout
         .wait_count("\"type\":\"job_done\"", 2, Duration::from_secs(30));
-    let (max_in_flight, started) = job_concurrency(owner);
-    assert_eq!(started, 2, "two completed tasks");
-    assert!(
-        max_in_flight <= 1,
-        "same-code tasks must be serialized (max in-flight {max_in_flight})"
-    );
+    check_concurrency(&frozen_live(), "same-code-owner", false);
 }
 
 /// Test 5 — cross-code parallel: two codes, one redeemer each, both
@@ -1235,37 +2344,15 @@ async fn same_code_serial_two_redeemers_never_overlap() {
 /// default `cross_code = parallel`).
 #[tokio::test]
 async fn cross_code_parallel_two_redeemers_overlap() {
-    let chain = Arc::new(DaemonChain::spawn("cross-code", 2, 2, "serial", "parallel"));
-    let owner = &chain.owner;
-
-    let first = {
-        let chain = Arc::clone(&chain);
-        std::thread::spawn(move || chain.send_from(0, 4 * 1024 * 1024))
-    };
-    let second = {
-        let chain = Arc::clone(&chain);
-        std::thread::spawn(move || chain.send_from(1, 4 * 1024 * 1024))
-    };
-    for (label, outcome) in [("redeemer-0", first), ("redeemer-1", second)] {
-        let sent = outcome.join().expect("send thread");
-        assert!(
-            sent.success,
-            "{label} send failed:\n{}\n{}\n{}",
-            redact(&sent.stdout),
-            redact(&sent.stderr),
-            live_report()
-        );
-    }
-
-    owner
+    let mut chain = RunningChain::spawn("cross-code", 2, 2, "serial", "parallel");
+    chain.send("redeemer-0", 0, 0, 4 * 1024 * 1024, Duration::ZERO);
+    chain.send("redeemer-1", 1, 1, 4 * 1024 * 1024, Duration::ZERO);
+    chain.sends_ended_well();
+    chain
+        .owner
         .stdout
         .wait_count("\"type\":\"job_done\"", 2, Duration::from_secs(30));
-    let (max_in_flight, started) = job_concurrency(owner);
-    assert_eq!(started, 2, "two completed tasks");
-    assert!(
-        max_in_flight >= 2,
-        "cross-code tasks must run concurrently (max in-flight {max_in_flight})"
-    );
+    check_concurrency(&frozen_live(), "cross-code-owner", true);
 }
 
 /// Test 6 — dual-end policy intersection (contract §2: "两端策略取交
@@ -1274,43 +2361,686 @@ async fn cross_code_parallel_two_redeemers_overlap() {
 /// under one code must still be serialized by the receiver.
 #[tokio::test]
 async fn dual_policy_intersection_serializes_same_code_sends() {
-    let chain = Arc::new(DaemonChain::spawn("intersect", 1, 1, "serial", "parallel"));
-    let owner = &chain.owner;
+    let mut chain = RunningChain::spawn("intersect", 1, 1, "serial", "parallel");
+    // Give the first send a moment to reach admission first; the assertion
+    // is about the receiver serializing them, not about winning a connect
+    // race.
+    chain.send("send-1", 0, 0, 2 * 1024 * 1024, Duration::ZERO);
+    chain.send("send-2", 0, 1, 2 * 1024 * 1024, Duration::from_millis(300));
+    chain.sends_ended_well();
+    chain
+        .owner
+        .stdout
+        .wait_count("\"type\":\"job_done\"", 2, Duration::from_secs(30));
+    check_concurrency(&frozen_live(), "intersect-owner", false);
+}
 
-    let first = {
-        let chain = Arc::clone(&chain);
-        std::thread::spawn(move || chain.send_from(0, 2 * 1024 * 1024))
+/// What a thread's three counters moved by: for the tests that read them.
+fn cost(before: (u32, u32, u32), after: (u32, u32, u32)) -> (u32, u32, u32) {
+    (after.0 - before.0, after.1 - before.1, after.2 - before.2)
+}
+
+/// One process's part of a report: from its heading up to the next one.
+fn section<'a>(text: &'a str, name: &str) -> &'a str {
+    let heading = format!("--- {name} (");
+    let from = text
+        .find(&heading)
+        .unwrap_or_else(|| panic!("no process {name:?} in the report:\n{text}"));
+    let rest = &text[from..];
+    let to = rest[1..].find("\n--- ").map_or(rest.len(), |at| at + 1);
+    &rest[..to]
+}
+
+/// Plan of 2026-11-28 (round 23, sections A and F, and the supplementary
+/// plan of the same day): the chain's failure exits — a send that failed, a
+/// create that ended badly, a create that ended well and named no code, a
+/// concurrency verdict that failed — print the whole panic with none of the
+/// secrets review 22 found; every held process once, with both pipes and
+/// one exit status; the one-shot next to the chain, on the thread that
+/// judges. That thread settles, freezes and reads the registry database
+/// once per failure; the thread that ran the one-shot does none of it.
+#[test]
+fn the_chain_s_failure_exits_print_the_whole_chain_and_no_secret() {
+    use common::report::{register_registry, run_python};
+    // A synthetic task code in both forms the parser takes (the symbols
+    // are from the Crockford alphabet, as a real one's are).
+    const CODE: &str = "AKI1-0Z9Y-0Z9Y-0Z9Y-0Z9Y-0Z9Y-0Z9Y-0Z9Y-0Z9Y";
+    const UNGROUPED: &str = "AKI10Z9Y0Z9Y0Z9Y0Z9Y0Z9Y0Z9Y0Z9Y0Z9Y";
+    // Another synthetic code, valid in form: the one still in the pipe
+    // when the create's exit was first seen.
+    const LATE_CODE: &str = "AKI1-2N7C-2N7C-2N7C-2N7C-2N7C-2N7C-2N7C-2N7C";
+    // A registry database with none of a registry's tables: it can be read.
+    const MAKE_DB: &str = "import sqlite3, sys\nc = sqlite3.connect(sys.argv[1])\nc.close()\n";
+    let listening = format!(
+        "{{\"type\":\"listening\",\"addr\":\"0.0.0.0:41661\",\"port\":41661,\"fingerprint\":\"{}\",\",\"name\":\"Private Name\",\"mdns\":true,\"candidates\":[\"100.64.164.2:41661\",\"127.0.0.1:41661\"]}}",
+        "9f".repeat(32)
+    );
+    let secrets: [(&str, String); 6] = [
+        ("the task code", CODE.to_string()),
+        ("the ungrouped task code", UNGROUPED.to_string()),
+        ("the daemon's name", "Private Name".to_string()),
+        ("an external address", "100.64.164.2".to_string()),
+        ("a private directory", "Private Dir".to_string()),
+        ("a name's tail word", "Tailword".to_string()),
+    ];
+    let shown_categories = |text: &str| -> Vec<&str> {
+        secrets
+            .iter()
+            .filter(|(_, secret)| text.contains(secret.as_str()))
+            .map(|(category, _)| *category)
+            .collect()
     };
-    let second = {
-        let chain = Arc::clone(&chain);
+    let owner = LineLog::synthetic(
+        "cross-code-owner",
+        &[
+            listening,
+            "[task] the peer wants to send 1 file(s) (1 KiB under \"192.0.2.7 Tailword\") into C:\\Private Dir\\leaf".to_string(),
+        ],
+        &[],
+        false,
+        Watched::Running,
+    );
+    let registry = LineLog::synthetic(
+        "cross-code",
+        &[],
+        &["redeem from 1a2b3c4d begun under code revision 1 (pairing a5a5a5a5)".to_string()],
+        false,
+        Watched::Running,
+    );
+    hold(&owner);
+    hold(&registry);
+    // Another send of the same matrix, still in flight when this one failed.
+    let other_send = LineLog::synthetic(
+        "send-1",
+        &[format!(
+            "sending 1 path(s) to peer 9f9f; in C:\\Private Dir, {UNGROUPED}"
+        )],
+        &[],
+        false,
+        Watched::Running,
+    );
+
+    // Three real one-shots, each on a thread of its own: a send that has
+    // no source to send, a create no registry answers, and a command that
+    // ends well and names no code (`--version`: a create cannot be made to
+    // end well without its code; this stands in for its exit and output).
+    let scratch = tempfile::tempdir().expect("tempdir");
+    let path = |name: &str| scratch.path().join(name).to_string_lossy().into_owned();
+    let on_a_thread = |tag: &'static str, args: Vec<String>| {
         std::thread::spawn(move || {
-            // Give the first send a moment to reach admission first; the
-            // assertion is about the receiver serializing them, not about
-            // winning a connect race. Distinct file tag: same redeemer,
-            // but rewriting the first send's source mid-transfer would
-            // (correctly) trip the sender's source-mutation check.
-            std::thread::sleep(Duration::from_millis(300));
-            chain.send_from_file(0, 1, 2 * 1024 * 1024)
+            let args: Vec<&str> = args.iter().map(String::as_str).collect();
+            run_cli(tag, &args, Duration::from_secs(30), None)
         })
+        .join()
+        .expect("the thread of the one-shot")
     };
-    for (label, outcome) in [("send-1", first), ("send-2", second)] {
-        let sent = outcome.join().expect("send thread");
-        assert!(
-            sent.success,
-            "{label} failed:\n{}\n{}\n{}",
-            redact(&sent.stdout),
-            redact(&sent.stderr),
-            live_report()
+    let fp = "11".repeat(32);
+    let failed_send = on_a_thread(
+        "late-send",
+        [
+            "send",
+            &path("not-there.bin"),
+            "--to",
+            "127.0.0.1:1",
+            "--fp",
+            &fp,
+            "--id-dir",
+            &path("sender"),
+            "--timeout",
+            "5",
+        ]
+        .map(String::from)
+        .to_vec(),
+    );
+    let failed_create = on_a_thread(
+        "invite-create",
+        [
+            "invite",
+            "create",
+            "--long-lived",
+            "--id-dir",
+            &path("owner"),
+            "--server",
+            "127.0.0.1:1",
+            "--registry-fp",
+            &fp,
+        ]
+        .map(String::from)
+        .to_vec(),
+    );
+    let codeless = on_a_thread("invite-create", ["--version"].map(String::from).to_vec());
+    assert!(!failed_send.success, "a send without its source fails");
+    assert!(!failed_create.success, "a create no registry answers fails");
+    assert!(
+        codeless.success,
+        "the stand-in for a codeless create ends well"
+    );
+    for run in [&failed_send, &failed_create, &codeless] {
+        assert_eq!(
+            run.own_counts,
+            (0, 0, 0),
+            "what the thread that ran {} settled, froze and read",
+            run.name()
         );
     }
 
-    owner
-        .stdout
-        .wait_count("\"type\":\"job_done\"", 2, Duration::from_secs(30));
-    let (max_in_flight, started) = job_concurrency(owner);
-    assert_eq!(started, 2, "two completed tasks");
+    // No registry on the thread that judges: one settle, one freeze, no
+    // read — and the report says why it has no snapshot.
+    let (without, text) = std::thread::spawn(|| {
+        let sent = RunOutcome {
+            started: true,
+            success: false,
+            stdout: format!("sending 1 path(s) to peer 9f9f; in /lab/x,{UNGROUPED}"),
+            stderr: format!("Error: invite redeem C:\\Private Dir\\{UNGROUPED}"),
+            log: LineLog::synthetic(
+                "redeemer-1 send",
+                &[format!(
+                    "sending 1 path(s) to peer 9f9f; in /lab/x,{UNGROUPED}"
+                )],
+                &[format!("Error: invite redeem C:\\Private Dir\\{UNGROUPED}")],
+                true,
+                Watched::Exited(exit_status(1)),
+            ),
+            own_counts: (0, 0, 0),
+        };
+        let before = counts();
+        let text = panic_text(|| send_failed("redeemer-1", &sent, &[]));
+        (cost(before, counts()), text)
+    })
+    .join()
+    .expect("the thread without a registry");
+    assert_eq!(without, (1, 1, 0), "without a database nothing is read");
     assert!(
-        max_in_flight <= 1,
-        "the receiver's serial policy must win the intersection (max in-flight {max_in_flight})"
+        text.contains("not taken: no registry database was registered on this thread"),
+        "{text}"
     );
+    assert!(
+        text.starts_with("redeemer-1 send failed (it ended with "),
+        "{text}"
+    );
+    assert_eq!(text.matches("--- redeemer-1 send (").count(), 1, "{text}");
+    let shown = shown_categories(&text);
+    assert!(
+        shown.is_empty(),
+        "without a registry the failure shows: {shown:?}"
+    );
+
+    // A registry database this thread can read.
+    let db = scratch.path().join("registry.db");
+    let made =
+        run_python(&["-c", MAKE_DB, &db.to_string_lossy()]).expect("the snapshot's interpreter");
+    assert!(
+        made.success(),
+        "the interpreter could not make the database"
+    );
+    register_registry(&registry, db);
+
+    // Each failure exit runs on this thread and is read the same way.
+    fn judged(exit: impl FnOnce()) -> (String, (u32, u32, u32)) {
+        let before = counts();
+        let text = panic_text(exit);
+        (text, cost(before, counts()))
+    }
+    // A send that failed: the real one-shot that ran on another thread,
+    // next to the send still in flight and to the chain.
+    let (send, send_cost) =
+        judged(|| send_failed("redeemer-0", &failed_send, &[("send-1", &other_send)]));
+    // A create that ended badly; one that ended well and named no code.
+    let (create, create_cost) = judged(|| {
+        created_code(failed_create.clone());
+    });
+    let (codeless_text, codeless_cost) = judged(|| {
+        created_code(codeless.clone());
+    });
+    // A concurrency verdict that failed: two in flight where one at a time
+    // was required.
+    let events = [
+        "{\"type\":\"job_started\"}",
+        "{\"type\":\"job_started\"}",
+        "{\"type\":\"job_done\"}",
+        "{\"type\":\"job_done\"}",
+    ]
+    .map(String::from);
+    let serial_owner = LineLog::synthetic("serial-owner", &events, &[], false, Watched::Running);
+    hold(&serial_owner);
+    let (verdict, verdict_cost) =
+        judged(|| check_concurrency(&frozen_live(), "serial-owner", false));
+
+    assert!(
+        send.starts_with("redeemer-0 send failed (it ended with "),
+        "{send}"
+    );
+    for heading in [
+        "--- late-send (",
+        "--- send-1 (",
+        "--- cross-code-owner (",
+        "--- cross-code (",
+    ] {
+        assert_eq!(
+            send.matches(heading).count(),
+            1,
+            "{heading} in the send's failure:\n{send}"
+        );
+    }
+    // The real one-shot: both pipes, one exit status, to its last line.
+    let own = section(&send, "late-send");
+    assert!(
+        own.contains(" out: ") && own.contains(" err: "),
+        "both pipes of the one-shot:\n{own}"
+    );
+    assert_eq!(own.matches("exit status: ").count(), 1, "{own}");
+    let last = failed_send
+        .log
+        .lines_of(Stream::Stderr)
+        .pop()
+        .map(|line| line.text)
+        .expect("the send wrote an error");
+    assert!(
+        own.contains(&redact(&last)),
+        "the last line of the one-shot, {last:?}, is not in:\n{own}"
+    );
+    assert!(
+        create.starts_with("invite create failed (it ended with "),
+        "{create}"
+    );
+    assert_eq!(create.matches("--- invite-create (").count(), 1, "{create}");
+    assert!(
+        codeless_text
+            .starts_with("invite create ended well but its output names no AKI1- code line"),
+        "{codeless_text}"
+    );
+    assert!(
+        verdict.contains("same-code tasks must be serialized (max in-flight 2)"),
+        "{verdict}"
+    );
+    for (exit, text, costed) in [
+        ("the send", &send, send_cost),
+        ("the create that ended badly", &create, create_cost),
+        (
+            "the create that named no code",
+            &codeless_text,
+            codeless_cost,
+        ),
+        ("the concurrency verdict", &verdict, verdict_cost),
+    ] {
+        assert_eq!(
+            costed,
+            (1, 1, 1),
+            "what the judging thread settled, froze and read for {exit}"
+        );
+        assert!(
+            text.contains("read from +") && text.contains("\"ok\": true"),
+            "the database of this thread's registry, read, in {exit}:\n{text}"
+        );
+        for heading in ["--- cross-code-owner (", "--- cross-code ("] {
+            assert_eq!(
+                text.matches(heading).count(),
+                1,
+                "{heading} twice in {exit}"
+            );
+        }
+        let shown = shown_categories(text);
+        assert!(shown.is_empty(), "{exit} shows: {shown:?}");
+    }
+
+    // The code was still in the pipe when the exit was first seen: it is
+    // read again from the frozen create, in the one freeze.
+    let late = RunOutcome {
+        started: true,
+        success: true,
+        stdout: String::new(),
+        stderr: String::new(),
+        log: LineLog::synthetic(
+            "invite-create",
+            &["all set".to_string(), LATE_CODE.to_string()],
+            &[],
+            true,
+            Watched::Exited(exit_status(0)),
+        ),
+        own_counts: (0, 0, 0),
+    };
+    let before = counts();
+    let code = created_code(late.clone());
+    assert_eq!(cost(before, counts()), (1, 1, 1));
+    assert_eq!(code.display, LATE_CODE);
+    // Seen at the first read: nothing is settled, frozen or read.
+    let seen = RunOutcome {
+        stdout: LATE_CODE.to_string(),
+        ..late
+    };
+    let before = counts();
+    let code = created_code(seen);
+    assert_eq!(cost(before, counts()), (0, 0, 0));
+    assert_eq!(code.display, LATE_CODE);
+
+    // The verdict that passed reads the same copy; the count is the count.
+    let frozen = frozen_live();
+    check_concurrency(&frozen, "serial-owner", true);
+    assert_eq!(job_concurrency(&events.join("\n")), (2, 2));
+    assert_eq!(job_concurrency(""), (0, 0));
+}
+
+/// Plan of 2026-11-28 (supplementary): one failure is one freeze, however
+/// its processes are listed — the same instance twice, the bare stderr of
+/// a process listed, another process of the same name — and the frozen
+/// copy reads nothing more when it is rendered again. The registry's
+/// decisions are those since its cursor; its database is read once.
+#[test]
+fn one_failure_freezes_once_however_its_processes_are_listed() {
+    use common::report::{frozen_live_with, register_registry, run_python, set_decision_cursor};
+    const MAKE_DB: &str = "import sqlite3, sys\nc = sqlite3.connect(sys.argv[1])\nc.close()\n";
+    let ended = |name: &str, lines: &[String]| {
+        LineLog::synthetic(name, lines, &[], true, Watched::Exited(exit_status(0)))
+    };
+    let first = ended("send-1", &["the first send".to_string()]);
+    // The same process by its bare stderr: another view of it.
+    let bare = LineLog {
+        state: Arc::clone(first.stderr.as_ref().expect("a stderr")),
+        stderr: None,
+        name: Some("send-1 (stderr)".to_string()),
+        exit: first.exit.clone(),
+    };
+    // Another process that happens to have the same name.
+    let namesake = ended("send-1", &["another process of the same name".to_string()]);
+    let registry = LineLog::synthetic(
+        "registry",
+        &["v2 pairing registry on tls 127.0.0.1:41661 (db <path>)".to_string()],
+        &[
+            "v2 registry server listening on tls 127.0.0.1:41661 (registry 9f9f9f9f)".to_string(),
+            "redeem from 1a2b3c4d begun under code revision 1, 89999 ms before its deadline (pairing a5a5a5a5)".to_string(),
+            "pairing a5a5a5a5 notice 1 to the redeemer 1a2b3c4d: explicit abort by the other participant; enqueued (connection 4)".to_string(),
+        ],
+        false,
+        Watched::Running,
+    );
+    let owner = LineLog::synthetic(
+        "owner",
+        &["{\"type\":\"listening\"}".to_string()],
+        &[],
+        false,
+        Watched::Running,
+    );
+    hold(&first);
+    hold(&owner);
+    hold(&registry);
+    let scratch = tempfile::tempdir().expect("tempdir");
+    let db = scratch.path().join("registry.db");
+    let made =
+        run_python(&["-c", MAKE_DB, &db.to_string_lossy()]).expect("the snapshot's interpreter");
+    assert!(
+        made.success(),
+        "the interpreter could not make the database"
+    );
+    register_registry(&registry, db);
+    set_decision_cursor(&registry, 1);
+
+    let listed = [
+        ("send-1", &first),
+        ("send-1", &first),
+        ("send-1 (stderr)", &bare),
+        ("send-1", &namesake),
+    ];
+    let before = counts();
+    let frozen = frozen_live_with(&listed);
+    assert_eq!(cost(before, counts()), (1, 1, 1));
+    let text = frozen.render();
+    frozen.render();
+    assert_eq!(cost(before, counts()), (1, 1, 1), "rendering reads nothing");
+
+    let names: Vec<&str> = frozen
+        .processes
+        .iter()
+        .map(|process| process.name.as_str())
+        .collect();
+    assert_eq!(
+        names,
+        ["send-1", "owner", "registry", "send-1"],
+        "each process once, however it is listed; two processes of one name both stay"
+    );
+    assert_eq!(text.matches("--- send-1 (").count(), 2, "{text}");
+    assert!(!text.contains("--- send-1 (stderr)"), "{text}");
+    // The first send keeps its stdout: the bare view was not the one kept.
+    assert!(
+        section(&text, "send-1").contains("the first send"),
+        "{text}"
+    );
+    assert!(text.contains("another process of the same name"), "{text}");
+    assert!(
+        text.contains("--- registry decisions and notices from its stderr line 1 on"),
+        "{text}"
+    );
+    assert!(
+        text.contains("\"ok\": true"),
+        "the database of this thread's registry, read:\n{text}"
+    );
+}
+
+/// Plan of 2026-11-28 (supplementary): a test that fails while another of
+/// its threads still holds its chain — with a one-shot of the chain in
+/// flight — leaves no process of the chain behind. The roles are synthetic
+/// and the processes are real: four `ak-cli stun-server` and one one-shot
+/// in flight, all started through the list and the guard the three matrix
+/// tests use. "Ended" is read on the five original handles: a handle
+/// answers `try_wait` with a status once its process is gone. A launch
+/// that arrives after the chain ended must start nothing. The test brings
+/// every process down itself, red or green: nothing of it outlives it. The
+/// failing thread fails through a real failure exit, so the order is
+/// observed too: the diagnostics are frozen before anything is stopped;
+/// then the list closes, the processes end, the threads are waited for,
+/// and the chain goes last.
+#[test]
+fn matrix_guard_reaps_children_while_a_worker_holds_the_chain() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    const MARKER: &str = "the test failed on purpose (marker 6d1c)";
+    const WAIT: Duration = Duration::from_secs(60);
+    const STAND_IN: [&str; 5] = ["stun-server", "--bind", "127.0.0.1", "--port", "0"];
+    type Child = Arc<Mutex<std::process::Child>>;
+    /// Sets its flag when it goes, also on a panic: what a waiting thread
+    /// is released by.
+    struct Release(Arc<AtomicBool>);
+    impl Drop for Release {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+    fn wait_for(flag: &AtomicBool) -> bool {
+        let until = Instant::now() + WAIT;
+        while Instant::now() < until {
+            if flag.load(Ordering::SeqCst) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        false
+    }
+    /// What the process of a handle is, read on the handle itself.
+    fn state(child: &Child) -> &'static str {
+        match child
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .try_wait()
+        {
+            Ok(None) => "running",
+            Ok(Some(_)) => "ended",
+            Err(_) => "unknown",
+        }
+    }
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let dir = tmp.path().to_path_buf();
+    let holder_go = Arc::new(AtomicBool::new(false));
+    let late_go = Arc::new(AtomicBool::new(false));
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel::<(Vec<Child>, Sends)>();
+    let (holder_ready_tx, holder_ready_rx) = std::sync::mpsc::channel::<()>();
+    let (holder_done_tx, holder_done_rx) = std::sync::mpsc::channel::<()>();
+    let (gone_tx, gone_rx) = std::sync::mpsc::channel::<String>();
+    let (late_tx, late_rx) = std::sync::mpsc::channel::<(RunOutcome, u32)>();
+    let began = Instant::now();
+    // The chain's list, kept past the chain: how the chain ended is read
+    // in it once every thread is done.
+    let mut ended = None;
+    std::thread::scope(|scope| {
+        let _holder_goes = Release(Arc::clone(&holder_go));
+        let _late_goes = Release(Arc::clone(&late_go));
+        let holder_flag = Arc::clone(&holder_go);
+        let late_flag = Arc::clone(&late_go);
+        // The thread that plays the test thread: it holds the chain, and
+        // it fails.
+        let player = scope.spawn(move || {
+            let chain = Arc::new(DaemonChain::of_waiters("left-behind", tmp));
+            // The holder: its own reference, let go only when told to.
+            scope.spawn({
+                let held = Arc::clone(&chain);
+                move || {
+                    holder_ready_tx.send(()).expect("the holder is heard");
+                    wait_for(&holder_flag);
+                    drop(held);
+                    holder_done_tx.send(()).expect("the holder is heard");
+                }
+            });
+            // The guard the matrix tests use: it owns the chain from here.
+            let mut guard = RunningChain {
+                chain: Arc::clone(&chain),
+                sends: Vec::new(),
+            };
+            // A one-shot of the chain in flight, on a thread the guard
+            // owns — as a send is.
+            {
+                let chain = Arc::clone(&chain);
+                guard.start("stand-in", move || {
+                    chain.one_shot("stand-in", &STAND_IN, Duration::from_secs(180))
+                });
+            }
+            // A launch that arrives once the chain has ended.
+            scope.spawn({
+                let chain = Arc::clone(&chain);
+                move || {
+                    wait_for(&late_flag);
+                    let run = chain.one_shot("late", &STAND_IN, Duration::from_secs(180));
+                    let ever = chain.sends.started();
+                    late_tx.send((run, ever)).expect("heard");
+                }
+            });
+            let until = Instant::now() + WAIT;
+            let in_flight = loop {
+                if let Some(in_flight) = chain.sends.last_running() {
+                    break in_flight;
+                }
+                assert!(
+                    Instant::now() < until,
+                    "the one-shot in flight was not started"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            };
+            in_flight.log.wait_for("stun responder on udp", WAIT);
+            let handles: Vec<Child> = [
+                Arc::clone(&chain.registry.proc.child),
+                Arc::clone(&chain.owner.child),
+                Arc::clone(&chain.redeemers[0].child),
+                Arc::clone(&chain.redeemers[1].child),
+                in_flight.child,
+            ]
+            .into();
+            holder_ready_rx
+                .recv_timeout(WAIT)
+                .expect("the holder holds");
+            ready_tx
+                .send((handles, chain.sends.clone()))
+                .expect("heard");
+            // The test thread fails through a real failure exit — its
+            // diagnostics are frozen first — and the guard goes with it.
+            let chain_of_the_failure = Arc::clone(&chain);
+            let text = panic_text(move || {
+                let _guard = guard;
+                let one_shots = chain_of_the_failure.one_shots();
+                send_failed(
+                    MARKER,
+                    &RunOutcome::not_started("late-send"),
+                    &listed(&one_shots),
+                );
+            });
+            gone_tx.send(text).expect("heard");
+        });
+        // The list outlives the chain: it is read once every thread is done.
+        let (handles, list) = ready_rx
+            .recv_timeout(WAIT)
+            .expect("the player reports its five");
+        ended = Some(list);
+        let ready_after = began.elapsed();
+        let before: Vec<&str> = handles.iter().map(state).collect();
+        let gone = gone_rx.recv_timeout(WAIT);
+        let gone_after = began.elapsed();
+        // The holder was not let go: it still holds the chain.
+        let holder_still_holds = holder_done_rx.try_recv().is_err();
+        let after: Vec<&str> = handles.iter().map(state).collect();
+        // A launch that arrives now, with the chain ended.
+        late_go.store(true, Ordering::SeqCst);
+        let late = late_rx.recv_timeout(WAIT);
+        // The fallback, red or green: nothing of this test outlives it.
+        for child in &handles {
+            let _ = Proc::stop_child(child);
+        }
+        holder_go.store(true, Ordering::SeqCst);
+        let holder_dropped = holder_done_rx.recv_timeout(WAIT);
+        let played = player.join();
+        let late = late.unwrap_or_else(|_| {
+            panic!(
+                "the late launch was not reported (the five were ready {ready_after:?} after \
+                 the test began, the failing test thread was gone {gone_after:?} after it)"
+            )
+        });
+        eprintln!(
+            "observations: the five were ready {ready_after:?} after the test began and the \
+             failing test thread was gone {gone_after:?} after it; on their handles before \
+             {before:?}, after {after:?}; through the list {} one-shot(s) were ever started",
+            late.1
+        );
+        assert!(
+            before.iter().all(|state| *state == "running"),
+            "the five were running before: {before:?}"
+        );
+        assert!(
+            gone.as_deref().is_ok_and(|text| text.contains(MARKER)),
+            "the test thread failed with its marker: {gone:?}"
+        );
+        assert!(
+            holder_still_holds,
+            "the holder had let go before the five were read again"
+        );
+        assert_eq!(
+            after, ["ended"; 5],
+            "after the failing test thread went, on the five handles"
+        );
+        assert!(
+            !late.0.started && !late.0.success,
+            "a launch after the chain ended started a command: {}",
+            late.0.class()
+        );
+        assert_eq!(
+            late.1, 1,
+            "only the one-shot in flight was ever started through the list"
+        );
+        assert!(holder_dropped.is_ok(), "the holder let go");
+        assert!(played.is_ok(), "the player ended");
+    });
+    // The order the plan names, as it happened: nothing is stopped before
+    // the diagnostics are frozen, the list closes first, the threads are
+    // waited for after the processes, and the chain goes last.
+    let (steps, freezes) = ended.expect("the player reported").in_order();
+    eprintln!("observations: the chain ended in the order {steps:?}, with {freezes:?} report(s) frozen before its list closed");
+    assert_eq!(
+        steps,
+        [
+            "list closed",
+            "processes stopped",
+            "threads joined",
+            "chain released"
+        ],
+        "the order the chain ended in"
+    );
+    assert_eq!(
+        freezes,
+        Some(1),
+        "the failure's diagnostics were frozen before the chain began to end"
+    );
+    assert!(!dir.exists(), "the chain's directory went with the chain");
 }

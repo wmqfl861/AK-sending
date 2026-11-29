@@ -36,6 +36,15 @@ paths are printed. The database is opened with `mode=ro` and every read runs
 inside one deferred transaction, so the picture is consistent and no byte is
 changed.
 
+The `file:` URI it is opened with is built here for a plain local path -- on
+Windows a drive's absolute path or one without a drive, elsewhere any path
+that does not begin with two slashes -- percent-encoded once with
+`urllib.parse` alone. A path of another shape (a UNC share, an extended
+`\\\\?\\` path, ...) is converted by the standard library's `pathname2url`,
+which is imported for that path alone. `urllib.request` brings in
+`http.client` and `ssl` and was most of what the interpreter loaded at
+start-up; a plain path no longer loads it.
+
 Usage
 -----
     python -I scripts/t03_pairing_snapshot.py <db-path> [--about ALIAS=PREFIX ...]
@@ -53,7 +62,7 @@ import os
 import sqlite3
 import sys
 import time
-import urllib.request
+from urllib.parse import quote_from_bytes
 
 MAX_ROWS = 64
 TRANSACTION_FLAGS = (
@@ -69,14 +78,51 @@ TRANSACTION_FLAGS = (
 )
 
 
+def _standard_uri(path) -> str:
+    """The URI as the standard library's `pathname2url` builds it.
+
+    `urllib.request` brings in `http.client` and `ssl`, so it is imported
+    here: for the one path that needs it, never for a plain one.
+    """
+    import urllib.request
+
+    return "file:" + urllib.request.pathname2url(path) + "?mode=ro"
+
+
 def _read_only_uri(path: str) -> str:
     """`file:` URI that opens an existing database without creating it.
 
-    `pathname2url` percent-encodes the path once: a literal `%` becomes
-    `%25`. Encoding its result again would turn that into `%2525` (and a
-    space's `%20` into `%2520`) and make SQLite look for another file.
+    The path is percent-encoded ONCE: a literal `%` becomes `%25` and a space
+    `%20`. Encoding the result again would turn those into `%2525` and
+    `%2520` and make SQLite look for another file.
+
+    A plain local path is encoded here with `urllib.parse` alone, to the URI
+    the standard library makes of it. On Windows that is a drive's absolute
+    path (`C:\\dir\\db`, either separator, the drive in upper case) or a path
+    without a drive. Anywhere else it is every path that does not begin with
+    two slashes. A path of another shape -- a UNC share, an extended `\\\\?\\`
+    path, one relative to the current directory of its drive (`C:dir`), one
+    with a second colon, not a `str` -- is left to the standard library's
+    conversion, imported for it alone.
     """
-    return "file:" + urllib.request.pathname2url(path) + "?mode=ro"
+    if not isinstance(path, str):
+        return _standard_uri(path)
+    if os.name == "nt":
+        plain = path.replace("\\", "/")
+        drive, tail = plain[:1], plain[2:]
+        if drive.isascii() and drive.isalpha() and plain[1:2] == ":" and tail[:1] == "/":
+            if ":" in tail:
+                return _standard_uri(path)  # a second colon names a stream: refused there
+            return "file:///" + drive.upper() + ":" + quote_from_bytes(tail.encode("utf-8"), "/") + "?mode=ro"
+        if ":" in plain or plain.startswith("//"):
+            return _standard_uri(path)
+        encoding, errors = "utf-8", "strict"  # what `urllib.parse.quote` encodes a `str` with
+    else:
+        if path[:2] == "//":
+            return _standard_uri(path)  # two leading slashes name a host
+        plain = path
+        encoding, errors = sys.getfilesystemencoding(), sys.getfilesystemencodeerrors()
+    return "file:" + quote_from_bytes(plain.encode(encoding, errors), "/") + "?mode=ro"
 
 
 def _cut_at_max(rows: list) -> tuple[list, bool]:

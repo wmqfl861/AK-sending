@@ -5,11 +5,16 @@ import hashlib
 import importlib.util
 import io
 import json
+import os
 from pathlib import Path
+import re
 import sqlite3
+import subprocess
+import sys
 import tempfile
 import unittest
 import unittest.mock
+import urllib.request
 
 script = Path(__file__).resolve().parents[1] / "t03_pairing_snapshot.py"
 spec = importlib.util.spec_from_file_location("t03_pairing_snapshot", script)
@@ -18,6 +23,29 @@ snapshot = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(snapshot)
 
 NOW = 1_800_000_000_000
+
+
+def standard_uri(path) -> str:
+    """The standard library's own conversion of a path: the reference for the script's.
+
+    The script built every URI this way (`urllib.request.pathname2url`) before it
+    encoded a plain path itself. This test module imports `urllib.request` for the
+    comparison; the script must not, for a plain path.
+    """
+    return "file:" + urllib.request.pathname2url(path) + "?mode=ro"
+
+
+def outcome(function, path):
+    """What `function(path)` returns, or the exception it raises: `(type, message)`.
+
+    Some paths are refused by a conversion: `OSError` for a Windows path with a
+    second colon, `UnicodeEncodeError` for a lone surrogate. A refusal is part of
+    the behaviour that is compared.
+    """
+    try:
+        return function(path)
+    except Exception as error:
+        return (type(error), str(error))
 
 # Only the columns the snapshot reads; constraints are irrelevant here.
 DDL = """
@@ -534,6 +562,229 @@ class SnapshotTests(unittest.TestCase):
         self.assertEqual(len(lookups), 3)
         self.assertTrue(all(begin < at < end for at, statement in enumerate(statements)
                             if statement.startswith("SELECT")))
+
+    # ---- the path: what is imported to encode it, and what becomes of each shape ----
+
+    @staticmethod
+    def _new_interpreter(*arguments, cwd=None):
+        """Exit status, stdout and stderr of a NEW `-I` interpreter (this test's own) given `arguments`."""
+        done = subprocess.run([sys.executable, "-I", *arguments], cwd=cwd, stdin=subprocess.DEVNULL, capture_output=True)
+        return done.returncode, done.stdout, done.stderr
+
+    def _assert_the_fixture(self, out):
+        """`out` is a whole snapshot of the fixture's database: one live code, two transactions, one relation."""
+        self.assertEqual(out["invite_codes"]["active_unexpired"], 1)
+        self.assertEqual(out["pairing_transactions"]["by_state"], {"aborted": 1, "committed": 1})
+        self.assertEqual(out["pairing_relations"], {"rows": 1})
+
+    def _assert_a_normal_snapshot(self, code, stdout):
+        """Exit status 0, and stdout one JSON object: the fixture's database, read whole."""
+        self.assertEqual(code, 0)
+        out = json.loads(stdout)
+        self.assertTrue(out["ok"], out)
+        self._assert_the_fixture(out)
+
+    def test_a_full_snapshot_in_a_new_interpreter_imports_no_urllib_request(self):
+        """A full snapshot of a real temporary database at a plain path, run by a NEW `-I`
+        interpreter, imports no `urllib.request`. With `http.client` and `ssl` behind it,
+        that import was most of what the interpreter loaded before its first read.
+        `-X importtime` has the interpreter list on stderr every module it imports;
+        the LIST is checked, never a duration: no number of milliseconds holds across
+        machines. Red while the script imports `urllib.request` for a plain path."""
+        self._create()
+        code, stdout, stderr = self._new_interpreter("-X", "importtime", str(script), str(self.db))
+        self._assert_a_normal_snapshot(code, stdout)
+        # One line per import, `import time:  self [us] |  cumulative [us] |  name`, a nested name indented.
+        names = [name.decode("ascii", "replace").strip()
+                 for name in re.findall(rb"^import time:\s+\d+\s+\|\s+\d+\s+\|\s*(\S[^\r\n]*)", stderr, re.M)]
+        self.assertIn("sqlite3", names, stderr)  # this run's own list
+        self.assertNotIn("urllib.request", names, "urllib.request was imported for a plain path")
+
+    # Run in a child: the script as `__main__` (what `python -I script db` does), its stdout
+    # kept aside, then what the interpreter holds in `sys.modules` once it has run.
+    MODULES_PROBE = (
+        "import contextlib, io, json, runpy, sys\n"
+        "loaded = 'urllib.request' in sys.modules  # before the script ran: the probe itself must not have\n"
+        "script, *arguments = sys.argv[1:]\n"
+        "captured = io.StringIO()\n"
+        "sys.argv = [script, *arguments]\n"
+        "code = None\n"
+        "with contextlib.redirect_stdout(captured):\n"
+        "    try:\n"
+        "        runpy.run_path(script, run_name='__main__')\n"
+        "    except SystemExit as done:\n"
+        "        code = done.code\n"
+        "sys.stdout.write(captured.getvalue())\n"
+        "print('MODULES_PROBE', json.dumps({'code': code, 'loaded_before': loaded,\n"
+        "      'loaded_after': 'urllib.request' in sys.modules}))\n"
+    )
+
+    def test_after_a_full_snapshot_in_a_new_interpreter_urllib_request_is_in_no_sys_modules(self):
+        """The same full snapshot in a NEW `-I` interpreter, read from the interpreter
+        itself: `urllib.request` is not in its `sys.modules` once the script has run.
+        A second witness to the import list, for the plain path of a real database.
+        Red while the script imports `urllib.request` for a plain path."""
+        self._create()
+        code, stdout, stderr = self._new_interpreter("-c", self.MODULES_PROBE, str(script), str(self.db))
+        self.assertEqual(stderr, b"")
+        lines = stdout.decode("utf-8").splitlines()
+        self.assertEqual(len(lines), 2, stdout)  # the snapshot, then the probe's own line
+        self._assert_a_normal_snapshot(code, lines[0].encode("utf-8"))
+        self.assertTrue(lines[1].startswith("MODULES_PROBE "), lines[1])
+        report = json.loads(lines[1][len("MODULES_PROBE "):])
+        self.assertEqual(report["code"], 0)
+        self.assertFalse(report["loaded_before"], "the probe itself loaded urllib.request: it would prove nothing")
+        self.assertFalse(report["loaded_after"], "urllib.request was in sys.modules after a snapshot of a plain path")
+
+    # Paths of the plain shape (the Windows ones are ordinary relative names elsewhere):
+    # what the script encodes itself, without `urllib.request`.
+    PLAIN_PATHS = [
+        r"C:\dir\registry.db", "C:/dir/registry.db", r"c:\DIR\Registry.DB", "C:\\", "C:/", "C:\\dir\\",
+        r"D:\a b\100%\x#y?\z\db.sqlite", r"C:\temp dir\100% done\hash#dir\缓存\a%20b\q?.db",
+        "C:/é ü ☃.db", "C:/\U0001F600.db", "C:/x~y", "C:/x@y", "C:/x+y=z&w", "C:/x[y]", "C:/\udcffx",
+        r"dir\registry.db", "dir/registry.db", r".\x.db", r"..\x.db", r"\dir\x.db", "/dir/x.db", "x.db", "/", "",
+        "/tmp/x.db", "/tmp/a b/100%#x/缓存/registry.db", "a b/100%#x.db", "x?y.db", "~/.x", "../a b/c?.db",
+    ]
+
+    def test_a_plain_path_is_encoded_once_by_urllib_parse_alone(self):
+        """A plain local path -- on Windows a drive's absolute path or one without a
+        drive, elsewhere every path that does not begin with two slashes -- is encoded
+        here, ONCE, with `urllib.parse` alone. For each of these the URI is the standard
+        library's, and `urllib.request` is not imported to build it: its import is made
+        to fail for the duration. A literal `%` is `%25`, so a name holding `%20` is
+        `%2520`: encoded twice, a space would be `%2520` and the file would not be found."""
+        self.assertEqual(snapshot._read_only_uri("a b/100%/a%20b/#x/q?.db"), "file:a%20b/100%25/a%2520b/%23x/q%3F.db?mode=ro")
+        self.assertEqual(snapshot._read_only_uri("缓存/x~y@z.db"), "file:%E7%BC%93%E5%AD%98/x~y%40z.db?mode=ro")
+        self.assertEqual(snapshot._read_only_uri(""), "file:?mode=ro")
+        if os.name == "nt":
+            # The drive in upper case, every `\\` a `/`, `///` before the drive and none without one.
+            self.assertEqual(snapshot._read_only_uri(r"c:\DIR\a b\100%\a%20b\#x\q?.db"),
+                             "file:///C:/DIR/a%20b/100%25/a%2520b/%23x/q%3F.db?mode=ro")
+            self.assertEqual(snapshot._read_only_uri(r"\dir\a b.db"), "file:/dir/a%20b.db?mode=ro")
+        else:
+            self.assertEqual(snapshot._read_only_uri("/tmp/a b/100%/a%20b/#x/q?.db"),
+                             "file:/tmp/a%20b/100%25/a%2520b/%23x/q%3F.db?mode=ro")
+        for path in self.PLAIN_PATHS:
+            with self.subTest(path=ascii(path)):
+                expected = outcome(standard_uri, path)
+                with unittest.mock.patch.dict(sys.modules, {"urllib.request": None}):  # its import fails
+                    self.assertEqual(outcome(snapshot._read_only_uri, path), expected)
+
+    # Paths of another shape (they are plain names elsewhere than Windows): left to the
+    # standard library's conversion. The last four are not a `str` at all.
+    OTHER_SHAPES = [
+        r"\\server\share\dir\x.db", r"\\server\share", r"\\server\share\a b\100%.db", "//host/share/x.db", r"\/host/x.db",
+        r"\\?\C:\dir\x.db", r"\\?\C:\a b\x.db", r"\\?\UNC\server\share\x.db", r"\\.\C:\x.db", r"\\?\C:x.db", r"\\?\x.db",
+        "C:foo", "C:", r"C:foo\bar", "c:foo", "1:/foo", r"1:\foo", ":/foo", r":\foo", "é:/foo", r"é:\foo",
+        "foo:bar", "foo:bar:baz", "a:b", "a::b", "C:/a:b", r"C:\a:b", "C::", r"C:\dir\file.db:stream", r"\\server\share:80\x.db",
+        r"\\server\share\x.db:ads", "//", r"\\", "\\\\", "///x", r"C:\\x", r"C:\/x", "C:/[::1]/x",
+        None, 123, b"C:\\x.db", Path("x.db"),
+    ]
+
+    def test_a_path_of_another_shape_is_converted_as_the_standard_library_converts_it(self):
+        """A path of another shape -- a UNC share, an extended `\\\\?\\` path, one relative
+        to the current directory of its drive, one with a second colon, a name that is
+        not a `str` -- is not encoded here: the standard library's `pathname2url`
+        converts it as it always did, URI for URI and refusal for refusal. It is
+        imported for that path alone, so with its import made to fail, the conversion
+        of such a path fails too: nothing else converts it."""
+        for path in self.OTHER_SHAPES:
+            with self.subTest(path=ascii(path)):
+                self.assertEqual(outcome(snapshot._read_only_uri, path), outcome(standard_uri, path))
+        if os.name == "nt":
+            self.assertEqual(snapshot._read_only_uri(r"\\server\share\dir\x.db"), "file://server/share/dir/x.db?mode=ro")
+            self.assertEqual(snapshot._read_only_uri(r"\\?\C:\dir\x.db"), "file:///C:/dir/x.db?mode=ro")
+            # Relative to the current directory of the drive: left relative, as it was given.
+            self.assertEqual(snapshot._read_only_uri("c:dir\\x.db"), "file:///C:dir/x.db?mode=ro")
+            # A second colon names a stream: refused, as before, naming the path as it was converted.
+            self.assertEqual(outcome(snapshot._read_only_uri, r"C:\dir\x.db:stream"), (OSError, "Bad path: C:/dir/x.db:stream"))
+            other = r"\\server\share\dir\x.db"
+        else:
+            # Two leading slashes name a host: one more pair keeps SQLite from reading them as one.
+            self.assertEqual(snapshot._read_only_uri("//host/share/x.db"), "file:////host/share/x.db?mode=ro")
+            other = "//host/share/x.db"
+        with unittest.mock.patch.dict(sys.modules, {"urllib.request": None}):
+            with self.assertRaises(ImportError):
+                snapshot._read_only_uri(other)
+
+    def test_the_same_database_is_read_through_a_relative_path_with_either_separator(self):
+        """The same temporary database is read, whole, through a relative path -- plain,
+        with a `.` and with a `..` in it -- and, on Windows where `/` separates as well
+        as `\\`, with either separator. Each URI is the standard library's."""
+        self._create()
+        (Path(self._tmp.name) / "sub").mkdir()
+        forms = ["registry.db", os.path.join(".", "registry.db"), os.path.join("sub", "..", "registry.db")]
+        if os.altsep:
+            forms += [form.replace(os.sep, os.altsep) for form in list(forms)]
+        former = os.getcwd()
+        os.chdir(self._tmp.name)
+        try:
+            for form in forms:
+                with self.subTest(path=form):
+                    out = snapshot.read_snapshot(form, NOW)
+                    self.assertTrue(out["ok"], out)
+                    self._assert_the_fixture(out)
+                    self.assertEqual(snapshot._read_only_uri(form), standard_uri(form))
+        finally:
+            os.chdir(former)
+
+    def test_a_name_with_a_percent_sequence_is_encoded_once_and_opens_its_own_file(self):
+        """A name may hold what an encoded name looks like: `%20`, a literal percent
+        sign, `#`, and a `?` where a name may hold one. Each is encoded ONCE, so that
+        SQLite decodes it back to that name, and the database opened is the one under
+        that name -- told by its own number of relations, not the fixture's one -- and
+        not one under the name the bytes would decode to if they were left as they
+        are, or encoded twice. The URI is the one the call that opened the database was
+        given."""
+        quoted = {
+            "100% done": "100%25%20done", "a%20b": "a%2520b", "a%2520b": "a%252520b", "end%": "end%25", "%%": "%25%25",
+            "hash#dir": "hash%23dir", "#": "%23", "缓存": "%E7%BC%93%E5%AD%98", "é ü ☃": "%C3%A9%20%C3%BC%20%E2%98%83",
+            "\U0001F600": "%F0%9F%98%80", "a+b=c&d": "a%2Bb%3Dc%26d",
+        }
+        if os.name != "nt":
+            quoted.update({"q?.db": "q%3F.db", "*?": "%2A%3F"})  # a POSIX name may hold `?` and `*`
+        for index, (name, encoded) in enumerate(quoted.items()):
+            with self.subTest(name=name):
+                base = Path(self._tmp.name) / f"case{index}"
+                (base / name).mkdir(parents=True)
+                self.db = base / name / "registry.db"
+                self._create()
+                conn = sqlite3.connect(str(self.db))
+                conn.executemany("INSERT INTO pairing_relations VALUES (?)",  # this database's own mark
+                                 [(bytes([0xD0, index, more]) + b"\x00" * 13,) for more in range(index)])
+                conn.commit()
+                conn.close()
+                connect = unittest.mock.Mock(wraps=snapshot.sqlite3.connect)
+                with unittest.mock.patch.object(snapshot.sqlite3, "connect", connect):
+                    out = snapshot.read_snapshot(str(self.db), NOW)
+                self.assertTrue(out["ok"], out)
+                self.assertEqual(out["pairing_relations"], {"rows": index + 1}, "another database was opened")
+                uri = connect.call_args.args[0]
+                self.assertEqual(uri, standard_uri(str(self.db)))
+                self.assertTrue(uri.endswith(encoded + "/registry.db?mode=ro"), uri)
+
+    @unittest.skipUnless(os.name == "nt", "a drive-relative path and an extended-length path are Windows shapes")
+    def test_a_drive_relative_or_extended_length_path_opens_the_same_database(self):
+        """Two other shapes of the temporary database's own path on Windows -- relative
+        to the current directory of its drive (`C:registry.db`), and the extended-length
+        form (`\\\\?\\C:\\...`) -- are not encoded here, and still open that same
+        database, whole, through the standard library's conversion."""
+        self._create()
+        drive, _rest = os.path.splitdrive(str(self.db))
+        if len(drive) != 2 or drive[1] != ":":
+            self.skipTest("the temporary directory is not on a drive")
+        shapes = (("drive-relative", drive + self.db.name), ("extended-length", "\\\\?\\" + str(self.db)))
+        former = os.getcwd()
+        os.chdir(self._tmp.name)
+        try:
+            for shape, path in shapes:
+                with self.subTest(shape=shape):
+                    out = snapshot.read_snapshot(path, NOW)
+                    self.assertTrue(out["ok"], out)
+                    self._assert_the_fixture(out)
+                    self.assertEqual(outcome(snapshot._read_only_uri, path), outcome(standard_uri, path))
+        finally:
+            os.chdir(former)
 
 
 if __name__ == "__main__":

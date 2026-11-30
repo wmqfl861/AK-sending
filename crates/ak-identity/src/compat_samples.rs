@@ -114,6 +114,52 @@ pub(crate) const T3_FINGERPRINT: &str =
 pub(crate) const T1_SHORT_ID: &str = "6c310412";
 pub(crate) const T1_PAIRING_CODE: &str = "255-421";
 
+// Strict verification: fixed negative vectors for the two refusal categories
+// that a flipped bit of a regular signature does not reach (the end review
+// of 2026-11-30, item 2). Public inputs: RFC 8032 §7.1 TEST 1, the empty
+// message.
+//
+// A small-order signature point R - the identity, and one point of order 2,
+// 4 and 8 each - paired with S = h*a (mod L), where a is TEST 1's secret
+// scalar (RFC 8032 §5.1.5) and h is SHA-512(R || A || M) reduced modulo L.
+// With the identity as R the ordinary verification equation
+// [S]B = R + [h]A holds: a verifier that does not look at the order of R
+// accepts that signature. The order-8 point is the one of that order with
+// the smallest y that decodes. The S values were computed once by a
+// temporary generator on the OLD dependency set and are frozen here; on
+// both dependency sets dalek's ordinary `verify` accepts the identity one,
+// which shows the arithmetic is right. Each row: the order, R, S.
+pub(crate) const SMALL_ORDER_R: [(&str, &str, &str); 4] = [
+    (
+        "the identity",
+        "0100000000000000000000000000000000000000000000000000000000000000",
+        "756cf9b1d6f0d7a979b9d2af3dc2bc1294ec7cb6daa20eaff534c024fc57920f",
+    ),
+    (
+        "order 2",
+        "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+        "64073e4cf0b8e3145d567bd39bf5353929d142dae5caa79e632d41fa2a61eb07",
+    ),
+    (
+        "order 4",
+        "0000000000000000000000000000000000000000000000000000000000000000",
+        "512501f3678fc6f0991904defc5c53868a7f122ef5525834ba9553618ee0bc04",
+    ),
+    (
+        "order 8",
+        "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a",
+        "ffc26f32fcc9a23110f393c5676396a58e5f1fd817f4f4c179a523e7b466ed07",
+    ),
+];
+
+/// The group order L of edwards25519, little-endian
+/// (2^252 + 27742317777372353535851937790883648493): a scalar S is
+/// canonical only when it is below it.
+pub(crate) const GROUP_ORDER_L: [u8; 32] = [
+    0xed, 0xd3, 0xf5, 0x5c, 0x1a, 0x63, 0x12, 0x58, 0xd6, 0x9c, 0xf7, 0xa2, 0xde, 0xf9, 0xde, 0x14,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10,
+];
+
 /// A synthetic invite-code secret, `00 01 .. 13`: public test material.
 pub(crate) fn invite_secret() -> [u8; 20] {
     core::array::from_fn(|i| i as u8)

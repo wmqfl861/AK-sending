@@ -2010,6 +2010,95 @@ mod tests {
         }
     }
 
+    /// a + b as little-endian 32-byte integers, with no reduction (the
+    /// sum must fit).
+    fn add_little_endian(a: &[u8; 32], b: &[u8; 32]) -> [u8; 32] {
+        let mut sum = [0u8; 32];
+        let mut carry = 0u16;
+        for index in 0..32 {
+            let total = a[index] as u16 + b[index] as u16 + carry;
+            sum[index] = total as u8;
+            carry = total >> 8;
+        }
+        assert_eq!(carry, 0, "the sum does not fit in 32 bytes");
+        sum
+    }
+
+    /// Whether a little-endian scalar is at least the group order.
+    fn at_least_group_order(scalar: &[u8; 32]) -> bool {
+        for index in (0..32).rev() {
+            if scalar[index] != crate::compat_samples::GROUP_ORDER_L[index] {
+                return scalar[index] > crate::compat_samples::GROUP_ORDER_L[index];
+            }
+        }
+        true // the group order itself
+    }
+
+    #[test]
+    fn compat_strict_verification_refuses_small_order_r_and_non_canonical_s() {
+        use crate::compat_samples as samples;
+        // The two refusal categories a flipped bit of a regular signature
+        // does not reach: a signature point R of small order, and a scalar S
+        // that is not below the group order. Every vector is refused by the
+        // production verifier, and two self-checks say each vector is what
+        // it claims (R parses and is weak; S is at least L).
+        let vectors = samples::rfc_vectors();
+        let public = vectors[0].public;
+        let message = vectors[0].message;
+        let valid = vectors[0].signature;
+        let valid_s: [u8; 32] = valid[32..].try_into().expect("a 64-byte signature");
+        let valid_r: [u8; 32] = valid[..32].try_into().expect("a 64-byte signature");
+
+        // Controls: the valid signature verifies, and its R is a full-order
+        // point (the check that finds every R below weak).
+        assert!(DeviceKeyPair::verify(&public, message, &valid));
+        assert!(!VerifyingKey::from_bytes(&valid_r)
+            .expect("the valid R")
+            .is_weak());
+
+        // 1. A small-order R with S = h*a: with the identity as R the
+        //    ordinary equation holds, so only looking at the order of R
+        //    refuses it. With the valid S instead, the equation fails too.
+        for (name, r_hex, s_hex) in samples::SMALL_ORDER_R {
+            let r = samples::unhex_array::<32>(r_hex);
+            let s = samples::unhex_array::<32>(s_hex);
+            assert!(
+                VerifyingKey::from_bytes(&r).expect(name).is_weak(),
+                "{name}: R must be of small order"
+            );
+            let mut signature = [0u8; 64];
+            signature[..32].copy_from_slice(&r);
+            signature[32..].copy_from_slice(&s);
+            assert!(
+                !DeviceKeyPair::verify(&public, message, &signature),
+                "{name}: R with S = h*a"
+            );
+            signature[32..].copy_from_slice(&valid_s);
+            assert!(
+                !DeviceKeyPair::verify(&public, message, &signature),
+                "{name}: R with the valid S"
+            );
+        }
+
+        // 2. A non-canonical S with the valid R: the valid S plus the group
+        //    order (the same scalar modulo L, so the equation holds once it
+        //    is reduced), the group order itself, and the largest scalar.
+        let s_plus_order = add_little_endian(&valid_s, &samples::GROUP_ORDER_L);
+        for (name, s) in [
+            ("the valid S plus L", s_plus_order),
+            ("L", samples::GROUP_ORDER_L),
+            ("2^256 - 1", [0xff; 32]),
+        ] {
+            assert!(at_least_group_order(&s), "{name}: S must not be below L");
+            let mut signature = valid;
+            signature[32..].copy_from_slice(&s);
+            assert!(
+                !DeviceKeyPair::verify(&public, message, &signature),
+                "{name}: S"
+            );
+        }
+    }
+
     #[test]
     fn compat_public_seed_file_and_peer_book_load_the_same_identity() {
         use crate::compat_samples as samples;

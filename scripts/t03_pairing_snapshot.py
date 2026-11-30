@@ -37,13 +37,20 @@ inside one deferred transaction, so the picture is consistent and no byte is
 changed.
 
 The `file:` URI it is opened with is built here for a plain local path -- on
-Windows a drive's absolute path or one without a drive, elsewhere any path
-that does not begin with two slashes -- percent-encoded once with
-`urllib.parse` alone. On Windows the drive letter is the one the standard
-library of the running Python writes: in upper case before 3.14, as given
-from 3.14 on. A path of another shape (a UNC share, an extended
-`\\\\?\\` path, ...) is converted by the standard library's `pathname2url`,
-which is imported for that path alone. `urllib.request` brings in
+Windows a drive's absolute path (an ASCII letter, a colon, a separator) or
+a path with no colon that does not begin with two separators, elsewhere any
+path that does not begin with two slashes -- percent-encoded once with
+`urllib.parse` alone. Such a URI is the one the standard library's
+`pathname2url` makes of the path, byte for byte, on CPython 3.11 to 3.14:
+the rule was read from the source of every final release (the case of the
+drive letter, the empty authority of a root, the codec, and the separators
+of the oldest line), and what the rule's encoding refuses is refused in the
+same words. A path of another shape (a UNC share, an extended `\\\\?\\`
+path, one relative to the current directory of its drive, one with a second
+colon, ...) is converted by the standard library's `pathname2url`, which is
+imported for that path alone -- as is every path on a Python the rules were
+not read for (3.15 on), and a plain path the rules of a maintenance release
+newer than the last one read could disagree on. `urllib.request` brings in
 `http.client` and `ssl` and was most of what the interpreter loaded at
 start-up; a plain path no longer loads it.
 
@@ -109,57 +116,186 @@ def _standard_uri(path) -> str:
     """The URI as the standard library's `pathname2url` builds it.
 
     `urllib.request` brings in `http.client` and `ssl`, so it is imported
-    here: for the one path that needs it, never for a plain one.
+    here: for a path whose rule is not this script's to apply -- one of
+    another shape, or one the rules that may hold on this Python disagree on
+    -- never for a plain path whose rule is known.
     """
     import urllib.request
 
     return "file:" + urllib.request.pathname2url(path) + "?mode=ro"
 
 
-def _drive_letter(drive: str) -> str:
-    """A drive letter as `pathname2url` of THIS interpreter writes it.
+def _quote(text: str, encoding: str, errors: str) -> str:
+    """`urllib.parse.quote(text, "/", encoding, errors)`: percent-encoded once, `/` kept.
+
+    It is the encoding that refuses a lone surrogate, with the error the
+    standard library's `quote` raises, for the same piece of the path.
+    """
+    return quote_from_bytes(text.encode(encoding, errors), "/")
+
+
+def _drive_letter(drive: str, as_given: bool) -> str:
+    """An ASCII drive letter as the rule writes it.
 
     Python 3.11 to 3.13 put it in upper case; 3.14 keeps it as the path had
     it (https://docs.python.org/3.14/library/urllib.request.html#urllib.request.pathname2url).
     """
-    return drive if sys.version_info >= (3, 14) else drive.upper()
+    return drive if as_given else drive.upper()
 
 
-def _read_only_uri(path: str) -> str:
+def _pieces(path: str, encoding: str, errors: str) -> str:
+    """Windows, CPython 3.11.0 to 3.11.18, 3.12.0 to 3.12.7 and 3.13.0: the
+    path as it came, cut at every `\\`; what is after the drive is quoted
+    piece by piece, so a `/` right after the drive is a piece of its own and
+    `C:/x` reads `///C://x`."""
+    if ":" in path:
+        drive, tail = path.split(":", maxsplit=2)
+        uri = "///" + _drive_letter(drive, as_given=False) + ":"
+        for piece in tail.split("\\"):
+            if piece:
+                uri += "/" + _quote(piece, encoding, errors)
+        return uri
+    return _quote("/".join(path.split("\\")), encoding, errors)
+
+
+def _separators(path: str, encoding: str, errors: str) -> str:
+    """Windows, CPython 3.12.8 to 3.13.18: every `\\` a `/` first, then the
+    drive in upper case and the rest."""
+    plain = path.replace("\\", "/")
+    if ":" in plain:
+        drive, tail = plain.split(":", maxsplit=2)
+        return "///" + _drive_letter(drive, as_given=False) + ":" + _quote(tail, encoding, errors)
+    return _quote(plain, encoding, errors)
+
+
+def _whole(path: str, encoding: str, errors: str) -> str:
+    """POSIX, CPython 3.11.0 to 3.13.15: the path quoted whole, a `\\` in it
+    an ordinary character."""
+    return _quote(path, encoding, errors)
+
+
+def _root_and_tail(path: str, encoding: str, errors: str) -> str:
+    """CPython 3.14.0 to 3.14.10, both platforms: drive, root and tail as
+    `os.path.splitroot` cuts them; the drive as given; a root without a
+    drive an empty authority."""
+    if os.name == "nt":
+        plain = path.replace("\\", "/")
+        if ":" in plain:  # `X:/tail`
+            return "///" + _drive_letter(plain[:1], as_given=True) + ":/" + _quote(plain[3:], encoding, errors)
+        if plain[:1] == "/":
+            return "///" + _quote(plain[1:], encoding, errors)
+        return _quote(plain, encoding, errors)
+    if path[:1] == "/":
+        return "///" + _quote(path[1:], encoding, errors)
+    return _quote(path, encoding, errors)
+
+
+# What `urllib.request.pathname2url` makes of a plain path, read from the source of every final
+# CPython release from 3.11.0 to 3.14.10 (`Lib/nturl2path.py`, which `urllib.request` uses on
+# Windows up to 3.13, and `Lib/urllib/request.py`). Per line of releases, newest first: the
+# first micro that has the rule, the rule on Windows and the rule on POSIX, each with the codec
+# it is quoted with -- "strict" is UTF-8, which refuses a lone surrogate; "filesystem" is
+# `sys.getfilesystemencoding()` with `sys.getfilesystemencodeerrors()`.
+_CUTS = {
+    11: ((0, "pieces-strict", "whole-strict"),),
+    12: ((8, "separators-strict", "whole-filesystem"), (0, "pieces-strict", "whole-strict")),
+    13: ((16, "separators-filesystem", "whole-filesystem"),
+         (1, "separators-strict", "whole-filesystem"),
+         (0, "pieces-strict", "whole-filesystem")),
+    14: ((0, "root-and-tail-filesystem", "root-and-tail-filesystem"),),
+}
+_READ_THROUGH = {11: 18, 12: 16, 13: 18, 14: 10}  # the last release of each line whose source was read
+# Where the main line of releases changed rule after 3.11. A maintenance release newer than
+# `_READ_THROUGH` was not read: it may follow its line's rule or one of these. (3.13.0 is an
+# older cut than 3.12.8 and stands in `_CUTS` alone.)
+_MAIN_LINE = (
+    ((3, 12, 8), "separators-strict", "whole-filesystem"),
+    ((3, 13, 16), "separators-filesystem", "whole-filesystem"),
+    ((3, 14, 0), "root-and-tail-filesystem", "root-and-tail-filesystem"),
+)
+_RULES = {"pieces": _pieces, "separators": _separators, "whole": _whole, "root-and-tail": _root_and_tail}
+
+
+def _candidate_rules() -> list:
+    """The rules a plain path may follow on this interpreter, newest first:
+    `(how the path is cut, encoding, errors)`.
+
+    A final release up to the last one read of its line follows one rule. A
+    later maintenance release of the same line was not read: it may follow
+    its line's rule or one the main line took up later, so each of those is a
+    candidate. Nothing for any other Python -- 3.15 on, a pre-release, before
+    3.11, another platform: there the standard library converts every path.
+    """
+    major, minor, micro, level, _serial = sys.version_info
+    if level != "final" or major != 3 or minor not in _READ_THROUGH:
+        return []
+    column = {"nt": 1, "posix": 2}.get(os.name)
+    if column is None:
+        return []
+    rows = _CUTS[minor]
+    names = [next(row[column] for row in rows if micro >= row[0])]
+    if micro > _READ_THROUGH[minor]:
+        read = (major, minor, _READ_THROUGH[minor])
+        names += [row[column] for row in _MAIN_LINE if row[0] > read]
+    rules = []
+    for name in dict.fromkeys(names):  # each once, newest first
+        cut, codec = name.rsplit("-", 1)
+        if codec == "filesystem":
+            encoding, errors = sys.getfilesystemencoding(), sys.getfilesystemencodeerrors()
+        else:
+            encoding, errors = "utf-8", "strict"
+        rules.append((_RULES[cut], encoding, errors))
+    return rules
+
+
+def _plain(path: str) -> bool:
+    """Whether `path` is of the plain shape of this platform: on Windows a
+    drive's absolute path -- an ASCII letter, a colon, a separator -- with no
+    second colon, or a path with no colon that does not begin with two
+    separators; elsewhere a path that does not begin with two slashes."""
+    if os.name == "nt":
+        slash = path.replace("\\", "/")
+        drive, tail = slash[:1], slash[2:]
+        if drive.isascii() and drive.isalpha() and slash[1:2] == ":" and tail[:1] == "/":
+            return ":" not in tail  # a second colon names a stream
+        return ":" not in slash and not slash.startswith("//")
+    return path[:2] != "//"  # two leading slashes name a host
+
+
+def _read_only_uri(path) -> str:
     """`file:` URI that opens an existing database without creating it.
 
     The path is percent-encoded ONCE: a literal `%` becomes `%25` and a space
     `%20`. Encoding the result again would turn those into `%2525` and
     `%2520` and make SQLite look for another file.
 
-    A plain local path is encoded here with `urllib.parse` alone, to the URI
-    the standard library makes of it. On Windows that is a drive's absolute
-    path (`C:\\dir\\db`, either separator, the drive letter as the running
-    Python's `pathname2url` writes it: in upper case before 3.14, as given
-    from 3.14 on) or a path without a drive. Anywhere else it is every path
-    that does not begin with two slashes. A path of another shape -- a UNC
-    share, an extended `\\\\?\\` path, one relative to the current directory
-    of its drive (`C:dir`), one with a second colon, not a `str` -- is left
-    to the standard library's conversion, imported for it alone.
+    For a plain path the URI is the one the standard library's `pathname2url`
+    makes of it, byte for byte -- its refusal too, in the same words -- on
+    CPython 3.11 to 3.14, by the rule of the release read from its source:
+    the case of a drive letter, the empty authority of a root, the codec and
+    the separators. It is built with `urllib.parse` alone. Any other path --
+    a UNC share, an extended `\\\\?\\` path, one relative to the current
+    directory of its drive, one with a second colon, not a `str` -- and any
+    path on a Python whose rule was not read, or a plain path the rules of a
+    release newer than the last one read disagree on, is left to the
+    standard library's conversion, imported for that path alone.
     """
-    if not isinstance(path, str):
+    if not isinstance(path, str) or not _plain(path):
         return _standard_uri(path)
-    if os.name == "nt":
-        plain = path.replace("\\", "/")
-        drive, tail = plain[:1], plain[2:]
-        if drive.isascii() and drive.isalpha() and plain[1:2] == ":" and tail[:1] == "/":
-            if ":" in tail:
-                return _standard_uri(path)  # a second colon names a stream: left to the standard library
-            return "file:///" + _drive_letter(drive) + ":" + quote_from_bytes(tail.encode("utf-8"), "/") + "?mode=ro"
-        if ":" in plain or plain.startswith("//"):
-            return _standard_uri(path)
-        encoding, errors = "utf-8", "strict"  # what `urllib.parse.quote` encodes a `str` with
-    else:
-        if path[:2] == "//":
-            return _standard_uri(path)  # two leading slashes name a host
-        plain = path
-        encoding, errors = sys.getfilesystemencoding(), sys.getfilesystemencodeerrors()
-    return "file:" + quote_from_bytes(plain.encode(encoding, errors), "/") + "?mode=ro"
+    rules = _candidate_rules()
+    if len(rules) == 1:
+        # The rule of a release that was read: what it gives is the standard library's.
+        cut, encoding, errors = rules[0]
+        return "file:" + cut(path, encoding, errors) + "?mode=ro"
+    answers = set()
+    for cut, encoding, errors in rules:
+        try:
+            answers.add(cut(path, encoding, errors))
+        except UnicodeEncodeError:
+            return _standard_uri(path)  # one candidate refuses: for the standard library to say
+    if len(answers) != 1:
+        return _standard_uri(path)  # the candidates differ, or there is none
+    return "file:" + answers.pop() + "?mode=ro"
 
 
 def _cut_at_max(rows: list) -> tuple[list, bool]:

@@ -15,6 +15,7 @@ import tempfile
 import unittest
 import unittest.mock
 import urllib.request
+from urllib.parse import quote
 
 script = Path(__file__).resolve().parents[1] / "t03_pairing_snapshot.py"
 spec = importlib.util.spec_from_file_location("t03_pairing_snapshot", script)
@@ -47,6 +48,28 @@ def outcome(function, path):
     except Exception as error:
         return (type(error), str(error))
 
+def refused_at(position, character="\\udcff"):
+    """The refusal of a strict UTF-8 encoding, as `outcome` gives it: a lone surrogate in a `str`."""
+    return (UnicodeEncodeError, "'utf-8' codec can't encode character '" + character
+            + "' in position " + str(position) + ": surrogates not allowed")
+
+
+class _NamedOs:
+    """The `os` module as a Python of another platform shows it: the same module under another `name`."""
+
+    def __init__(self, real, name):
+        self._real, self.name = real, name
+
+    def __getattr__(self, attribute):
+        return getattr(self._real, attribute)
+
+
+def _rules_cover_this_interpreter():
+    """Whether the rules were read for the interpreter running the tests: a final release of
+    CPython 3.11 to 3.14. On another Python the script hands every path to the standard library,
+    which then loads `urllib.request`."""
+    version = sys.version_info
+    return version.releaselevel == "final" and version.major == 3 and 11 <= version.minor <= 14
 # Only the columns the snapshot reads; constraints are irrelevant here.
 DDL = """
 CREATE TABLE invite_codes (
@@ -592,6 +615,7 @@ class SnapshotTests(unittest.TestCase):
             return [path, Path(path.drive.lower() + str(path)[len(path.drive):])]
         return [path]
 
+    @unittest.skipUnless(_rules_cover_this_interpreter(), "no rule was read for this Python: every path is the standard library's here, which loads urllib.request")
     def test_a_full_snapshot_in_a_new_interpreter_imports_no_urllib_request(self):
         """A full snapshot of a real temporary database at a plain path, run by a NEW `-I`
         interpreter, imports no `urllib.request`. With `http.client` and `ssl` behind it,
@@ -631,6 +655,7 @@ class SnapshotTests(unittest.TestCase):
         "      'loaded_after': 'urllib.request' in sys.modules}))\n"
     )
 
+    @unittest.skipUnless(_rules_cover_this_interpreter(), "no rule was read for this Python: every path is the standard library's here, which loads urllib.request")
     def test_after_a_full_snapshot_in_a_new_interpreter_urllib_request_is_in_no_sys_modules(self):
         """The same full snapshot in a NEW `-I` interpreter, read from the interpreter
         itself: `urllib.request` is not in its `sys.modules` once the script has run.
@@ -651,15 +676,18 @@ class SnapshotTests(unittest.TestCase):
                 self.assertFalse(report["loaded_before"], "the probe itself loaded urllib.request: it would prove nothing")
                 self.assertFalse(report["loaded_after"], "urllib.request was in sys.modules after a snapshot of a plain path")
 
-    # Paths of the plain shape (the Windows ones are ordinary relative names elsewhere):
-    # what the script encodes itself, without `urllib.request`.
+    # Paths of the plain shape (the Windows ones are ordinary relative names elsewhere): what the
+    # script encodes itself, without `urllib.request`. `C:\\x` and `C:\/x` are a drive's absolute
+    # path with an empty first piece. The three before them hold a lone surrogate, which a rule
+    # either refuses or encodes by its codec.
     PLAIN_PATHS = [
         r"C:\dir\registry.db", "C:/dir/registry.db", r"c:\DIR\Registry.DB", "C:\\", "C:/", "C:\\dir\\",
         r"D:\a b\100%\x#y?\z\db.sqlite", r"C:\temp dir\100% done\hash#dir\缓存\a%20b\q?.db",
         "C:/é ü ☃.db", "C:/\U0001F600.db", "C:/x~y", "C:/x@y", "C:/x+y=z&w", "C:/x[y]", "C:/\udcffx",
-        r"dir\registry.db", "dir/registry.db", r".\x.db", r"..\x.db", r"\dir\x.db", "/dir/x.db", "x.db", "/", "",
-        "/tmp/x.db", "/tmp/a b/100%#x/缓存/registry.db", "a b/100%#x.db", "x?y.db", "~/.x", "../a b/c?.db",
-        "\udcffx", "a\ud800 b.db",  # lone surrogates: refused on Windows, encoded on POSIX, as before
+        r"dir\registry.db", "dir/registry.db", r".\x.db", r"..\x.db", r"\dir\x.db", r"\dir\a b.db", "/dir/x.db",
+        "x.db", "/", "", "/tmp/x.db", "/tmp/a b/100%/a%20b/#x/q?.db", "/tmp/a b/100%#x/缓存/registry.db",
+        "a b/100%#x.db", "x?y.db", "~/.x", "../a b/c?.db",
+        "\udcffx", "a\ud800 b.db", r"C:\\x", r"C:\/x",
     ]
 
     @staticmethod
@@ -669,29 +697,25 @@ class SnapshotTests(unittest.TestCase):
         return letter.upper() if sys.version_info < (3, 14) else letter
 
     def test_a_plain_path_is_encoded_once_by_urllib_parse_alone(self):
-        """A plain local path -- on Windows a drive's absolute path or one without a
-        drive, elsewhere every path that does not begin with two slashes -- is encoded
-        here, ONCE, with `urllib.parse` alone. For each of these the URI is the standard
-        library's, and `urllib.request` is not imported to build it: its import is made
-        to fail for the duration. A literal `%` is `%25`, so a name holding `%20` is
-        `%2520`: encoded twice, a space would be `%2520` and the file would not be found.
-        On Windows the drive letter follows the rule of the interpreter's own standard
-        library: a path given with a lower-case drive has the URI that interpreter's
-        `pathname2url` gives it, with an upper-case letter before Python 3.14 and with the
-        letter as given from 3.14 on. Red while the letter is written one fixed way."""
+        """A plain local path -- on Windows a drive's absolute path, or a path with no colon that
+        does not begin with two separators, elsewhere every path that does not begin with two
+        slashes -- is encoded here, ONCE, with `urllib.parse` alone, to the URI the standard
+        library of the running Python makes of it, byte for byte; what its encoding refuses, the
+        script refuses in the same words. For each path of PLAIN_PATHS that is so with
+        `urllib.request` kept out: its import is made to fail for the duration. A literal `%` is
+        `%25`, so a name holding `%20` is `%2520`: encoded twice, a space would be `%2520` and
+        the file would not be found. Red while a root without a drive, the case of a drive
+        letter or a lone surrogate is written one fixed way on a Python whose standard library
+        writes it another."""
         self.assertEqual(snapshot._read_only_uri("a b/100%/a%20b/#x/q?.db"), "file:a%20b/100%25/a%2520b/%23x/q%3F.db?mode=ro")
         self.assertEqual(snapshot._read_only_uri("缓存/x~y@z.db"), "file:%E7%BC%93%E5%AD%98/x~y%40z.db?mode=ro")
         self.assertEqual(snapshot._read_only_uri(""), "file:?mode=ro")
         if os.name == "nt":
-            # Every `\` a `/`, `///` before the drive and none without one; the drive letter
-            # as this interpreter's `pathname2url` writes it.
+            # `///` before the drive and the drive letter as this interpreter's `pathname2url`
+            # writes it: alike under every rule of the path.
             self.assertEqual(snapshot._read_only_uri(r"c:\DIR\a b\100%\a%20b\#x\q?.db"),
                              "file:///" + self._drive_by_the_rule_of_this_interpreter("c")
                              + ":/DIR/a%20b/100%25/a%2520b/%23x/q%3F.db?mode=ro")
-            self.assertEqual(snapshot._read_only_uri(r"\dir\a b.db"), "file:/dir/a%20b.db?mode=ro")
-        else:
-            self.assertEqual(snapshot._read_only_uri("/tmp/a b/100%/a%20b/#x/q?.db"),
-                             "file:/tmp/a%20b/100%25/a%2520b/%23x/q%3F.db?mode=ro")
         for path in self.PLAIN_PATHS:
             with self.subTest(path=ascii(path)):
                 expected = outcome(standard_uri, path)
@@ -704,43 +728,62 @@ class SnapshotTests(unittest.TestCase):
         r"\\server\share\dir\x.db", r"\\server\share", r"\\server\share\a b\100%.db", "//host/share/x.db", r"\/host/x.db",
         r"\\?\C:\dir\x.db", r"\\?\C:\a b\x.db", r"\\?\UNC\server\share\x.db", r"\\.\C:\x.db", r"\\?\C:x.db", r"\\?\x.db",
         "C:foo", "C:", r"C:foo\bar", "c:foo", "1:/foo", r"1:\foo", ":/foo", r":\foo", "é:/foo", r"é:\foo",
-        "foo:bar", "foo:bar:baz", "a:b", "a::b", "C:/a:b", r"C:\a:b", "C::", r"C:\dir\file.db:stream", r"\\server\share:80\x.db",
-        r"\\server\share\x.db:ads", "//", r"\\", "\\\\", "///x", r"C:\\x", r"C:\/x", "C:/[::1]/x",
+        "foo:bar", "foo:bar:baz", "a:b", "a::b", "C:/a:b", r"C:\a:b", r"C::", r"C:\dir\file.db:stream", r"\\server\share:80\x.db",
+        r"\\server\share\x.db:ads", "//", r"\\", "\\\\", "///x", "C:/[::1]/x",
         None, 123, b"C:\\x.db", Path("x.db"),
     ]
 
+    # Pythons the script is told it runs, to show that a path of another shape is handed over
+    # whoever answers for it: an old release, the newest read, one past them and a pre-release.
+    OTHER_PYTHONS = ((3, 11, 18, "final", 0), (3, 14, 10, "final", 0), (3, 13, 19, "final", 0),
+                     (3, 15, 2, "final", 0), (3, 14, 0, "candidate", 1))
+
     def test_a_path_of_another_shape_is_converted_as_the_standard_library_converts_it(self):
         """A path of another shape -- a UNC share, an extended `\\\\?\\` path, one relative
-        to the current directory of its drive, one with a second colon, a name that is
-        not a `str` -- is not encoded here: the standard library's `pathname2url`
-        converts it as it always did, URI for URI and refusal for refusal. It is
-        imported for that path alone, so with its import made to fail, the conversion
-        of such a path fails too: nothing else converts it."""
-        for path in self.OTHER_SHAPES:
-            with self.subTest(path=ascii(path)):
-                self.assertEqual(outcome(snapshot._read_only_uri, path), outcome(standard_uri, path))
-        if os.name == "nt":
-            self.assertEqual(snapshot._read_only_uri(r"\\server\share\dir\x.db"), "file://server/share/dir/x.db?mode=ro")
-            self.assertEqual(snapshot._read_only_uri(r"\\?\C:\dir\x.db"), "file:///C:/dir/x.db?mode=ro")
-            # Relative to the current directory of the drive: left relative, as it was given,
-            # the drive letter too, by the rule of this interpreter's standard library.
-            self.assertEqual(snapshot._read_only_uri("c:dir\\x.db"),
-                             "file:///" + self._drive_by_the_rule_of_this_interpreter("c") + ":dir/x.db?mode=ro")
-            # A second colon names a stream. The answer is the standard library's own (the loop
-            # above): before Python 3.14 a refusal, naming the path as it was converted; from
-            # 3.14 on a URI, for it no longer refuses one.
-            stream = outcome(standard_uri, r"C:\dir\x.db:stream")
-            self.assertEqual(outcome(snapshot._read_only_uri, r"C:\dir\x.db:stream"), stream)
-            if sys.version_info < (3, 14):
-                self.assertEqual(stream, (OSError, "Bad path: C:/dir/x.db:stream"))
-            other = r"\\server\share\dir\x.db"
-        else:
-            # Two leading slashes name a host: one more pair keeps SQLite from reading them as one.
-            self.assertEqual(snapshot._read_only_uri("//host/share/x.db"), "file:////host/share/x.db?mode=ro")
-            other = "//host/share/x.db"
+        to the current directory of its drive, one with a second colon, a name that is not a
+        `str` -- is not encoded here: the standard library's `pathname2url` converts it as it
+        always did, URI for URI and refusal for refusal. (Elsewhere than Windows most of these
+        are plain relative names, and are encoded here like any other.) Such a path is handed
+        over exactly as it was given and once -- whatever Python the script is told it runs, on
+        either platform -- and `urllib.request` is imported for it alone: with its import made
+        to fail, nothing else converts it. A path that two leading separators make a host name
+        goes the same way."""
+        real = snapshot._standard_uri
+        handed = []
+
+        def recording(path):
+            handed.append(path)
+            return real(path)
+
+        # Of another shape on this platform: every path of OTHER_SHAPES on Windows, where they were
+        # made to be; elsewhere only a host name (two leading slashes) and what is not a `str` -- the
+        # rest are plain relative names there, which the first loop compares as such.
+        shapes = self.OTHER_SHAPES if os.name == "nt" else [
+            path for path in self.OTHER_SHAPES if not isinstance(path, str) or path[:2] == "//"]
+        asked = list(shapes)  # every path the standard library is to be asked for, in order
+        with unittest.mock.patch.object(snapshot, "_standard_uri", recording):
+            for path in self.OTHER_SHAPES:
+                with self.subTest(rule="this interpreter's own", path=ascii(path)):
+                    self.assertEqual(outcome(snapshot._read_only_uri, path), outcome(standard_uri, path))
+            # What is of another shape depends on the platform: a share, a drive-relative path and a
+            # second colon are Windows shapes; on POSIX they are plain relative names. A host name
+            # (two leading slashes) and a non-`str` are of another shape on both.
+            hosts_of = {"nt": (r"\\server\share\dir\x.db", "C:foo", r"C:\a:b", "//host/share/x.db", None),
+                        "posix": ("//host/share/x.db", None)}
+            for release in self.OTHER_PYTHONS:
+                for platform, hosts in hosts_of.items():
+                    for path in hosts:
+                        with self.subTest(python=release, platform=platform, path=ascii(path)):
+                            outcome(lambda p: self._as(("", release, platform, ("utf-8", "surrogatepass")),
+                                                       snapshot._read_only_uri, p), path)
+                            asked.append(path)
+        self.assertEqual(len(handed), len(asked))
+        for got, wanted in zip(handed, asked):
+            self.assertIs(got, wanted)  # the very object, as it was given
+        # Imported for that path alone: with its import made to fail, nothing else converts it.
         with unittest.mock.patch.dict(sys.modules, {"urllib.request": None}):
             with self.assertRaises(ImportError):
-                snapshot._read_only_uri(other)
+                snapshot._read_only_uri("//host/share/x.db")
 
     def test_the_same_database_is_read_through_a_relative_path_with_either_separator(self):
         """The same temporary database is read, whole, through a relative path -- plain,
@@ -821,67 +864,420 @@ class SnapshotTests(unittest.TestCase):
         finally:
             os.chdir(former)
 
-    # The two rules a Python has had for a drive letter. Both are driven here on whatever
-    # interpreter runs the tests: the script reads the version when it builds a URI.
-    DRIVE_RULES = (
-        ("Python 3.11 to 3.13: upper case", (3, 12, 10, "final", 0), True),
-        ("Python 3.14: as given", (3, 14, 0, "final", 0), False),
+    # The rules `urllib.request.pathname2url` has had for a plain path, read from the source of
+    # every final CPython release from 3.11.0 to 3.14.10 (`Lib/nturl2path.py`, which
+    # `urllib.request` uses on Windows up to 3.13, and `Lib/urllib/request.py`): a release that
+    # has the rule, the platform, and the codec a Python of that release and platform quotes
+    # with ("strict" is UTF-8, which refuses a lone surrogate). Every rule is driven on whatever
+    # interpreter runs the tests: the script is told the release, the platform and the codec,
+    # and what it answers is compared with values written here from those sources -- never with
+    # what this interpreter's own standard library says.
+    WINDOWS_RULES = (
+        ("CPython 3.11.0 to 3.11.18, 3.12.0 to 3.12.7, 3.13.0: each piece after the drive on its own; strict",
+         (3, 11, 18, "final", 0), "nt", ("utf-8", "strict")),
+        ("CPython 3.12.8 to 3.12.16, 3.13.1 to 3.13.15: every separator a slash first; strict",
+         (3, 12, 16, "final", 0), "nt", ("utf-8", "strict")),
+        ("CPython 3.13.16 to 3.13.18: every separator a slash first; the file system's codec",
+         (3, 13, 18, "final", 0), "nt", ("utf-8", "surrogatepass")),
+        ("CPython 3.14.0 to 3.14.10: drive, root and tail, the drive as given, a root without a drive an empty"
+         " authority; the file system's codec",
+         (3, 14, 10, "final", 0), "nt", ("utf-8", "surrogatepass")),
     )
+    POSIX_RULES = (
+        ("CPython 3.11.0 to 3.12.7: the path quoted whole; strict",
+         (3, 12, 7, "final", 0), "posix", ("utf-8", "strict")),
+        ("CPython 3.12.8 to 3.13.15: the path quoted whole; the file system's codec",
+         (3, 13, 15, "final", 0), "posix", ("utf-8", "surrogateescape")),
+        ("CPython 3.14.0 to 3.14.10: root and tail, a root an empty authority; the file system's codec",
+         (3, 14, 10, "final", 0), "posix", ("utf-8", "surrogateescape")),
+    )
+
+    def _as(self, rule, function, path):
+        """What `function(path)` answers with the script told it runs the Python of `rule`."""
+        _label, release, platform, codec = rule
+        with unittest.mock.patch.object(snapshot, "os", _NamedOs(os, platform)), \
+                unittest.mock.patch.object(snapshot.sys, "version_info", release), \
+                unittest.mock.patch.object(snapshot.sys, "getfilesystemencoding", lambda: codec[0]), \
+                unittest.mock.patch.object(snapshot.sys, "getfilesystemencodeerrors", lambda: codec[1]):
+            return function(path)
+
+    @staticmethod
+    def _whole(expected):
+        """A rule's answer as the URI the script gives: a refusal stays what it is."""
+        return expected if isinstance(expected, tuple) else "file:" + expected + "?mode=ro"
+
+    # A maintenance release newer than the last one whose source was read (3.11.19, 3.12.17,
+    # 3.13.19, 3.14.11 on) was not read: the script keeps to what the rules that release may
+    # follow agree on, and hands the rest to the standard library. (The release, the platform,
+    # a plain path, whether it is handed over.)
+    UNREAD = (
+        ((3, 13, 19, "final", 0), "nt", r"C:\dir\x.db", False),
+        ((3, 13, 19, "final", 0), "nt", r"c:\dir\x.db", True),      # the drive's case: 3.13 against 3.14
+        ((3, 13, 19, "final", 0), "nt", r"\dir\x.db", True),        # the root's empty authority: 3.13 against 3.14
+        ((3, 13, 19, "final", 0), "nt", "/tmp/x.db", True),
+        ((3, 13, 19, "final", 0), "nt", "C:/dir/x.db", False),
+        ((3, 12, 17, "final", 0), "nt", r"C:\dir\x.db", False),
+        ((3, 12, 17, "final", 0), "nt", "C:/dir/x.db", False),
+        ((3, 12, 17, "final", 0), "nt", r"c:\dir\x.db", True),
+        ((3, 11, 19, "final", 0), "nt", r"C:\dir\x.db", False),
+        ((3, 11, 19, "final", 0), "nt", "C:/dir/x.db", True),       # a `/` after the drive: 3.11 against 3.12.8
+        ((3, 14, 11, "final", 0), "nt", r"c:\dir\x.db", False),     # no later rule was read that differs
+        ((3, 14, 11, "final", 0), "nt", r"\dir\x.db", False),
+        ((3, 13, 19, "final", 0), "posix", "/tmp/x.db", True),
+        ((3, 13, 19, "final", 0), "posix", "dir/x.db", False),
+        ((3, 12, 17, "final", 0), "posix", "/tmp/x.db", True),
+        ((3, 14, 11, "final", 0), "posix", "/tmp/x.db", False),
+        ((3, 11, 19, "final", 0), "posix", r"\dir\x.db", False),
+    )
+    # Pythons no rule was read for: 3.15 on, a pre-release, before 3.11. Every path is the
+    # standard library's there, plain or not.
+    UNREAD_PYTHONS = ((3, 15, 0, "final", 0), (3, 15, 2, "final", 0), (3, 14, 0, "candidate", 1),
+                      (3, 10, 14, "final", 0))
+
+    def _assert_what_is_handed_over(self, cases):
+        """For each (release, platform, path, handed over?) of `cases`: the path is given to the
+        standard library exactly as it was, once, or is not given to it at all."""
+        real = snapshot._standard_uri
+        handed = []
+
+        def recording(path):
+            handed.append(path)
+            return real(path)
+
+        with unittest.mock.patch.object(snapshot, "_standard_uri", recording):
+            for release, platform, path, goes in cases:
+                with self.subTest(python=release, platform=platform, path=ascii(path)):
+                    del handed[:]
+                    # What the standard library of THIS interpreter then makes of it is not asked
+                    # here (it may well refuse it): whether it was asked is.
+                    outcome(lambda p: self._as(("", release, platform, ("utf-8", "surrogatepass")),
+                                               snapshot._read_only_uri, p), path)
+                    self.assertEqual(len(handed), 1 if goes else 0)
+                    if goes:
+                        self.assertIs(handed[0], path)
+
     # A drive's absolute path: either separator, the drive in either case, a tail of what the
-    # encoding deals with, a tail the standard library refuses, and no tail at all.
+    # encoding deals with, a tail the older rules refuse, and no tail at all.
     DRIVE_PATHS = [
         r"C:\dir\registry.db", "C:/dir/registry.db", r"c:\DIR\Registry.DB", "c:/dir/registry.db", "Z:/q", "z:\\",
         r"d:\a b\100%\x#y?\z\db.sqlite", r"e:\temp dir\100% done\hash#dir\缓存\a%20b\q?.db",
         "F:/é ü ☃.db", "g:/\U0001F600.db", "H:/x~y", "i:/x@y", "J:/x+y=z&w", "K:/x[y]", "L:/\udcffx",
         "M:\\", "n:/", "O:\\dir\\", "p:/dir/",
     ]
-
-    @staticmethod
-    def _uri_under_a_drive_rule(path, upper_cases):
-        """The standard library's URI for a drive's absolute path, its drive letter by a rule.
-
-        Every Python the script supports converts a path whose drive letter is in UPPER case
-        alike, so the conversion of THIS interpreter is taken for that spelling. A rule
-        changes the one byte of the drive letter and nothing else -- the rest of the path,
-        the encoding and `?mode=ro` are shared -- so under the rule that keeps the case the
-        letter is put back as the path had it. What the standard library refuses is refused
-        under either rule: its refusal is given as it is.
-        """
-        given = path[:1]
-        reference = outcome(standard_uri, given.upper() + path[1:])
-        head = "file:///"
-        if not upper_cases and isinstance(reference, str):
-            reference = head + given + reference[len(head) + 1:]
-        return reference
+    # What each Windows rule makes of DRIVE_PATHS: the part of the URI between `file:` and
+    # `?mode=ro`, or the encoding's refusal. One dict per rule of WINDOWS_RULES, in its order.
+    DRIVE_URIS = (
+        {  # each piece after the drive on its own: a `/` right after the drive is a piece of its own
+            r"C:\dir\registry.db": "///C:/dir/registry.db",
+            "C:/dir/registry.db": "///C://dir/registry.db",
+            r"c:\DIR\Registry.DB": "///C:/DIR/Registry.DB",
+            "c:/dir/registry.db": "///C://dir/registry.db",
+            "Z:/q": "///Z://q",
+            "z:\\": "///Z:",
+            r"d:\a b\100%\x#y?\z\db.sqlite": "///D:/a%20b/100%25/x%23y%3F/z/db.sqlite",
+            r"e:\temp dir\100% done\hash#dir\缓存\a%20b\q?.db": "///E:/temp%20dir/100%25%20done/hash%23dir/%E7%BC%93%E5%AD%98/a%2520b/q%3F.db",
+            "F:/é ü ☃.db": "///F://%C3%A9%20%C3%BC%20%E2%98%83.db",
+            "g:/\U0001F600.db": "///G://%F0%9F%98%80.db",
+            "H:/x~y": "///H://x~y",
+            "i:/x@y": "///I://x%40y",
+            "J:/x+y=z&w": "///J://x%2By%3Dz%26w",
+            "K:/x[y]": "///K://x%5By%5D",
+            "L:/\udcffx": refused_at(1),
+            "M:\\": "///M:",
+            "n:/": "///N://",
+            "O:\\dir\\": "///O:/dir",
+            "p:/dir/": "///P://dir/",
+        },
+        {  # every separator a slash first; strict
+            r"C:\dir\registry.db": "///C:/dir/registry.db",
+            "C:/dir/registry.db": "///C:/dir/registry.db",
+            r"c:\DIR\Registry.DB": "///C:/DIR/Registry.DB",
+            "c:/dir/registry.db": "///C:/dir/registry.db",
+            "Z:/q": "///Z:/q",
+            "z:\\": "///Z:/",
+            r"d:\a b\100%\x#y?\z\db.sqlite": "///D:/a%20b/100%25/x%23y%3F/z/db.sqlite",
+            r"e:\temp dir\100% done\hash#dir\缓存\a%20b\q?.db": "///E:/temp%20dir/100%25%20done/hash%23dir/%E7%BC%93%E5%AD%98/a%2520b/q%3F.db",
+            "F:/é ü ☃.db": "///F:/%C3%A9%20%C3%BC%20%E2%98%83.db",
+            "g:/\U0001F600.db": "///G:/%F0%9F%98%80.db",
+            "H:/x~y": "///H:/x~y",
+            "i:/x@y": "///I:/x%40y",
+            "J:/x+y=z&w": "///J:/x%2By%3Dz%26w",
+            "K:/x[y]": "///K:/x%5By%5D",
+            "L:/\udcffx": refused_at(1),
+            "M:\\": "///M:/",
+            "n:/": "///N:/",
+            "O:\\dir\\": "///O:/dir/",
+            "p:/dir/": "///P:/dir/",
+        },
+        {  # every separator a slash first; the file system's codec
+            r"C:\dir\registry.db": "///C:/dir/registry.db",
+            "C:/dir/registry.db": "///C:/dir/registry.db",
+            r"c:\DIR\Registry.DB": "///C:/DIR/Registry.DB",
+            "c:/dir/registry.db": "///C:/dir/registry.db",
+            "Z:/q": "///Z:/q",
+            "z:\\": "///Z:/",
+            r"d:\a b\100%\x#y?\z\db.sqlite": "///D:/a%20b/100%25/x%23y%3F/z/db.sqlite",
+            r"e:\temp dir\100% done\hash#dir\缓存\a%20b\q?.db": "///E:/temp%20dir/100%25%20done/hash%23dir/%E7%BC%93%E5%AD%98/a%2520b/q%3F.db",
+            "F:/é ü ☃.db": "///F:/%C3%A9%20%C3%BC%20%E2%98%83.db",
+            "g:/\U0001F600.db": "///G:/%F0%9F%98%80.db",
+            "H:/x~y": "///H:/x~y",
+            "i:/x@y": "///I:/x%40y",
+            "J:/x+y=z&w": "///J:/x%2By%3Dz%26w",
+            "K:/x[y]": "///K:/x%5By%5D",
+            "L:/\udcffx": "///L:/%ED%B3%BFx",
+            "M:\\": "///M:/",
+            "n:/": "///N:/",
+            "O:\\dir\\": "///O:/dir/",
+            "p:/dir/": "///P:/dir/",
+        },
+        {  # drive, root and tail; the drive as given; the file system's codec
+            r"C:\dir\registry.db": "///C:/dir/registry.db",
+            "C:/dir/registry.db": "///C:/dir/registry.db",
+            r"c:\DIR\Registry.DB": "///c:/DIR/Registry.DB",
+            "c:/dir/registry.db": "///c:/dir/registry.db",
+            "Z:/q": "///Z:/q",
+            "z:\\": "///z:/",
+            r"d:\a b\100%\x#y?\z\db.sqlite": "///d:/a%20b/100%25/x%23y%3F/z/db.sqlite",
+            r"e:\temp dir\100% done\hash#dir\缓存\a%20b\q?.db": "///e:/temp%20dir/100%25%20done/hash%23dir/%E7%BC%93%E5%AD%98/a%2520b/q%3F.db",
+            "F:/é ü ☃.db": "///F:/%C3%A9%20%C3%BC%20%E2%98%83.db",
+            "g:/\U0001F600.db": "///g:/%F0%9F%98%80.db",
+            "H:/x~y": "///H:/x~y",
+            "i:/x@y": "///i:/x%40y",
+            "J:/x+y=z&w": "///J:/x%2By%3Dz%26w",
+            "K:/x[y]": "///K:/x%5By%5D",
+            "L:/\udcffx": "///L:/%ED%B3%BFx",
+            "M:\\": "///M:/",
+            "n:/": "///n:/",
+            "O:\\dir\\": "///O:/dir/",
+            "p:/dir/": "///p:/dir/",
+        },
+    )
 
     @unittest.skipUnless(os.name == "nt", "a drive letter is a Windows shape")
     def test_the_drive_letter_is_written_by_the_rule_of_this_interpreter_s_standard_library(self):
-        """The drive letter of a plain path is the one `pathname2url` of THIS interpreter
-        writes: before Python 3.14 the letter in upper case, from 3.14 on the letter as the
-        path had it. Under the interpreter's own rule the URI is the standard library's for
-        each path of DRIVE_PATHS. Then the two rules are driven on this machine -- one path
-        with a lower-case drive is `file:///C:/...` under the first and `file:///c:/...`
-        under the second -- and under either every URI is the standard library's with the
-        one drive byte as the rule writes it; nothing else differs between the rules. The
-        paths stay plain under a rule: `urllib.request` is not imported for them. Red while
-        the letter is written one fixed way, whichever Python the script runs on."""
+        """The URI of a drive's absolute path is what `pathname2url` of the running Python makes
+        of it, byte for byte -- the case of the drive letter included, and the encoding's refusal
+        in the same words. Under this interpreter's own rule that is the standard library's for
+        each path of DRIVE_PATHS, with `urllib.request` kept out. Then each Windows rule is driven
+        on this machine, by a release that has it, and under each the URI of every path of
+        DRIVE_PATHS is the one written here from that release's source: the drive in upper case
+        up to 3.13.18 and as given from 3.14.0 on; a `/` right after the drive a second slash
+        under the oldest rule and one slash under the others; a lone surrogate refused up to
+        3.13.15 and encoded from 3.13.16 on. Where one rule gives way to the next is a release
+        each, asked at both of its sides. Red while the letter, the separators or the surrogate
+        is written one fixed way."""
         for path in self.DRIVE_PATHS:
             with self.subTest(rule="this interpreter's own", path=ascii(path)):
                 expected = outcome(standard_uri, path)
                 with unittest.mock.patch.dict(sys.modules, {"urllib.request": None}):  # its import fails
                     self.assertEqual(outcome(snapshot._read_only_uri, path), expected)
-        # Driven: the script is told it runs on that Python.
-        with unittest.mock.patch.object(snapshot.sys, "version_info", (3, 12, 10, "final", 0)):
-            self.assertEqual(snapshot._read_only_uri(r"c:\dir\x.db"), "file:///C:/dir/x.db?mode=ro")
-        with unittest.mock.patch.object(snapshot.sys, "version_info", (3, 14, 0, "final", 0)):
-            self.assertEqual(snapshot._read_only_uri(r"c:\dir\x.db"), "file:///c:/dir/x.db?mode=ro")
-        for label, version, upper_cases in self.DRIVE_RULES:
+        for rule, uris in zip(self.WINDOWS_RULES, self.DRIVE_URIS):
+            self.assertEqual(sorted(map(ascii, uris)), sorted(map(ascii, self.DRIVE_PATHS)))  # each path, once
             for path in self.DRIVE_PATHS:
-                with self.subTest(rule=label, path=ascii(path)):
-                    expected = self._uri_under_a_drive_rule(path, upper_cases)
-                    with unittest.mock.patch.dict(sys.modules, {"urllib.request": None}), \
-                            unittest.mock.patch.object(snapshot.sys, "version_info", version):
-                        self.assertEqual(outcome(snapshot._read_only_uri, path), expected)
+                with self.subTest(rule=rule[0], path=ascii(path)):
+                    with unittest.mock.patch.dict(sys.modules, {"urllib.request": None}):  # its import fails
+                        self.assertEqual(outcome(lambda p: self._as(rule, snapshot._read_only_uri, p), path),
+                                         self._whole(uris[path]))
+        # Where one rule gives way to the next, release by release: one path at each side.
+        strict, windows = ("utf-8", "strict"), ("utf-8", "surrogatepass")
+        for release, codec, path, expected in (
+            ((3, 12, 7, "final", 0), strict, "C:/dir/x.db", "file:///C://dir/x.db?mode=ro"),    # pieces
+            ((3, 12, 8, "final", 0), strict, "C:/dir/x.db", "file:///C:/dir/x.db?mode=ro"),     # separators first
+            ((3, 13, 0, "final", 0), strict, "C:/dir/x.db", "file:///C://dir/x.db?mode=ro"),    # cut before the fix
+            ((3, 13, 1, "final", 0), strict, "C:/dir/x.db", "file:///C:/dir/x.db?mode=ro"),
+            ((3, 13, 18, "final", 0), windows, "c:/dir/x.db", "file:///C:/dir/x.db?mode=ro"),   # upper case
+            ((3, 14, 0, "final", 0), windows, "c:/dir/x.db", "file:///c:/dir/x.db?mode=ro"),    # as given
+        ):
+            with self.subTest(python=release, path=ascii(path)):
+                with unittest.mock.patch.dict(sys.modules, {"urllib.request": None}):
+                    self.assertEqual(self._as(("", release, "nt", codec), snapshot._read_only_uri, path), expected)
+        self._assert_what_is_handed_over(tuple(case for case in self.UNREAD if case[1] == "nt"))
+        self._assert_what_is_handed_over(
+            tuple((release, "nt", r"C:\dir\x.db", True) for release in self.UNREAD_PYTHONS))
+
+    # A path that is rooted and names no drive -- on Windows one that begins with one separator,
+    # elsewhere every absolute path -- and the controls beside it: the root alone, a relative
+    # path with either separator, a name with a space, and nothing at all. (`\dir\x.db` is a
+    # relative name on POSIX, where a backslash is an ordinary character: a control there.)
+    ROOTED_PATHS = [r"\dir\x.db", "/dir/x.db", "/", r"\a b\100%\x#y?\z\db.sqlite", "/tmp/x.db",
+                    "/tmp/a b/100%#x/缓存/registry.db", "/a%20b/#x/q?.db", r"dir\x.db", "dir/x.db", "a b.db", ""]
+    W_OLD_ROOTED = {  # CPython 3.11.0 to 3.13.18 on Windows: no authority, with either separator
+        r"\dir\x.db": "/dir/x.db", "/dir/x.db": "/dir/x.db", "/": "/",
+        r"\a b\100%\x#y?\z\db.sqlite": "/a%20b/100%25/x%23y%3F/z/db.sqlite",
+        "/tmp/x.db": "/tmp/x.db",
+        "/tmp/a b/100%#x/缓存/registry.db": "/tmp/a%20b/100%25%23x/%E7%BC%93%E5%AD%98/registry.db",
+        "/a%20b/#x/q?.db": "/a%2520b/%23x/q%3F.db",
+        r"dir\x.db": "dir/x.db", "dir/x.db": "dir/x.db", "a b.db": "a%20b.db", "": "",
+    }
+    W_NEW_ROOTED = {  # CPython 3.14.0 to 3.14.10 on Windows: a root without a drive an empty authority
+        r"\dir\x.db": "///dir/x.db", "/dir/x.db": "///dir/x.db", "/": "///",
+        r"\a b\100%\x#y?\z\db.sqlite": "///a%20b/100%25/x%23y%3F/z/db.sqlite",
+        "/tmp/x.db": "///tmp/x.db",
+        "/tmp/a b/100%#x/缓存/registry.db": "///tmp/a%20b/100%25%23x/%E7%BC%93%E5%AD%98/registry.db",
+        "/a%20b/#x/q?.db": "///a%2520b/%23x/q%3F.db",
+        r"dir\x.db": "dir/x.db", "dir/x.db": "dir/x.db", "a b.db": "a%20b.db", "": "",
+    }
+    P_OLD_ROOTED = {  # CPython 3.11.0 to 3.13.15 on POSIX: no authority
+        r"\dir\x.db": "%5Cdir%5Cx.db", "/dir/x.db": "/dir/x.db", "/": "/",
+        r"\a b\100%\x#y?\z\db.sqlite": "%5Ca%20b%5C100%25%5Cx%23y%3F%5Cz%5Cdb.sqlite",
+        "/tmp/x.db": "/tmp/x.db",
+        "/tmp/a b/100%#x/缓存/registry.db": "/tmp/a%20b/100%25%23x/%E7%BC%93%E5%AD%98/registry.db",
+        "/a%20b/#x/q?.db": "/a%2520b/%23x/q%3F.db",
+        r"dir\x.db": "dir%5Cx.db", "dir/x.db": "dir/x.db", "a b.db": "a%20b.db", "": "",
+    }
+    P_NEW_ROOTED = {  # CPython 3.14.0 to 3.14.10 on POSIX: a root an empty authority
+        r"\dir\x.db": "%5Cdir%5Cx.db", "/dir/x.db": "///dir/x.db", "/": "///",
+        r"\a b\100%\x#y?\z\db.sqlite": "%5Ca%20b%5C100%25%5Cx%23y%3F%5Cz%5Cdb.sqlite",
+        "/tmp/x.db": "///tmp/x.db",
+        "/tmp/a b/100%#x/缓存/registry.db": "///tmp/a%20b/100%25%23x/%E7%BC%93%E5%AD%98/registry.db",
+        "/a%20b/#x/q?.db": "///a%2520b/%23x/q%3F.db",
+        r"dir\x.db": "dir%5Cx.db", "dir/x.db": "dir/x.db", "a b.db": "a%20b.db", "": "",
+    }
+    ROOTED_URIS = (W_OLD_ROOTED, W_OLD_ROOTED, W_OLD_ROOTED, W_NEW_ROOTED,
+                   P_OLD_ROOTED, P_OLD_ROOTED, P_NEW_ROOTED)
+
+    def test_a_rooted_path_gets_an_empty_authority_by_the_rule_of_this_interpreter_s_standard_library(self):
+        """A path that is rooted and names no drive -- on Windows one that begins with one
+        separator, elsewhere every absolute path -- has the URI the standard library of the
+        running Python makes of it, byte for byte: no authority up to CPython 3.13, an empty one
+        from 3.14.0 on (`/dir/x` is then `file:///dir/x`); a relative path or an empty one gets
+        none under any rule. Under this interpreter's own rule that is the standard library's for
+        each path of ROOTED_PATHS, with `urllib.request` kept out. Then every rule, of both
+        platforms, is driven on this machine and under each the URI of every path is the one
+        written here from that release's source. Red while the root is written one fixed way on
+        a Python whose standard library writes it another."""
+        for path in self.ROOTED_PATHS:
+            with self.subTest(rule="this interpreter's own", path=ascii(path)):
+                expected = outcome(standard_uri, path)
+                with unittest.mock.patch.dict(sys.modules, {"urllib.request": None}):  # its import fails
+                    self.assertEqual(outcome(snapshot._read_only_uri, path), expected)
+        for rule, uris in zip(self.WINDOWS_RULES + self.POSIX_RULES, self.ROOTED_URIS):
+            self.assertEqual(sorted(map(ascii, uris)), sorted(map(ascii, self.ROOTED_PATHS)))  # each path, once
+            for path in self.ROOTED_PATHS:
+                with self.subTest(rule=rule[0], path=ascii(path)):
+                    with unittest.mock.patch.dict(sys.modules, {"urllib.request": None}):  # its import fails
+                        self.assertEqual(self._as(rule, snapshot._read_only_uri, path), self._whole(uris[path]))
+        # Where one rule gives way to the next, release by release: one path at each side.
+        for release, platform, codec, path, expected in (
+            ((3, 13, 18, "final", 0), "nt", ("utf-8", "surrogatepass"), r"\dir\x.db", "file:/dir/x.db?mode=ro"),
+            ((3, 14, 0, "final", 0), "nt", ("utf-8", "surrogatepass"), r"\dir\x.db", "file:///dir/x.db?mode=ro"),
+            ((3, 13, 15, "final", 0), "posix", ("utf-8", "surrogateescape"), "/tmp/x.db", "file:/tmp/x.db?mode=ro"),
+            ((3, 14, 0, "final", 0), "posix", ("utf-8", "surrogateescape"), "/tmp/x.db", "file:///tmp/x.db?mode=ro"),
+        ):
+            with self.subTest(python=release, platform=platform, path=ascii(path)):
+                with unittest.mock.patch.dict(sys.modules, {"urllib.request": None}):
+                    self.assertEqual(self._as(("", release, platform, codec), snapshot._read_only_uri, path), expected)
+        self._assert_what_is_handed_over(tuple(case for case in self.UNREAD if ":" not in case[2]))
+        self._assert_what_is_handed_over(
+            tuple((release, "nt", r"\dir\x.db", True) for release in self.UNREAD_PYTHONS))
+
+    # Plain paths that hold a lone surrogate. They are URI-layer cases: no file of such a name
+    # is made. What each rule of WINDOWS_RULES + POSIX_RULES makes of them, in that order.
+    W_STRICT = {  # CPython 3.11.0 to 3.13.15 on Windows: refused, for the piece the rule quotes
+        "C:/\udcffx": refused_at(1),
+        "\\dir\\\udcffx": refused_at(5),
+        "\udcffx": refused_at(0),
+        "a\ud800 b.db": refused_at(1, "\\ud800"),
+        "/\udcffx": refused_at(1),
+        "/\ud800x": refused_at(1, "\\ud800"),
+        "dir\\\udcffx": refused_at(4),
+    }
+    W_FS = {  # CPython 3.13.16 to 3.13.18 on Windows: encoded with surrogatepass, no authority
+        "C:/\udcffx": "///C:/%ED%B3%BFx",
+        "\\dir\\\udcffx": "/dir/%ED%B3%BFx",
+        "\udcffx": "%ED%B3%BFx",
+        "a\ud800 b.db": "a%ED%A0%80%20b.db",
+        "/\udcffx": "/%ED%B3%BFx",
+        "/\ud800x": "/%ED%A0%80x",
+        "dir\\\udcffx": "dir/%ED%B3%BFx",
+    }
+    W_TAIL_FS = {  # CPython 3.14.0 to 3.14.10 on Windows: the same bytes, a root an empty authority
+        "C:/\udcffx": "///C:/%ED%B3%BFx",
+        "\\dir\\\udcffx": "///dir/%ED%B3%BFx",
+        "\udcffx": "%ED%B3%BFx",
+        "a\ud800 b.db": "a%ED%A0%80%20b.db",
+        "/\udcffx": "///%ED%B3%BFx",
+        "/\ud800x": "///%ED%A0%80x",
+        "dir\\\udcffx": "dir/%ED%B3%BFx",
+    }
+    P_STRICT = {  # CPython 3.11.0 to 3.12.7 on POSIX: refused, the whole path quoted at once
+        "C:/\udcffx": refused_at(3),
+        "\\dir\\\udcffx": refused_at(5),
+        "\udcffx": refused_at(0),
+        "a\ud800 b.db": refused_at(1, "\\ud800"),
+        "/\udcffx": refused_at(1),
+        "/\ud800x": refused_at(1, "\\ud800"),
+        "dir\\\udcffx": refused_at(4),
+    }
+    P_WHOLE_FS = {  # CPython 3.12.8 to 3.13.15 on POSIX: the whole path with surrogateescape
+        "C:/\udcffx": "C%3A/%FFx",
+        "\\dir\\\udcffx": "%5Cdir%5C%FFx",
+        "\udcffx": "%FFx",
+        "a\ud800 b.db": refused_at(1, "\\ud800"),  # not one surrogateescape can stand for: still refused
+        "/\udcffx": "/%FFx",
+        "/\ud800x": refused_at(1, "\\ud800"),
+        "dir\\\udcffx": "dir%5C%FFx",
+    }
+    P_TAIL_FS = {  # CPython 3.14.0 to 3.14.10 on POSIX: the tail alone, so the refusal's place moves
+        "C:/\udcffx": "C%3A/%FFx",
+        "\\dir\\\udcffx": "%5Cdir%5C%FFx",
+        "\udcffx": "%FFx",
+        "a\ud800 b.db": refused_at(1, "\\ud800"),
+        "/\udcffx": "///%FFx",
+        "/\ud800x": refused_at(0, "\\ud800"),
+        "dir\\\udcffx": "dir%5C%FFx",
+    }
+    CODEC_PATHS = list(W_STRICT)
+    CODEC_URIS = (W_STRICT, W_STRICT, W_FS, W_TAIL_FS, P_STRICT, P_WHOLE_FS, P_TAIL_FS)
+
+    def test_a_plain_path_uses_the_filesystem_encoding_when_the_standard_library_does(self):
+        """A plain path that holds a lone surrogate is encoded, or refused, the way the standard
+        library of the running Python does it: with UTF-8, which refuses it, up to CPython 3.13.15
+        on Windows and 3.12.7 on POSIX; with the file system's own codec from the release that
+        took it up (3.13.16 on Windows, 3.12.8 on POSIX) and on 3.14 -- `surrogatepass` there,
+        `surrogateescape` on POSIX. A refusal is the encoding's own, raised for the same piece of
+        the path the rule quotes, so it names the same place: the whole path where the rule
+        quotes it whole, the tail alone where the rule of 3.14 cuts it off. Under this
+        interpreter's rule the outcome is the standard library's for each path of CODEC_PATHS,
+        `urllib.request` kept out. Then every rule, of both platforms, is driven on this machine
+        and under each the outcome of every path is the one written here from that release's
+        source. Where one rule gives way to the next is a release each, asked at both of its
+        sides; on a maintenance release newer than the last one read a path the candidates
+        disagree on is handed over. Red while a lone surrogate is always refused or always
+        encoded, whatever Python the script runs on."""
+        for path in self.CODEC_PATHS:
+            with self.subTest(rule="this interpreter's own", path=ascii(path)):
+                expected = outcome(standard_uri, path)
+                with unittest.mock.patch.dict(sys.modules, {"urllib.request": None}):  # its import fails
+                    self.assertEqual(outcome(snapshot._read_only_uri, path), expected)
+        for rule, uris in zip(self.WINDOWS_RULES + self.POSIX_RULES, self.CODEC_URIS):
+            self.assertEqual(sorted(map(ascii, uris)), sorted(map(ascii, self.CODEC_PATHS)))  # each path, once
+            for path in self.CODEC_PATHS:
+                with self.subTest(rule=rule[0], path=ascii(path)):
+                    with unittest.mock.patch.dict(sys.modules, {"urllib.request": None}):  # its import fails
+                        self.assertEqual(outcome(lambda p: self._as(rule, snapshot._read_only_uri, p), path),
+                                         self._whole(uris[path]))
+        # Where one rule gives way to the next, release by release: one path at each side. The codec
+        # told is the one a Python of that release and platform reports (surrogatepass on Windows,
+        # surrogateescape on POSIX): what changes at each boundary is the rule alone.
+        for release, platform, codec, path, expected in (
+            ((3, 12, 7, "final", 0), "posix", ("utf-8", "surrogateescape"), "/\udcffx", refused_at(1)),
+            ((3, 12, 8, "final", 0), "posix", ("utf-8", "surrogateescape"), "/\udcffx", "file:/%FFx?mode=ro"),
+            ((3, 13, 15, "final", 0), "nt", ("utf-8", "surrogatepass"), "C:/\udcffx", refused_at(1)),
+            ((3, 13, 16, "final", 0), "nt", ("utf-8", "surrogatepass"), "C:/\udcffx", "file:///C:/%ED%B3%BFx?mode=ro"),
+        ):
+            with self.subTest(python=release, platform=platform, path=ascii(path)):
+                with unittest.mock.patch.dict(sys.modules, {"urllib.request": None}):
+                    self.assertEqual(outcome(lambda p: self._as(("", release, platform, codec),
+                                                            snapshot._read_only_uri, p), path), expected)
+        self._assert_what_is_handed_over((
+            ((3, 12, 17, "final", 0), "nt", "C:/\udcffx", True),    # strict refuses it, the codec of 3.13.16 encodes it
+            ((3, 13, 19, "final", 0), "nt", "C:/\udcffx", False),   # both candidates encode it alike
+            ((3, 11, 19, "final", 0), "posix", "\udcffx", True),
+            ((3, 12, 17, "final", 0), "posix", "\udcffx", False),
+        ))
+        self._assert_what_is_handed_over(
+            tuple((release, "nt", r"C:\dir\x.db", True) for release in self.UNREAD_PYTHONS))
 
     @unittest.skipUnless(os.name == "nt", "a drive letter is a Windows shape")
     def test_an_upper_and_a_lower_case_drive_open_the_same_database_under_either_drive_rule(self):
@@ -889,14 +1285,15 @@ class SnapshotTests(unittest.TestCase):
         `%20`, a `#` and non-ASCII text has a number of relations of its own. Two decoys
         lie under the names its URI would decode to if it were not encoded at all (`a b`)
         and if it were encoded twice (`a%2520b`), with other numbers. The database is
-        addressed through its drive in upper case and in lower case, under each of the two
-        drive rules: each of the four URIs is the standard library's for its rule, ends in
-        `?mode=ro`, encodes each of those characters ONCE, and, opened by SQLite itself,
-        reads the target's own number, never a decoy's. Through the script's own read, under
-        this interpreter's rule, SQLite is given the standard library's URI for either
-        spelling. A database that is not there stays missing under either spelling and
-        either rule: `mode=ro` does not create it. Red when a rule is not followed, for a
-        second encoding, or for a decoy read in place of the database."""
+        addressed through its drive in upper case and in lower case, under each of the
+        Windows rules: each of the URIs is the one the rule writes -- written here, not
+        taken from this interpreter -- ends in `?mode=ro`, encodes each of those characters
+        ONCE, and, opened by SQLite itself, reads the target's own number, never a decoy's.
+        Through the script's own read, under this interpreter's rule, SQLite is given the
+        standard library's URI for either spelling. A database that is not there stays
+        missing under either spelling and every rule: `mode=ro` does not create it. Red when
+        a rule is not followed, for a second encoding, or for a decoy read in place of the
+        database."""
         drive, rest = str(self._tmp.name)[:1], str(self._tmp.name)[1:]
         if not (drive.isascii() and drive.isalpha() and rest[:1] == ":"):
             self.skipTest("the temporary directory is not on a drive")
@@ -921,18 +1318,18 @@ class SnapshotTests(unittest.TestCase):
         target = upper + rest + tail
         database_at(target, 7, 0xD4)
         database_at(upper + rest + r"\a b\100% done\hash#dir\缓存\registry.db", 70, 0xD5)
-        database_at(upper + rest + r"\a%2520b\100%25 done\hash%23dir\缓存\registry.db", 700, 0xD6)
-        for label, version, upper_cases in self.DRIVE_RULES:
+        database_at(upper + rest + r"\a%2520b\100% done\hash%23dir\缓存\registry.db", 700, 0xD6)
+        for label, release, _platform, codec in self.WINDOWS_RULES:
             for letter in (upper, lower):
                 with self.subTest(rule=label, drive=letter):
                     path = letter + rest + tail
-                    expected = self._uri_under_a_drive_rule(path, upper_cases)
-                    with unittest.mock.patch.dict(sys.modules, {"urllib.request": None}), \
-                            unittest.mock.patch.object(snapshot.sys, "version_info", version):
-                        uri = snapshot._read_only_uri(path)
+                    # By the rule: the drive in upper case up to 3.13.18, as given from 3.14.0 on; the
+                    # directories of the temporary path and the pieces of this name come out alike
+                    # under all four. The directories are quoted here with `urllib.parse`.
+                    expected = (head + (letter if release >= (3, 14) else letter.upper()) + ":"
+                                + quote(rest[1:].replace("\\", "/"), "/") + encoded)
+                    uri = self._as(("", release, "nt", codec), snapshot._read_only_uri, path)
                     self.assertEqual(uri, expected)
-                    self.assertEqual(uri[:len(head) + 1], head + (upper if upper_cases else letter))
-                    self.assertTrue(uri.endswith(encoded), uri)
                     conn = sqlite3.connect(uri, uri=True)
                     try:
                         found = conn.execute("SELECT COUNT(*) FROM pairing_relations").fetchone()[0]
@@ -953,10 +1350,9 @@ class SnapshotTests(unittest.TestCase):
         out = snapshot.read_snapshot(nowhere, NOW)
         self.assertEqual((out["ok"], out["error_kind"]), (False, "missing"))
         self.assertFalse(Path(nowhere).exists(), "mode=ro must not create the database")
-        for label, version, upper_cases in self.DRIVE_RULES:
+        for label, release, _platform, codec in self.WINDOWS_RULES:
             with self.subTest(rule=label, missing="through the URI alone"):
-                with unittest.mock.patch.object(snapshot.sys, "version_info", version):
-                    uri = snapshot._read_only_uri(nowhere)
+                uri = self._as(("", release, "nt", codec), snapshot._read_only_uri, nowhere)
                 with self.assertRaises(sqlite3.OperationalError):
                     conn = sqlite3.connect(uri, uri=True)
                     try:

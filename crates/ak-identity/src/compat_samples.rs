@@ -125,13 +125,15 @@ pub(crate) const T1_PAIRING_CODE: &str = "255-421";
 // With the identity as R the ordinary verification equation
 // [S]B = R + [h]A holds: a verifier that does not look at the order of R
 // accepts that signature. The points of order 2, 4 and 8 were not picked by
-// the y of R: the generator searched candidate points P by y, from the
-// smallest y that decodes upward, and took [L]P of the first P whose image
-// has exactly that order ([L] kills the prime-order part). The S values
-// were computed once by a temporary generator on the OLD dependency set and
-// are frozen here; on both dependency sets dalek's ordinary `verify`
-// accepts the identity one, which shows the arithmetic is right. Each row:
-// the order, R, S.
+// the y of R: the generator tried candidate points P whose encoding has y
+// in the first byte, from 2 to 255, and zero in the other 31 bytes (0 and 1
+// decode too; it did not start there), skipped the ones that do not decode,
+// and took [L]P of the first P whose image has exactly that order ([L]
+// kills the prime-order part). The S values were computed once by that
+// temporary generator, which ran with the old dalek versions, and are
+// frozen here; with the old and the new dalek versions dalek's ordinary
+// `verify` accepts the identity one, which shows the arithmetic is right.
+// Each row: the order, R, S.
 pub(crate) const SMALL_ORDER_R: [(&str, &str, &str); 4] = [
     (
         "the identity",

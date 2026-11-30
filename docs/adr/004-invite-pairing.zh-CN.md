@@ -16,7 +16,7 @@
 
 新功能统一命名为“配对邀请码”，代码类型 `InviteCode`，字段 `invite_code`。既有 `123-456` 六位码保持兼容，界面与文档改称“指纹核对短码”；新邀请码不进入旧六位码解析分支，也不成为 `receive.expect` 的隐式准入值。
 
-- **生成方**：客户端生成、服务端登记。客户端用操作系统 CSPRNG（Rust `OsRng`）生成 20 字节（160 bit 熵）随机，Crockford Base32 编码为 `AKI1-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX`（`AKI1` 为格式版本，不计入随机熵）。不使用 `ak-signal::util::unique_bytes`（时钟与计数器派生工具，非密码学随机源）。
+- **生成方**：客户端生成、服务端登记。客户端用操作系统 CSPRNG（Rust `SysRng`）生成 20 字节（160 bit 熵）随机，Crockford Base32 编码为 `AKI1-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX`（`AKI1` 为格式版本，不计入随机熵）。不使用 `ak-signal::util::unique_bytes`（时钟与计数器派生工具，非密码学随机源）。
 - **否决服务端生成**：服务器接触全部配对凭证，数据库、日志或服务端被侵入时风险扩大。
 - **随机性防猜测，唯一性由权威数据库事务保证**：不把“碰撞概率很低”写成“绝不重复”；claim 线性化点是唯一索引保护下的 INSERT 事务提交，碰撞重试单次操作最多 8 次。
 

@@ -66,7 +66,7 @@
 
 ### 码格式与生成
 
-- 160 bit 熵：客户端以操作系统 CSPRNG（Rust `OsRng`）生成 20 字节随机，Crockford Base32 编码为 `AKI1-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX` 展示格式（`AKI1` 为格式版本前缀，不计入熵）；不使用 `ak-signal::util::unique_bytes`（时钟与计数器派生工具，非密码学随机源）。解析规范化仅接受 ASCII 小写折叠与规定位置的连字符（或无分组），拒绝 Unicode 同形字符、控制字符、任意空白、错误长度与未定义符号。邀请码是 bearer credential：码泄露后持有者即具配对能力，不承诺区分"原本想邀请的人"与"窃取了码的人"。
+- 160 bit 熵：客户端以操作系统 CSPRNG（Rust `SysRng`）生成 20 字节随机，Crockford Base32 编码为 `AKI1-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX` 展示格式（`AKI1` 为格式版本前缀，不计入熵）；不使用 `ak-signal::util::unique_bytes`（时钟与计数器派生工具，非密码学随机源）。解析规范化仅接受 ASCII 小写折叠与规定位置的连字符（或无分组），拒绝 Unicode 同形字符、控制字符、任意空白、错误长度与未定义符号。邀请码是 bearer credential：码泄露后持有者即具配对能力，不承诺区分"原本想邀请的人"与"窃取了码的人"。
 - 域分离双派生：`lookup_digest` 与 `auth_key` 以不同 BLAKE3 derive-key 标签（"AK invite lookup v1"/"AK invite authentication v1"）从同一 20 字节秘密派生。服务端只接收 `lookup_digest`（仅能用于受限查找，不能当配对凭证）；`auth_key` 只留在两个端点，用于配对 transcript 的 MAC。
 - 服务端不存明文：权威库 `invite_codes` 表只有 `lookup_digest`，没有也不得增加明文码、`auth_key` 或 MAC 材料；`InviteCode` 的 `Debug` 手写为掩码提示，`invite list` 不输出明文码；日志/诊断不记录邀请码、lookup 或 MAC。
 - 幂等与唯一性：claim 线性化点是唯一索引保护下的 INSERT 事务提交（SQLite `BEGIN IMMEDIATE`），同码并发 claim 最多一个成功、其余 `CODE_CONFLICT`；同 owner 同 `request_id` 同请求内容返回原结果、不同内容拒绝 `REQUEST_CONFLICT`（有界幂等记录，库表唯一约束承载）；网络超时先以原 `request_id` 重试，不直接生成新码。随机性防猜测，唯一性由权威事务保证。

@@ -12,7 +12,7 @@
 
 | 项目 | 决定 |
 |---|---|
-| 随机源 | 客户端操作系统 CSPRNG，Rust 使用 `OsRng` |
+| 随机源 | 客户端操作系统 CSPRNG，Rust 使用 `SysRng` |
 | 随机内容 | 20 字节，160 bit 熵 |
 | 编码 | Crockford Base32，32 个有效字符 |
 | 字符集 | `0123456789ABCDEFGHJKMNPQRSTVWXYZ` |

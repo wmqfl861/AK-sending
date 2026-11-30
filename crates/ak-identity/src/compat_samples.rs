@@ -124,11 +124,14 @@ pub(crate) const T1_PAIRING_CODE: &str = "255-421";
 // scalar (RFC 8032 §5.1.5) and h is SHA-512(R || A || M) reduced modulo L.
 // With the identity as R the ordinary verification equation
 // [S]B = R + [h]A holds: a verifier that does not look at the order of R
-// accepts that signature. The order-8 point is the one of that order with
-// the smallest y that decodes. The S values were computed once by a
-// temporary generator on the OLD dependency set and are frozen here; on
-// both dependency sets dalek's ordinary `verify` accepts the identity one,
-// which shows the arithmetic is right. Each row: the order, R, S.
+// accepts that signature. The points of order 2, 4 and 8 were not picked by
+// the y of R: the generator searched candidate points P by y, from the
+// smallest y that decodes upward, and took [L]P of the first P whose image
+// has exactly that order ([L] kills the prime-order part). The S values
+// were computed once by a temporary generator on the OLD dependency set and
+// are frozen here; on both dependency sets dalek's ordinary `verify`
+// accepts the identity one, which shows the arithmetic is right. Each row:
+// the order, R, S.
 pub(crate) const SMALL_ORDER_R: [(&str, &str, &str); 4] = [
     (
         "the identity",

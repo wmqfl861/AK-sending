@@ -4082,10 +4082,17 @@ fn a_snapshot_starts_no_interpreter_once_its_deadline_has_passed() {
     let none = dir.path().join("none.db");
     let marker = dir.path().join("none.db.started");
     let missing: Vec<std::ffi::OsString> = vec!["ak-no-such-interpreter-7f3a".into()];
-    // The real interpreter, running a stand-in that leaves a mark next to
-    // the database it is handed and says a good success object.
-    let python: std::ffi::OsString =
-        std::env::var_os("AK_T03_PYTHON").expect("the gates set the snapshot's interpreter");
+    // The second interpreter: `AK_T03_PYTHON` when the gates set it, else
+    // the first name a snapshot tries on this platform, so that an ordinary
+    // run proves this name runs the stand-in. The stand-in leaves a mark
+    // next to the database it is handed and says a good success object.
+    let python: std::ffi::OsString = std::env::var_os("AK_T03_PYTHON").unwrap_or_else(|| {
+        if cfg!(windows) {
+            "python".into()
+        } else {
+            "python3".into()
+        }
+    });
     let second = vec![python];
     let script = stand_in_script(
         dir.path(),
@@ -4126,7 +4133,7 @@ fn a_snapshot_starts_no_interpreter_once_its_deadline_has_passed() {
             wrong.push("the second interpreter was started after the deadline".to_string());
         }
     }
-    // Budget left: the next one is tried.
+    // Budget left: the next one is tried, and what it says is taken.
     {
         let _interpreters = hold_interpreters(vec![missing.clone(), second.clone()]);
         let outcome =
@@ -4134,8 +4141,11 @@ fn a_snapshot_starts_no_interpreter_once_its_deadline_has_passed() {
         if !marker.exists() {
             wrong.push("with budget left the second interpreter is not started".to_string());
         }
-        if matches!(outcome, Err(SnapshotFailure::Interpreter(_))) {
-            wrong.push("with budget left the read ends on the first start".to_string());
+        if let Err(failure) = &outcome {
+            wrong.push(format!(
+                "with budget left the read is not taken: {}",
+                failure.report()
+            ));
         }
     }
     // The fixture that runs Python tries the next one too.
@@ -4273,30 +4283,69 @@ fn a_snapshot_that_is_not_done_by_its_deadline_is_late_however_far_it_got() {
     }
 
     // A connection really opened, and never closed.
+    // The stand-in takes the write lock before it says `opening`, and
+    // leaves a ready mark in the test's directory once that is out. The
+    // handshake thread may start first, but it probes the database only
+    // once the mark is there, so the two never race for the lock. The mark
+    // only orders them: that the lock is held is what the probe's own
+    // `BEGIN EXCLUSIVE` says.
+    const READY: &str = "lock-held.ready";
+    // The probe's exit code when its `BEGIN EXCLUSIVE` met the lock. A
+    // probe that ended any other way is reported as it ended, and is not
+    // taken for a lock.
+    const LOCKED: i32 = 76;
     let script = stand_in_script(
         dir.path(),
-        "import sqlite3, sys, time\nc = sqlite3.connect(sys.argv[1], timeout=0)\n\
-         c.execute('BEGIN EXCLUSIVE')\n\
-         sys.stderr.buffer.write(b'AK_SNAPSHOT_STAGE=opening\\n')\nsys.stderr.flush()\n\
-         time.sleep(60)\n",
+        &format!(
+            "import os, sqlite3, sys, time\n\
+             c = sqlite3.connect(sys.argv[1], timeout=2.0)\n\
+             c.execute('BEGIN EXCLUSIVE')\n\
+             sys.stderr.buffer.write(b'AK_SNAPSHOT_STAGE=opening\\n')\nsys.stderr.flush()\n\
+             open(os.path.join(os.path.dirname(__file__), '{READY}'), 'w').close()\n\
+             time.sleep(60)\n"
+        ),
     );
     // The handshake: the test's own write lock on the database fails for
-    // as long as the stand-in holds its connection.
+    // as long as the stand-in holds its connection. The thread looks for
+    // the ready mark every fifty milliseconds, for five seconds.
     let handshake_db = db.to_string_lossy().to_string();
-    let handshake = std::thread::spawn(move || {
-        let probe = "import sqlite3, sys\nc = sqlite3.connect(sys.argv[1], timeout=0)\n\
-                     c.execute('BEGIN EXCLUSIVE')\n";
+    let ready = dir.path().join(READY);
+    let handshake = std::thread::spawn(move || -> Result<bool, String> {
+        // The probe: a real `BEGIN EXCLUSIVE` that does not wait. The
+        // statement's SQLITE_BUSY is `LOCKED` — by the code the interpreter
+        // reports, cut to its primary code, or by its message where the
+        // interpreter reports none; anything else is left to raise.
+        let probe = format!(
+            "import sqlite3, sys\n\
+             c = sqlite3.connect(sys.argv[1], timeout=0)\n\
+             try:\n    c.execute('BEGIN EXCLUSIVE')\n\
+             except sqlite3.OperationalError as error:\n    \
+             code = getattr(error, 'sqlite_errorcode', None) or (5 if str(error) == \
+             'database is locked' else 0)\n    \
+             if (code & 255) != 5: raise\n    \
+             sys.exit({LOCKED})\n"
+        );
         let by = Instant::now() + std::time::Duration::from_secs(5);
         while Instant::now() < by {
-            let locked = run_python(&["-c", probe, &handshake_db])
-                .map(|status| !status.success())
-                .unwrap_or(false);
-            if locked {
-                return true;
+            if !ready.exists() {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                continue;
+            }
+            match run_python(&["-c", &probe, &handshake_db]) {
+                Ok(status) if status.code() == Some(LOCKED) => return Ok(true),
+                // The probe's own `BEGIN EXCLUSIVE` went through: no lock
+                // at that moment.
+                Ok(status) if status.success() => {}
+                Ok(status) => {
+                    return Err(format!("the probe ended with {status}, not on the lock"))
+                }
+                Err(error) => {
+                    return Err(format!("the probe's interpreter did not start: {error}"))
+                }
             }
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
-        false
+        Ok(false)
     });
     {
         let _held = hold_snapshot_script(script);
@@ -4321,8 +4370,12 @@ fn a_snapshot_that_is_not_done_by_its_deadline_is_late_however_far_it_got() {
         wrong.push(found);
     }
     match handshake.join() {
-        Ok(true) => {}
-        _ => wrong.push("opened, never closed: the handshake did not see the lock".to_string()),
+        Ok(Ok(true)) => {}
+        Ok(Ok(false)) => {
+            wrong.push("opened, never closed: the handshake did not see the lock".to_string())
+        }
+        Ok(Err(found)) => wrong.push(format!("opened, never closed: {found}")),
+        Err(_) => wrong.push("opened, never closed: the handshake panicked".to_string()),
     }
 
     // Done, and read in only after the deadline.

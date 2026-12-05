@@ -3120,20 +3120,43 @@ impl Drop for DaemonChain {
 /// parallel completion (CI runs 43029286253/43069873077/43077330860 each
 /// tripped a different ambiguity). Serial-vs-parallel semantics live in
 /// the ORDER alone.
-fn job_concurrency(owner_events: &str) -> (usize, usize) {
+///
+/// The count is taken once, from the one copy a verdict reads: the numbers
+/// the verdict judges on and the line it prints are the same (round 26, the
+/// plan's "acceptance on one SHA", F.3). `done` is the number of
+/// `job_done` lines — one per line, as the in-flight count reads them.
+#[derive(Clone, Copy, Debug)]
+struct Tasks {
+    started: usize,
+    done: usize,
+    max_in_flight: usize,
+}
+
+fn tasks_of(owner_events: &str) -> Tasks {
     let mut in_flight = 0usize;
-    let mut max_in_flight = 0usize;
-    let mut started = 0usize;
+    let mut tasks = Tasks {
+        started: 0,
+        done: 0,
+        max_in_flight: 0,
+    };
     for line in owner_events.lines() {
         if line.contains("\"type\":\"job_started\"") {
-            started += 1;
+            tasks.started += 1;
             in_flight += 1;
-            max_in_flight = max_in_flight.max(in_flight);
+            tasks.max_in_flight = tasks.max_in_flight.max(in_flight);
         } else if line.contains("\"type\":\"job_done\"") {
+            tasks.done += 1;
             in_flight = in_flight.saturating_sub(1);
         }
     }
-    (max_in_flight, started)
+    tasks
+}
+
+/// The same count as the pair it always was — the most in flight, and how
+/// many were started — for the test that reads it next to a verdict.
+fn job_concurrency(owner_events: &str) -> (usize, usize) {
+    let tasks = tasks_of(owner_events);
+    (tasks.max_in_flight, tasks.started)
 }
 
 /// The final verdict of the matrix tests, read from one frozen copy of the
@@ -3141,14 +3164,24 @@ fn job_concurrency(owner_events: &str) -> (usize, usize) {
 /// overlapping for the cross-code matrix, never more than one for the
 /// others. A failure is the reason, for the exit that prints that same
 /// copy (plan of 2026-11-28, round 23, section F; review 24: the count and
-/// the report cannot disagree, and the copy is the chain's).
+/// the report cannot disagree, and the copy is the chain's). The three
+/// counts it judged on are written to stderr as one line, whenever a
+/// verdict was judged — also one that fails (round 26, the plan's
+/// "acceptance on one SHA", F.3): the three integers and nothing else, for
+/// the line goes into a log.
 fn check_concurrency(frozen: &Frozen, owner: &str, overlapping: bool) -> Result<(), String> {
     let Some(process) = frozen.process(owner) else {
         return Err(format!(
             "the owner {owner:?} is not among the frozen processes"
         ));
     };
-    let (max_in_flight, started) = job_concurrency(&process.out_text());
+    // One reading of the copy: the verdict and the line are the same count.
+    let tasks = tasks_of(&process.out_text());
+    eprintln!(
+        "concurrency: started={} max_in_flight={} job_done={}",
+        tasks.started, tasks.max_in_flight, tasks.done
+    );
+    let (max_in_flight, started) = (tasks.max_in_flight, tasks.started);
     if started != 2 {
         return Err(format!(
             "two completed tasks: the owner's events say {started}"
@@ -3165,6 +3198,110 @@ fn check_concurrency(frozen: &Frozen, owner: &str, overlapping: bool) -> Result<
         ));
     }
     Ok(())
+}
+
+/// A synthetic `job_started` event line of the owner's NDJSON stream, in
+/// the shape the daemon prints (`DaemonEvent::to_json_line` in `ak-cli`),
+/// with synthetic values.
+fn task_started_line(peer: &str, id: &str) -> String {
+    format!("{{\"type\":\"job_started\",\"peer\":\"{peer}\",\"id\":\"{id}\"}}")
+}
+
+/// A synthetic `job_done` event line, in the shape the daemon prints.
+fn task_done_line(peer: &str, id: &str) -> String {
+    format!(
+        "{{\"type\":\"job_done\",\"id\":\"{id}\",\"files\":1,\"bytes\":4194304,\
+         \"duration_ms\":182,\"resumed\":0,\"peer\":\"{peer}\"}}"
+    )
+}
+
+/// Round 26, the plan's "acceptance on one SHA", F.3 — a clause left out of
+/// the first dispatch: the verdict of the three matrix tests prints what it
+/// judged on. `check_concurrency` counts the owner's events of the one
+/// frozen copy it reads and writes the three counts to stderr as one line
+/// a log can be searched for — `concurrency: started=N max_in_flight=N
+/// job_done=N` — and nothing else: no report text, no process name. It
+/// writes it whenever it judged, also when the verdict fails. Two synthetic
+/// chains — two tasks at once, and two one after the other, in the daemon's
+/// event shapes — are judged in a child copy of this program, so that what
+/// is scanned is the real stderr; no process of the product and no network
+/// is needed. The same copies are judged here too: the verdicts are as
+/// they were.
+#[test]
+fn a_concurrency_verdict_prints_the_counts_of_the_copy_it_judged_on() {
+    const CHILD: &str = "AK_ADMISSION_COUNTS_CHILD";
+    const TEST: &str = "a_concurrency_verdict_prints_the_counts_of_the_copy_it_judged_on";
+    /// The frozen copy of an owner whose stdout is `events`, still running
+    /// with both its pipes open — the state of the chain when a matrix
+    /// takes its copy. No registry of the thread is read for it.
+    fn frozen_of(events: &[String]) -> Frozen {
+        common::report::unregister_registry();
+        let owner = LineLog::synthetic("owner", events, &[], false, Watched::Running);
+        freeze(&[("owner", &owner)])
+    }
+    fn two_at_once() -> [String; 4] {
+        [
+            task_started_line(&"5a".repeat(32), "task-0"),
+            task_started_line(&"1a2b".repeat(16), "task-1"),
+            task_done_line(&"5a".repeat(32), "task-0"),
+            task_done_line(&"1a2b".repeat(16), "task-1"),
+        ]
+    }
+    fn one_after_the_other() -> [String; 4] {
+        [
+            task_started_line(&"5a".repeat(32), "task-0"),
+            task_done_line(&"5a".repeat(32), "task-0"),
+            task_started_line(&"1a2b".repeat(16), "task-1"),
+            task_done_line(&"1a2b".repeat(16), "task-1"),
+        ]
+    }
+    /// Each chain as the matrix that expects it, and once more as the one
+    /// that does not: a verdict that fails was judged all the same.
+    fn judge() {
+        check_concurrency(&frozen_of(&two_at_once()), "owner", true).expect("two tasks at once");
+        check_concurrency(&frozen_of(&one_after_the_other()), "owner", false)
+            .expect("one task at a time");
+        check_concurrency(&frozen_of(&two_at_once()), "owner", false)
+            .expect_err("two tasks at once do not serialize");
+        check_concurrency(&frozen_of(&one_after_the_other()), "owner", true)
+            .expect_err("one task at a time does not overlap");
+    }
+    if std::env::var_os(CHILD).is_some() {
+        judge();
+        return;
+    }
+    // The verdicts are the same for this thread: the same copies, judged
+    // here too.
+    judge();
+    let mut command = std::process::Command::new(std::env::current_exe().expect("this program"));
+    command
+        .args(["--exact", TEST, "--nocapture", "--test-threads=1"])
+        .env(CHILD, "1");
+    let output = command.output().expect("start the child test process");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "the child must pass");
+    assert!(
+        stdout.contains("test result: ok. 1 passed"),
+        "the child must have run this one test"
+    );
+    // The child's stderr, line for line: four lines of the three counts,
+    // and nothing else — in the order the verdicts were given.
+    let lines: Vec<&str> = stderr
+        .lines()
+        .map(str::trim_end)
+        .filter(|line| !line.is_empty())
+        .collect();
+    assert_eq!(
+        lines,
+        [
+            "concurrency: started=2 max_in_flight=2 job_done=2",
+            "concurrency: started=2 max_in_flight=1 job_done=2",
+            "concurrency: started=2 max_in_flight=2 job_done=2",
+            "concurrency: started=2 max_in_flight=1 job_done=2",
+        ],
+        "the child's stderr, line for line"
+    );
 }
 
 /// One-shots as a report lists them.

@@ -169,7 +169,7 @@ def _separators(path: str, encoding: str, errors: str) -> str:
 
 
 def _whole(path: str, encoding: str, errors: str) -> str:
-    """POSIX, CPython 3.11.0 to 3.13.15: the path quoted whole, a `\\` in it
+    """POSIX, CPython 3.11.0 to 3.13.18: the path quoted whole, a `\\` in it
     an ordinary character."""
     return _quote(path, encoding, errors)
 
@@ -195,19 +195,21 @@ def _root_and_tail(path: str, encoding: str, errors: str) -> str:
 # Windows up to 3.13, and `Lib/urllib/request.py`). Per line of releases, newest first: the
 # first micro that has the rule, the rule on Windows and the rule on POSIX, each with the codec
 # it is quoted with -- "strict" is UTF-8, which refuses a lone surrogate; "filesystem" is
-# `sys.getfilesystemencoding()` with `sys.getfilesystemencodeerrors()`.
+# `sys.getfilesystemencoding()` with `sys.getfilesystemencodeerrors()`. The two columns change
+# at different releases: on Windows the codec changes at 3.13.16, on POSIX at 3.12.8 (3.13.0,
+# cut from its line before that, quotes strictly: `return quote(pathname)`).
 _CUTS = {
     11: ((0, "pieces-strict", "whole-strict"),),
     12: ((8, "separators-strict", "whole-filesystem"), (0, "pieces-strict", "whole-strict")),
     13: ((16, "separators-filesystem", "whole-filesystem"),
          (1, "separators-strict", "whole-filesystem"),
-         (0, "pieces-strict", "whole-filesystem")),
+         (0, "pieces-strict", "whole-strict")),
     14: ((0, "root-and-tail-filesystem", "root-and-tail-filesystem"),),
 }
 _READ_THROUGH = {11: 18, 12: 16, 13: 18, 14: 10}  # the last release of each line whose source was read
 # Where the main line of releases changed rule after 3.11. A maintenance release newer than
 # `_READ_THROUGH` was not read: it may follow its line's rule or one of these. (3.13.0 is an
-# older cut than 3.12.8 and stands in `_CUTS` alone.)
+# older cut than 3.12.8 on both columns and stands in `_CUTS` alone.)
 _MAIN_LINE = (
     ((3, 12, 8), "separators-strict", "whole-filesystem"),
     ((3, 13, 16), "separators-filesystem", "whole-filesystem"),

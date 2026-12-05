@@ -962,6 +962,10 @@ pub enum CalibrationStep {
     AboutToSend,
     /// The registry took the Prepared.
     Sent,
+    /// The first reading of the answer ran out at the window's deadline;
+    /// the short look behind the deadline begins (round 26, review 24's
+    /// R2-06).
+    LookingBack,
 }
 
 /// What a test puts between the steps of a calibration.
@@ -1005,6 +1009,107 @@ fn calibration_step(step: CalibrationStep) {
             hook(step);
         }
     });
+}
+
+/// The places of a calibration that wait inside the future the window's
+/// budget surrounds, where a test can hold it (round 26, review 24's
+/// R2-06): the budget is spent while the calibration is held there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CalibrationGate {
+    /// Inside the connection.
+    Connect,
+    /// Inside the send of the Prepared.
+    Send,
+    /// In front of the first reading of the answer.
+    Answer,
+}
+
+const GATES: [CalibrationGate; 3] = [
+    CalibrationGate::Connect,
+    CalibrationGate::Send,
+    CalibrationGate::Answer,
+];
+
+/// A gate a test holds: the calibration that reaches it waits until the
+/// test lets it go — or is cancelled by the window's budget running out,
+/// which leaves nothing behind.
+#[derive(Clone)]
+pub struct HeldGate {
+    let_go: Arc<std::sync::atomic::AtomicBool>,
+    tell: Arc<tokio::sync::Notify>,
+}
+
+impl HeldGate {
+    /// Let the calibration go.
+    pub fn release(&self) {
+        self.let_go.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.tell.notify_one();
+    }
+
+    /// Whether the calibration was let go.
+    pub fn released(&self) -> bool {
+        self.let_go.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+thread_local! {
+    /// The gates this thread's calibrations wait at while a test holds
+    /// them; a place that is `None` is not held.
+    static CALIBRATION_GATES: std::cell::RefCell<[Option<HeldGate>; 3]> =
+        const { std::cell::RefCell::new([const { None }; 3]) };
+}
+
+/// Has the calibrations of this thread wait at `gate` — inside the future
+/// the window's budget surrounds — until the test calls `release` on what
+/// comes back, until the guard is dropped (a test's fixture). The wait can
+/// be cancelled: when the budget runs out the future is dropped, and
+/// letting the gate go afterwards starts nothing.
+pub fn hold_calibration_at(gate: CalibrationGate) -> (HeldGate, impl Drop) {
+    struct Set(usize);
+    impl Drop for Set {
+        fn drop(&mut self) {
+            CALIBRATION_GATES.with(|slot| slot.borrow_mut()[self.0] = None);
+        }
+    }
+    let held = HeldGate {
+        let_go: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        tell: Arc::new(tokio::sync::Notify::new()),
+    };
+    let at = GATES
+        .iter()
+        .position(|place| *place == gate)
+        .expect("a gate");
+    CALIBRATION_GATES.with(|slot| slot.borrow_mut()[at] = Some(held.clone()));
+    (held, Set(at))
+}
+
+/// Wait at `gate` for as long as a test holds it; over at once when none
+/// does.
+async fn wait_at(gate: CalibrationGate) {
+    let at = GATES
+        .iter()
+        .position(|place| *place == gate)
+        .expect("a gate");
+    let Some(held) = CALIBRATION_GATES.with(|slot| slot.borrow()[at].clone()) else {
+        return;
+    };
+    loop {
+        // Asked first, then the flag read: a release in between is not missed.
+        let told = held.tell.notified();
+        if held.released() {
+            return;
+        }
+        told.await;
+    }
+}
+
+/// One frame of the calibration's plane, behind the gate a test may hold
+/// in front of the first reading of the answer.
+async fn take_a_frame(
+    plane: &mut tokio::sync::mpsc::Receiver<ak_signal::protocol_v2::CtrlMessage>,
+) -> Option<ak_signal::protocol_v2::CtrlMessage> {
+    wait_at(CalibrationGate::Answer).await;
+    plane.recv().await
 }
 
 /// What the calibration says when its window ends around its connection
@@ -1452,15 +1557,17 @@ async fn collect_calibration(registry: &RegistryProc, window: Window) -> Calibra
     // subscription, the send, the answer, the seal, the read and the
     // verdict each take what is left of the window, and the clock is read
     // again whenever an asynchronous step has come back.
-    let connected = tokio::time::timeout(
-        window.left(),
+    let connected = tokio::time::timeout(window.left(), async {
+        // A test may hold the connection here, inside the budget (round 26).
+        wait_at(CalibrationGate::Connect).await;
         ak_session::pairing::RegistryClient::connect(
             registry.addr,
             registry_id,
             &key,
             "calibration",
-        ),
-    )
+        )
+        .await
+    })
     .await;
     let client = match connected {
         Ok(Ok(client)) => client,
@@ -1489,7 +1596,13 @@ async fn collect_calibration(registry: &RegistryProc, window: Window) -> Calibra
         calibration.stage = Some(Stage::Reach(WINDOW_ENDED_BEFORE_SEND.to_string()));
         return calibration;
     }
-    let sent = match tokio::time::timeout(window.left(), send_calibration_prepared(&client)).await {
+    let sent = match tokio::time::timeout(window.left(), async {
+        // A test may hold the send here, inside the budget (round 26).
+        wait_at(CalibrationGate::Send).await;
+        send_calibration_prepared(&client).await
+    })
+    .await
+    {
         Ok(Ok(())) => {
             calibration_step(CalibrationStep::Sent);
             Ok(())
@@ -1506,20 +1619,25 @@ async fn collect_calibration(registry: &RegistryProc, window: Window) -> Calibra
     // behind the deadline is still recorded — with the moment it came, so
     // the verdict says it is late — and is not looked away (review 23); the
     // look behind the deadline is short and bounded.
-    calibration.taken = match tokio::time::timeout(window.left(), plane.recv()).await {
+    calibration.taken = match tokio::time::timeout(window.left(), take_a_frame(&mut plane)).await {
         Ok(Some(value)) => Some(Seen {
             value,
             at: Instant::now(),
         }),
         Ok(None) => None,
-        Err(_) => tokio::time::timeout(Duration::from_millis(100), plane.recv())
-            .await
-            .ok()
-            .flatten()
-            .map(|value| Seen {
-                value,
-                at: Instant::now(),
-            }),
+        Err(_) => {
+            // The step is told, so that a test holding the first reading
+            // can let the answer go as the look begins (round 26).
+            calibration_step(CalibrationStep::LookingBack);
+            tokio::time::timeout(Duration::from_millis(100), take_a_frame(&mut plane))
+                .await
+                .ok()
+                .flatten()
+                .map(|value| Seen {
+                    value,
+                    at: Instant::now(),
+                })
+        }
     };
     // The calibration is done with its connection. Closed, the registry
     // logs the device's `disconnected` — behind the two DEBUG lines it
@@ -2191,6 +2309,286 @@ async fn a_prepared_that_cannot_start_inside_the_window_is_not_sent() {
         })
     {
         wrong.push("the verdict does not name that step alone".to_string());
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+}
+
+/// Whether any line of the registry's stderr names `device`, by the four
+/// bytes its lines print.
+fn registry_heard_of(registry: &RegistryProc, device: &[u8; 4]) -> bool {
+    registry
+        .proc
+        .stdout
+        .lines_of(Stream::Stderr)
+        .iter()
+        .any(|line| line.text.contains(&hex_of(device)))
+}
+
+/// Round 26 (review 24's R2-06; the plan of 2026-11-30, section F.1): the
+/// window's budget runs out while the connection is still being made — held
+/// there by a gate inside the future the budget surrounds. The calibration
+/// ends on that step alone: no Prepared is handed over, the registry decides
+/// nothing, nothing is read. The gate is let go only after the future that
+/// waited was cancelled, and nothing follows: the registry never hears of
+/// the calibration's device. A real registry.
+#[tokio::test]
+async fn a_connection_still_held_when_the_window_ends_is_dropped_and_nothing_follows() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let server_dir = tmp.path().join("server");
+    std::fs::create_dir_all(&server_dir).expect("server dir");
+    let registry = RegistryProc::spawn(
+        "held-connection",
+        &server_dir,
+        &tmp.path().join("registry.db"),
+    );
+    let (gate, _held) = hold_calibration_at(CalibrationGate::Connect);
+    // Short: the budget is spent while the connection is held.
+    let window = Window::open(Duration::from_millis(600));
+    let before = counts();
+    let calibration = collect_calibration(&registry, window).await;
+    let own = cost(before, counts());
+    // Let go only now, after the future that waited was dropped; what a
+    // release could still start is given time to show.
+    gate.release();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    let step = Stage::Reach(WINDOW_ENDED_CONNECTING.to_string());
+    let mut wrong: Vec<String> = Vec::new();
+    if calibration.stage.as_ref() != Some(&step) {
+        wrong.push(format!(
+            "the calibration does not end on the connection that used up the window: {:?}",
+            calibration.stage
+        ));
+    }
+    if calibration_sends() != 0 {
+        wrong.push(format!(
+            "the calibration handed over {} Prepared",
+            calibration_sends()
+        ));
+    }
+    if registry_decided_the_calibration(&registry) {
+        wrong.push("the registry decided the calibration's Prepared".to_string());
+    }
+    if registry_heard_of(&registry, &calibration.device) {
+        wrong.push("the registry heard of the calibration's device".to_string());
+    }
+    if calibration.snapshot.is_some() || own != (0, 0, 0) {
+        wrong.push("something was read".to_string());
+    }
+    if calibration_verdict(&calibration, Instant::now())
+        != Err(CalibrationFailure {
+            missing: vec![Missing::Stage(step.clone())],
+        })
+    {
+        wrong.push("the verdict does not name that step alone".to_string());
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+}
+
+/// …and while the Prepared is being sent: the connection was made inside
+/// the window, the send is held by a gate inside the future the budget
+/// surrounds, and the budget runs out there. The calibration ends on that
+/// step alone — no Prepared is handed over and the registry decides
+/// nothing —, also once the gate is let go after the future that waited was
+/// cancelled; nothing is read. A real registry, a real connection.
+#[tokio::test]
+async fn a_send_still_held_when_the_window_ends_is_dropped_and_nothing_follows() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let server_dir = tmp.path().join("server");
+    std::fs::create_dir_all(&server_dir).expect("server dir");
+    let registry = RegistryProc::spawn("held-send", &server_dir, &tmp.path().join("registry.db"));
+    let (gate, _held) = hold_calibration_at(CalibrationGate::Send);
+    // Long enough for the real connection and the subscription, and no
+    // longer than a test wants to wait for its budget to run out.
+    let window = Window::open(Duration::from_secs(2));
+    let before = counts();
+    let calibration = collect_calibration(&registry, window).await;
+    let own = cost(before, counts());
+    gate.release();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    let step = Stage::Reach(WINDOW_ENDED_SENDING.to_string());
+    let mut wrong: Vec<String> = Vec::new();
+    if calibration.stage.as_ref() != Some(&step) {
+        wrong.push(format!(
+            "the calibration does not end on the send that used up the window: {:?}",
+            calibration.stage
+        ));
+    }
+    if calibration_sends() != 0 {
+        wrong.push(format!(
+            "the calibration handed over {} Prepared",
+            calibration_sends()
+        ));
+    }
+    if registry_decided_the_calibration(&registry) {
+        wrong.push("the registry decided the calibration's Prepared".to_string());
+    }
+    if calibration.snapshot.is_some() || own != (0, 0, 0) {
+        wrong.push("something was read".to_string());
+    }
+    if calibration_verdict(&calibration, Instant::now())
+        != Err(CalibrationFailure {
+            missing: vec![Missing::Stage(step.clone())],
+        })
+    {
+        wrong.push("the verdict does not name that step alone".to_string());
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+}
+
+/// What the two cases of an answer behind the deadline share: the first
+/// reading of the answer is held by a gate until the window's budget runs
+/// out; with `let_go_at_the_look` the gate is opened from the step that
+/// says the look behind the deadline begins, so that the registry's real
+/// answer, waiting since, is taken there — without it, never. The registry
+/// and its directory come back too: the test keeps them as long as it runs.
+#[allow(clippy::type_complexity)] // what the two cases both need
+async fn answer_behind_the_deadline(
+    let_go_at_the_look: bool,
+) -> (
+    tempfile::TempDir,
+    RegistryProc,
+    Calibration,
+    (u32, u32, u32),
+) {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let server_dir = tmp.path().join("server");
+    std::fs::create_dir_all(&server_dir).expect("server dir");
+    let registry = RegistryProc::spawn("late-answer", &server_dir, &tmp.path().join("registry.db"));
+    let (gate, held) = hold_calibration_at(CalibrationGate::Answer);
+    let _hook = let_go_at_the_look.then(|| {
+        let let_go = gate.clone();
+        on_calibration_step(move |step| {
+            if step == CalibrationStep::LookingBack {
+                let_go.release();
+            }
+        })
+    });
+    // Long enough for the real connection, the subscription and the send;
+    // the first reading then waits at the gate until the budget runs out.
+    let window = Window::open(Duration::from_secs(2));
+    let before = counts();
+    let calibration = collect_calibration(&registry, window).await;
+    let own = cost(before, counts());
+    drop(held);
+    (tmp, registry, calibration, own)
+}
+
+/// Round 26 (review 24's R2-06; the plan of 2026-11-30, section F.1): the
+/// first reading of the answer runs out at the window's deadline, and the
+/// registry's real answer is let go as the short look behind the deadline
+/// begins. It is taken there: the frame is the pairing-scoped `unavailable`
+/// for the calibration object, and the moment it was taken is behind the
+/// deadline — so it is late, and so is everything else the calibration
+/// observed from there on; the whole missing set says so. The look is the
+/// existing one: nothing of it is new but the telling of its start.
+#[tokio::test]
+async fn an_answer_taken_only_behind_the_deadline_is_late() {
+    use ak_signal::protocol_v2::{CtrlMessage, ErrorScope, PAIR_UNAVAILABLE};
+    let (_tmp, _registry, calibration, own) = answer_behind_the_deadline(true).await;
+    let window = calibration.window;
+    let mut wrong: Vec<String> = Vec::new();
+    if calibration.stage.is_some() {
+        wrong.push("a step failed before the answer".to_string());
+    }
+    // The frame.
+    let Some(seen) = &calibration.taken else {
+        panic!("the answer was not taken in the look behind the deadline");
+    };
+    if !matches!(
+        &seen.value,
+        CtrlMessage::PairError {
+            scope: ErrorScope::Pairing,
+            object_id,
+            code: PAIR_UNAVAILABLE,
+            ..
+        } if *object_id == CALIBRATION_PAIRING
+    ) {
+        wrong.push("another frame was taken".to_string());
+    }
+    // The moment it was taken: at or behind the deadline, never inside the
+    // window.
+    if window.holds(seen.at) || seen.at < window.deadline {
+        wrong.push("the answer was taken inside the window".to_string());
+    }
+    if own != (0, 0, 1) {
+        wrong.push(format!(
+            "the counts are {own:?}, not one read and nothing else"
+        ));
+    }
+    // The whole missing set: the answer, and with it all that was observed
+    // only behind the deadline.
+    let why = match &calibration.snapshot.as_ref().expect("the read").value {
+        Err(failure) => failure.report(),
+        Ok(_) => {
+            wrong.push("the read behind the deadline was taken".to_string());
+            String::new()
+        }
+    };
+    // The whole missing set, in the order the verdict names it: the two
+    // DEBUG lines, read behind the deadline; the answer; the read; the
+    // verdict itself.
+    let verdict = calibration_verdict(&calibration, Instant::now()).unwrap_err();
+    if verdict.missing
+        != [
+            Missing::Late(Piece::DecisionLine),
+            Missing::Late(Piece::NoticeLine),
+            Missing::Late(Piece::AnswerTaken),
+            Missing::Late(Piece::ZeroRowSnapshot),
+            Missing::Lookup(why),
+            Missing::VerdictLate,
+        ]
+    {
+        wrong.push(format!(
+            "the missing set is not the whole of what was late: {:?}",
+            verdict.missing
+        ));
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+}
+
+/// …and the control that never has a frame taken (round 26, review 24's
+/// R2-06): the gate is never let go, so the look behind the deadline waits
+/// at it and runs out too. Nothing was taken — `NotSeen`, not `Late` —,
+/// and the rest is as above: everything observed behind the deadline.
+#[tokio::test]
+async fn an_answer_that_is_never_taken_is_not_seen() {
+    let (_tmp, _registry, calibration, own) = answer_behind_the_deadline(false).await;
+    let mut wrong: Vec<String> = Vec::new();
+    if calibration.stage.is_some() {
+        wrong.push("a step failed before the answer".to_string());
+    }
+    if calibration.taken.is_some() {
+        wrong.push("an answer was taken".to_string());
+    }
+    if own != (0, 0, 1) {
+        wrong.push(format!(
+            "the counts are {own:?}, not one read and nothing else"
+        ));
+    }
+    let why = match &calibration.snapshot.as_ref().expect("the read").value {
+        Err(failure) => failure.report(),
+        Ok(_) => {
+            wrong.push("the read behind the deadline was taken".to_string());
+            String::new()
+        }
+    };
+    let verdict = calibration_verdict(&calibration, Instant::now()).unwrap_err();
+    if verdict.missing
+        != [
+            Missing::Late(Piece::DecisionLine),
+            Missing::Late(Piece::NoticeLine),
+            Missing::NotSeen(Piece::AnswerTaken),
+            Missing::Late(Piece::ZeroRowSnapshot),
+            Missing::Lookup(why),
+            Missing::VerdictLate,
+        ]
+    {
+        wrong.push(format!(
+            "the missing set is not what was never seen and what was late: {:?}",
+            verdict.missing
+        ));
     }
     assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
 }
@@ -2869,36 +3267,48 @@ impl RunningChain {
     /// `needle`; a line counts only when it was read strictly before the
     /// deadline. A wait that runs out — at the deadline, whatever else is
     /// true then — or stops because the process is over and did not end
-    /// well, is the reason the chain failed. The report module's own exit
-    /// is not used here: it knows only this thread's processes, and so
-    /// none of the sends, which ran on threads of their own (review 24).
+    /// well, is the reason the chain failed; and before it ends it looks at
+    /// the buffer once more, so that a line which came in between its look
+    /// and its reading of the clock, read strictly before the deadline, is
+    /// taken (round 26, review 24's R1-8). The clock is the one a test may
+    /// hold. The report module's own exit is not used here: it knows only
+    /// this thread's processes, and so none of the sends, which ran on
+    /// threads of their own (review 24). Not a method: it needs no chain.
     fn wait_count(
-        &self,
         log: &LineLog,
         needle: &str,
         count: usize,
         timeout: Duration,
     ) -> Result<(), String> {
-        let deadline = Instant::now() + timeout;
-        let what =
-            format!("no line of the stdout with at least {count} line(s) containing {needle:?}");
+        let deadline = common::report::clock_now() + timeout;
+        // The words looked for are the test's own; what the wait says shows
+        // them as a report shows any other text (round 26, review 24's
+        // cross-section hint). The looking itself is by the raw words.
+        let what = format!(
+            "no line of the stdout with at least {count} line(s) containing {:?}",
+            redact(needle)
+        );
         loop {
-            let have = log
-                .lines_of(Stream::Stdout)
-                .into_iter()
-                .filter(|line| line.was_read_before(deadline) && line.text.contains(needle))
-                .count();
-            if have >= count {
+            if log.lines_read_before(Stream::Stdout, needle, deadline) >= count {
                 return Ok(());
             }
-            let now = Instant::now();
+            let now = common::report::clock_now();
             if now >= deadline {
+                // A line may have come in between the look above and this
+                // reading of the clock: as the wait is about to end it
+                // looks once more.
+                if log.lines_read_before(Stream::Stdout, needle, deadline) >= count {
+                    return Ok(());
+                }
                 return Err(format!("{what} (waited the full {timeout:?})"));
             }
             if log.ended_with_error() {
+                if log.lines_read_before(Stream::Stdout, needle, deadline) >= count {
+                    return Ok(());
+                }
                 return Err(format!(
                     "{what} (stopped early: {} had already ended without success)",
-                    log.name.as_deref().unwrap_or("this process")
+                    redact(log.name.as_deref().unwrap_or("this process"))
                 ));
             }
             std::thread::sleep(
@@ -2978,7 +3388,7 @@ async fn same_code_serial_two_redeemers_never_overlap() {
         "the same-code matrix",
         |chain| {
             chain.sends_ended_well()?;
-            chain.wait_count(
+            RunningChain::wait_count(
                 &chain.owner.stdout,
                 "\"type\":\"job_done\"",
                 2,
@@ -3002,7 +3412,7 @@ async fn cross_code_parallel_two_redeemers_overlap() {
         "the cross-code matrix",
         |chain| {
             chain.sends_ended_well()?;
-            chain.wait_count(
+            RunningChain::wait_count(
                 &chain.owner.stdout,
                 "\"type\":\"job_done\"",
                 2,
@@ -3029,7 +3439,7 @@ async fn dual_policy_intersection_serializes_same_code_sends() {
         "the dual-policy matrix",
         |chain| {
             chain.sends_ended_well()?;
-            chain.wait_count(
+            RunningChain::wait_count(
                 &chain.owner.stdout,
                 "\"type\":\"job_done\"",
                 2,
@@ -3062,13 +3472,13 @@ async fn a_wait_that_runs_out_after_a_send_ended_reports_that_send_too() {
             "the one-send matrix",
             |chain| {
                 chain.sends_ended_well()?;
-                chain.wait_count(
+                RunningChain::wait_count(
                     &chain.owner.stdout,
                     "\"type\":\"job_done\"",
                     1,
                     Duration::from_secs(60),
                 )?;
-                chain.wait_count(
+                RunningChain::wait_count(
                     &chain.owner.stdout,
                     "\"type\":\"job_done\"",
                     2,
@@ -3078,43 +3488,317 @@ async fn a_wait_that_runs_out_after_a_send_ended_reports_that_send_too() {
             |_| Ok(()),
         );
     });
-    let mut wrong: Vec<String> = Vec::new();
-    for role in [
-        "send-0",
-        "one-send-owner",
-        "one-send-redeemer-0",
-        registry.as_str(),
-    ] {
-        let headings = text.matches(&format!("--- {role} (")).count();
-        if headings != 1 {
-            wrong.push(format!("{role} is in the report {headings} times"));
-            continue;
-        }
-        let exits = exit_status_lines(section(&text, role));
-        if exits != 1 {
-            wrong.push(format!("{role} states its exit {exits} times"));
-        }
-    }
-    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+    // The four roles the real chain has, each read in the frozen copy: the
+    // send that ended, saying so; the chain's three, still running when the
+    // copy was taken, with both their pipes still open (round 26, review
+    // 24's R2-08).
+    let problems = report_problems(
+        &text,
+        &[
+            ("send-0", How::EndedWell),
+            ("one-send-owner", How::Running),
+            ("one-send-redeemer-0", How::Running),
+            (registry.as_str(), How::Running),
+        ],
+    );
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
 }
 
-/// One process's part of a report: from its heading up to the next one.
-fn section<'a>(text: &'a str, name: &str) -> &'a str {
+/// One process's part of a report: from its heading up to the next one;
+/// `None` when there is none. It does not panic: a report's lines may be
+/// made to carry anything, so no failure of a test may print one of them
+/// (round 26, review 24's R2-07).
+fn section<'a>(text: &'a str, name: &str) -> Option<&'a str> {
     let heading = format!("--- {name} (");
-    let from = text
-        .find(&heading)
-        .unwrap_or_else(|| panic!("no process {name:?} in the report:\n{text}"));
+    let from = text.find(&heading)?;
     let rest = &text[from..];
     let to = rest[1..].find("\n--- ").map_or(rest.len(), |at| at + 1);
-    &rest[..to]
+    Some(&rest[..to])
 }
 
-/// How many lines of one process's part of a report state its exit.
-fn exit_status_lines(section: &str) -> usize {
-    section
-        .lines()
-        .filter(|line| line.starts_with("exit status:"))
-        .count()
+/// What a role's part of a report has to say besides being there once,
+/// with both its pipes and one line that states its exit at the start of
+/// the line.
+#[derive(Clone, Copy)]
+enum How {
+    /// Nothing more.
+    Any,
+    /// It was still running when the report was frozen: it says so, and
+    /// both its pipes are still open.
+    Running,
+    /// It had ended well: its one exit says so.
+    EndedWell,
+}
+
+/// The validator of a chain's report, for the tests that check one (round
+/// 26, review 24's R2-07 and R2-08): every role once, with both pipes and
+/// one exit at the start of a line, and what else `How` asks of it. What is
+/// wrong names the role and the check — never text of the report, whose
+/// lines may be made to carry anything. A role that is missing or there
+/// more than once is recorded, and the other roles are checked all the
+/// same.
+fn report_problems(text: &str, roles: &[(&str, How)]) -> Vec<String> {
+    let mut problems = Vec::new();
+    for (role, how) in roles {
+        let times = text.matches(&format!("--- {role} (")).count();
+        if times != 1 {
+            problems.push(format!("{role} is in the report {times} time(s), not once"));
+            continue;
+        }
+        let Some(part) = section(text, role) else {
+            problems.push(format!("{role} has no part behind its heading"));
+            continue;
+        };
+        if !(part.contains(" out: ") && part.contains(" err: ")) {
+            problems.push(format!("{role} is without one of its pipes"));
+        }
+        let exits: Vec<&str> = part
+            .lines()
+            .filter(|line| line.starts_with("exit status:"))
+            .collect();
+        if exits.len() != 1 {
+            problems.push(format!(
+                "{role} states its exit {} time(s) at the start of a line, not once",
+                exits.len()
+            ));
+        }
+        let still_open = |pipe: &str| {
+            part.lines()
+                .any(|line| line.ends_with(&format!("{pipe}: <pipe still open>")))
+        };
+        match how {
+            How::Any => {}
+            How::Running => {
+                if !exits
+                    .iter()
+                    .any(|line| line.ends_with("<process still running>"))
+                {
+                    problems.push(format!("{role} does not say it was still running"));
+                }
+                if !(still_open("out") && still_open("err")) {
+                    problems.push(format!("{role} does not have both its pipes still open"));
+                }
+            }
+            How::EndedWell => {
+                if !exits.iter().any(|line| line.ends_with(" 0")) {
+                    problems.push(format!("{role} does not say it ended well"));
+                }
+            }
+        }
+    }
+    problems
+}
+
+/// The synthetic markers a report is built to carry for the validator's
+/// test: one in every line of it.
+const REPORT_MARKERS: [&str; 3] = ["ZQMARKERLINE", "ZQMARKERHEADING", "ZQMARKERSTATUS"];
+
+/// A report built for the validator, a marker in every line of it:
+/// `kept-role` once, as a role still running; `twice-role` twice. The role
+/// that is missing is not in it at all.
+fn tagged_report() -> String {
+    let part = |role: &str| {
+        format!(
+            "--- {role} (milliseconds since the first line of this report; ZQMARKERHEADING):\n\
+             [+      0 ms] out: ZQMARKERLINE one\n\
+             [+      1 ms] err: ZQMARKERLINE two\n\
+             [+      ? ms] out: <pipe still open>\n\
+             [+      ? ms] err: <pipe still open>\n\
+             exit status: <process still running> ZQMARKERSTATUS\n"
+        )
+    };
+    let mut text = part("kept-role");
+    text.push_str(&part("twice-role"));
+    text.push_str(&part("twice-role"));
+    text
+}
+
+/// Round 26 (review 24's R2-07): the validator itself, made to fail in a
+/// child copy of this program on a report built for it — a role missing, a
+/// role twice — whose every line carries a marker. What is scanned is the
+/// real stderr and stdout: neither pipe may show text of the report, and
+/// the failures are named by role and check. A missing part used to make
+/// the validator panic with the whole report.
+#[test]
+fn a_failing_validator_names_the_roles_and_shows_no_report_text() {
+    const CHILD: &str = "AK_ADMISSION_VALIDATOR_CHILD";
+    const TEST: &str = "a_failing_validator_names_the_roles_and_shows_no_report_text";
+    if std::env::var_os(CHILD).is_some() {
+        // The child: the validator on the report, and its problems asserted
+        // empty, as the tests that use it fail.
+        let problems = report_problems(
+            &tagged_report(),
+            &[
+                ("kept-role", How::Running),
+                ("gone-role", How::Running),
+                ("twice-role", How::Any),
+            ],
+        );
+        assert!(problems.is_empty(), "{}", problems.join("\n"));
+        return;
+    }
+    let mut command = std::process::Command::new(std::env::current_exe().expect("this program"));
+    command
+        .args(["--exact", TEST, "--nocapture", "--test-threads=1"])
+        .env(CHILD, "1");
+    let output = command.output().expect("start the child test process");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "the child must fail");
+    assert!(
+        stdout.contains("test result: FAILED. 0 passed; 1 failed"),
+        "the child must have run this one test"
+    );
+    // The control: a text that holds all the markers is found to hold
+    // them all; then both pipes of the child.
+    let all = REPORT_MARKERS.join(" ");
+    assert_eq!(
+        REPORT_MARKERS
+            .iter()
+            .filter(|marker| all.contains(**marker))
+            .count(),
+        REPORT_MARKERS.len(),
+        "the scan's control"
+    );
+    for (pipe, text) in [("stdout", stdout.as_ref()), ("stderr", stderr.as_ref())] {
+        let shown: Vec<&str> = REPORT_MARKERS
+            .iter()
+            .filter(|marker| text.contains(**marker))
+            .copied()
+            .collect();
+        assert!(
+            shown.is_empty(),
+            "the child's {pipe} shows {shown:?} of the report"
+        );
+    }
+    // The control: the failures are named, by role and check.
+    for named in [
+        "gone-role is in the report 0 time(s), not once",
+        "twice-role is in the report 2 time(s), not once",
+    ] {
+        assert!(
+            stderr.contains(named),
+            "the child's stderr does not name {named:?}"
+        );
+    }
+}
+
+/// Round 26 (review 24's R1-8 and its cross-section hint): the chain's own
+/// wait, the third entry that reads a buffer and then the clock. A line
+/// that comes in between the two — after the first look, before the
+/// decision — is taken when it was read strictly before the deadline: one
+/// nanosecond before it, it is taken; at it and one nanosecond after it,
+/// the wait has run out in time. The line is put into the buffer at the
+/// very reading of the clock that lets the wait run out, on a clock this
+/// test holds. And what the wait says when it runs out shows the words
+/// looked for and the process's name as a report shows any other text —
+/// only at that point; the looking itself is by the raw words.
+#[test]
+fn the_chain_s_wait_takes_a_line_read_before_its_deadline_and_shows_no_word_raw() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let budget = Duration::from_secs(10);
+    let past = budget + Duration::from_nanos(1);
+    let mut wrong: Vec<String> = Vec::new();
+    for (named, offset, taken) in [
+        ("the line one nanosecond before the deadline", -1, true),
+        ("the line at the deadline", 0, false),
+        ("the line one nanosecond after the deadline", 1, false),
+    ] {
+        let base = Instant::now();
+        let read_at = match offset {
+            -1 => base + budget - Duration::from_nanos(1),
+            0 => base + budget,
+            _ => base + budget + Duration::from_nanos(1),
+        };
+        let reads = Arc::new(AtomicUsize::new(0));
+        let log = LineLog::synthetic("owner", &[], &[], false, Watched::Running);
+        let lines = Arc::clone(&log.state);
+        let read = Arc::clone(&reads);
+        let waiter = std::thread::spawn(move || {
+            let _held = common::report::hold_clock(move || {
+                // The first reading gives the deadline; the second is the
+                // wait's reading of the clock behind its first look at the
+                // buffer: the line is put in right there, and that same
+                // reading says the deadline is past.
+                let reading = read.fetch_add(1, Ordering::SeqCst);
+                if reading == 1 {
+                    lines
+                        .lock()
+                        .unwrap()
+                        .lines
+                        .push(TimedLine::read_at(read_at, "in time".to_string()));
+                    return base + past;
+                }
+                base
+            });
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                RunningChain::wait_count(&log, "in time", 1, budget)
+            })) {
+                Ok(waited) => waited,
+                Err(_) => Err("the wait panicked".to_string()),
+            }
+        });
+        match waiter.join().expect("the waiter ends") {
+            Ok(()) if taken => {}
+            Ok(()) => wrong.push(format!("{named}: the wait did not run out")),
+            Err(_) if taken => wrong.push(format!(
+                "{named}: the wait ran out although the line was read before the deadline"
+            )),
+            Err(reason) => {
+                let ran_out = reason.contains(&format!("waited the full {budget:?}"))
+                    && !reason.contains("stopped early");
+                if !ran_out {
+                    wrong.push(format!("{named}: it did not run out in time"));
+                }
+            }
+        }
+    }
+    // What the wait says: the words looked for and the process's name,
+    // each with a marker inside a path, by category.
+    let label = "owner C:\\ZQMARKERNAME dir\\leaf";
+    let needle = "the peer wants to send under C:\\ZQMARKERNEEDLE dir\\leaf";
+    let running = LineLog::synthetic(label, &[], &[], false, Watched::Running);
+    let ended = LineLog::synthetic(label, &[], &[], true, Watched::Exited(exit_status(1)));
+    let at_deadline = RunningChain::wait_count(&running, needle, 1, Duration::ZERO)
+        .expect_err("no line is there");
+    let stopped_early = RunningChain::wait_count(&ended, "never comes", 1, Duration::from_secs(30))
+        .expect_err("the process is over");
+    let looked_for = "no line of the stdout with at least 1 line(s) containing ";
+    for (exit, reason, words_shown, keeps) in [
+        (
+            "at the deadline",
+            &at_deadline,
+            "\"the peer wants to send under <path>\"",
+            "waited the full",
+        ),
+        (
+            "stopped early",
+            &stopped_early,
+            "\"never comes\"",
+            "stopped early: owner <path> had already ended",
+        ),
+    ] {
+        // The words are shown quoted, as a report shows text that is
+        // looked for.
+        if !reason.contains(looked_for) || !reason.contains(words_shown) || !reason.contains(keeps)
+        {
+            wrong.push(format!("{exit}: the reason lost what it had to keep"));
+        }
+        for (category, marker) in [
+            ("the words looked for", "ZQMARKERNEEDLE"),
+            ("the process's name", "ZQMARKERNAME"),
+        ] {
+            if reason.contains(marker) {
+                wrong.push(format!("{exit}: the reason shows {category}"));
+            }
+        }
+    }
+    // The control: the scan reads the markers.
+    assert!(
+        label.contains("ZQMARKERNAME") && needle.contains("ZQMARKERNEEDLE"),
+        "the scan's control"
+    );
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
 }
 
 /// Plan of 2026-11-28 (round 23, sections A and F, and the supplementary
@@ -3392,16 +4076,12 @@ fn the_chain_s_failure_exits_print_the_whole_chain_and_no_secret() {
                 "the send that failed, {side}: the reason is not named"
             ));
         }
-        if ended.text.matches("--- late-send (").count() != 1 {
-            wrong.push(format!(
-                "the send that failed, {side}: its own part is not there once"
-            ));
-        }
+        // Its own part, through the validator: there once, with both pipes
+        // and one exit; what is wrong is recorded by role and check, and
+        // the other checks go on (round 26, review 24's R2-07).
         let own = section(&ended.text, "late-send");
-        if !(own.contains(" out: ") && own.contains(" err: ")) || exit_status_lines(own) != 1 {
-            wrong.push(format!(
-                "the send that failed, {side}: not both pipes with one exit"
-            ));
+        for problem in report_problems(&ended.text, &[("late-send", How::Any)]) {
+            wrong.push(format!("the send that failed, {side}: {problem}"));
         }
         let last = failed_send
             .log
@@ -3409,7 +4089,9 @@ fn the_chain_s_failure_exits_print_the_whole_chain_and_no_secret() {
             .pop()
             .map(|line| line.text)
             .expect("the send wrote an error");
-        if !own.contains(&redact(&last)) {
+        // Its last line is in its part — when its part is there, which
+        // the validator has recorded if it is not.
+        if own.is_some_and(|own| !own.contains(&redact(&last))) {
             wrong.push(format!(
                 "the send that failed, {side}: its last line is missing"
             ));
@@ -3421,7 +4103,7 @@ fn the_chain_s_failure_exits_print_the_whole_chain_and_no_secret() {
             chain.judged(
                 "the chain with a wait that ran out",
                 |chain| {
-                    chain.wait_count(
+                    RunningChain::wait_count(
                         &chain.owner.stdout,
                         "never comes",
                         1,
@@ -3493,26 +4175,27 @@ fn the_chain_s_failure_exits_print_the_whole_chain_and_no_secret() {
                     "{exit}, {side}: the chain's directory is still there"
                 ));
             }
-            for role in [
-                "send-1".to_string(),
-                format!("{label}-owner"),
-                format!("{label}-registry"),
-            ] {
-                let headings = ended.text.matches(&format!("--- {role} (")).count();
-                if headings != 1 {
-                    wrong.push(format!(
-                        "{exit}, {side}: {role} is in the report {headings} times"
-                    ));
-                    continue;
-                }
-                let part = section(&ended.text, &role);
-                if !(part.contains(" out: ") && part.contains(" err: "))
-                    || exit_status_lines(part) != 1
-                {
-                    wrong.push(format!(
-                        "{exit}, {side}: {role} without both pipes or without one exit"
-                    ));
-                }
+            // Every role the chain has, through the validator (round 26,
+            // review 24's R2-08): the one-shot in flight, the owner, the
+            // registry and the two redeemers — each still running when the
+            // copy was taken, saying so with both its pipes still open —,
+            // and the one-shot that ended, when there is one.
+            let mut roles: Vec<(String, How)> = vec![
+                ("send-1".to_string(), How::Running),
+                (format!("{label}-owner"), How::Running),
+                (format!("{label}-registry"), How::Running),
+                (format!("{label}-redeemer-0"), How::Running),
+                (format!("{label}-redeemer-1"), How::Running),
+            ];
+            if exit == "the send that failed" {
+                roles.push(("late-send".to_string(), How::Any));
+            }
+            let listed: Vec<(&str, How)> = roles
+                .iter()
+                .map(|(role, how)| (role.as_str(), *how))
+                .collect();
+            for problem in report_problems(&ended.text, &listed) {
+                wrong.push(format!("{exit}, {side}: {problem}"));
             }
             if with_db {
                 if !(ended.text.contains("read from +") && ended.text.contains("\"ok\": true")) {
@@ -3722,7 +4405,8 @@ fn one_failure_freezes_once_however_its_processes_are_listed() {
     assert!(!text.contains("--- send-1 (stderr)"), "{text}");
     // The first send keeps its stdout: the bare view was not the one kept.
     assert!(
-        section(&text, "send-1").contains("the first send"),
+        // The heading is asserted to be there twice just above.
+        section(&text, "send-1").is_some_and(|part| part.contains("the first send")),
         "{text}"
     );
     assert!(text.contains("another process of the same name"), "{text}");
@@ -3752,6 +4436,9 @@ enum Play {
     NeverReady,
     /// One of the five is over already when it reports.
     OneAlreadyOver,
+    /// It reports its five, all running, with the holder holding — and the
+    /// outer thread withholds the permit (round 26, review 24's R2-09).
+    WithholdsThePermit,
 }
 
 /// What the outer thread tells the thread that plays the test thread.
@@ -3770,6 +4457,15 @@ enum OuterSays {
 struct GuardSeen {
     /// Whether the failing thread was let to fail.
     let_to_fail: bool,
+    /// Whether the outer thread withheld the permit, the preconditions
+    /// holding.
+    permit_withheld: bool,
+    /// Whether the channel to the player was still connected when the
+    /// permit was withheld: the cancel was taken by it.
+    channel_open: bool,
+    /// How many characters the player said while the permit was withheld,
+    /// when it said anything — never what it said.
+    said_while_withheld: Option<usize>,
     /// The five handles before it was let to fail, or why it was not.
     before: Result<Vec<&'static str>, String>,
     /// How many held the chain when the holder said it holds, or why it
@@ -3793,6 +4489,9 @@ struct GuardSeen {
     /// Whether the thread that played the test thread ended without a
     /// panic.
     played: Result<(), String>,
+    /// How many of the five still had a pipe that was not at its end once
+    /// the chain was down and every thread was waited for.
+    pipes_open: usize,
     /// Whether the chain's directory is gone.
     gone_dir: bool,
 }
@@ -3804,7 +4503,9 @@ struct GuardSeen {
 /// says so; only the outer thread's word lets it go, and it says so when
 /// it is not released in time. The outer thread lets the failing thread
 /// fail only once it has read the five handles as running and the holder
-/// as holding — otherwise it cancels, which is not the permit to fail.
+/// as holding — otherwise it cancels, which is not the permit to fail. One
+/// case has the preconditions hold and the outer thread withhold the
+/// permit all the same, for a bounded while, before it cancels.
 /// After the guard unwound it reads the same five again while the holder
 /// still holds, and releases the holder only then. Whatever was seen, the
 /// outer thread brings the chain down, lets every waiter go and waits for
@@ -3817,6 +4518,9 @@ struct GuardSeen {
 fn guard_case(play: Play, ready: Duration) -> GuardSeen {
     use std::sync::atomic::{AtomicBool, Ordering};
     const WAIT: Duration = Duration::from_secs(60);
+    /// How long the outer thread withholds the permit, watching that the
+    /// player says nothing meanwhile.
+    const HOLD: Duration = Duration::from_millis(500);
     const STAND_IN: [&str; 5] = ["stun-server", "--bind", "127.0.0.1", "--port", "0"];
     type Child = Arc<Mutex<std::process::Child>>;
     /// Sets its flag when it goes, also on a panic: what a waiting thread
@@ -3858,16 +4562,20 @@ fn guard_case(play: Play, ready: Duration) -> GuardSeen {
     let (weak_tx, weak_rx) = std::sync::mpsc::channel::<std::sync::Weak<DaemonChain>>();
     let (holder_ready_tx, holder_ready_rx) = std::sync::mpsc::channel::<usize>();
     let (holder_done_tx, holder_done_rx) = std::sync::mpsc::channel::<Result<(), String>>();
-    let (ready_tx, ready_rx) = std::sync::mpsc::channel::<(Vec<Child>, Sends)>();
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel::<(Vec<Child>, Vec<LineLog>, Sends)>();
     let (say_tx, say_rx) = std::sync::mpsc::channel::<OuterSays>();
     let (gone_tx, gone_rx) = std::sync::mpsc::channel::<String>();
     let (late_tx, late_rx) = std::sync::mpsc::channel::<(bool, u32)>();
     let mut handles: Vec<Child> = Vec::new();
+    let mut logs: Vec<LineLog> = Vec::new();
     let mut list: Option<Sends> = None;
     let mut weak: Option<std::sync::Weak<DaemonChain>> = None;
     let not_reported = "the player did not report its five".to_string();
     let mut seen = GuardSeen {
         let_to_fail: false,
+        permit_withheld: false,
+        channel_open: false,
+        said_while_withheld: None,
         before: Err(not_reported.clone()),
         holder_before: Err("the holder said nothing".to_string()),
         gone: None,
@@ -3878,6 +4586,7 @@ fn guard_case(play: Play, ready: Duration) -> GuardSeen {
         between: None,
         late: None,
         played: Err("the player did not end".to_string()),
+        pipes_open: 0,
         gone_dir: false,
     };
     std::thread::scope(|scope| {
@@ -3973,7 +4682,17 @@ fn guard_case(play: Play, ready: Duration) -> GuardSeen {
             if play == Play::OneAlreadyOver {
                 let _ = Proc::stop_child(&five[3]);
             }
-            let _ = ready_tx.send((five, chain.sends.clone()));
+            // The five logs go with the handles: the test reads how the
+            // pipes of the five ended.
+            let reported: Vec<LineLog> = [
+                chain.registry.proc.stdout.clone(),
+                chain.owner.stdout.clone(),
+                chain.redeemers[0].stdout.clone(),
+                chain.redeemers[1].stdout.clone(),
+                in_flight.log.clone(),
+            ]
+            .into();
+            let _ = ready_tx.send((five, reported, chain.sends.clone()));
             match say_rx.recv_timeout(WAIT) {
                 Ok(OuterSays::Fail) => {
                     // The real failure exit: the cut, the stop, the join,
@@ -3995,8 +4714,9 @@ fn guard_case(play: Play, ready: Duration) -> GuardSeen {
         // What was seen is collected first; nothing here asserts.
         weak = weak_rx.recv_timeout(WAIT).ok();
         match ready_rx.recv_timeout(ready) {
-            Ok((five, sends)) => {
+            Ok((five, reported, sends)) => {
                 handles = five;
+                logs = reported;
                 list = Some(sends);
                 seen.holder_before = holder_ready_rx
                     .recv_timeout(ready)
@@ -4013,7 +4733,19 @@ fn guard_case(play: Play, ready: Duration) -> GuardSeen {
                     holders == 5 && matches!(seen.holder_before, Ok(count) if count >= 2);
                 if states.iter().all(|state| *state == "running") && holder_holds {
                     seen.before = Ok(states);
-                    seen.let_to_fail = say_tx.send(OuterSays::Fail).is_ok();
+                    if play == Play::WithholdsThePermit {
+                        // Ready, the holder holding — and the permit is
+                        // withheld (round 26, review 24's R2-09): for a
+                        // bounded while the player must say nothing; then
+                        // the cancel ends its chain normally. A failure
+                        // here would be one nobody permitted.
+                        seen.permit_withheld = true;
+                        seen.said_while_withheld =
+                            gone_rx.recv_timeout(HOLD).ok().map(|said| said.len());
+                        seen.channel_open = say_tx.send(OuterSays::Cancel).is_ok();
+                    } else {
+                        seen.let_to_fail = say_tx.send(OuterSays::Fail).is_ok();
+                    }
                 } else {
                     seen.before = Err(format!(
                         "the five were {states:?}, {holders} hold the chain and the holder's \
@@ -4042,6 +4774,17 @@ fn guard_case(play: Play, ready: Duration) -> GuardSeen {
         // it. The cancel is never the permit to fail.
         for child in &handles {
             let _ = Proc::stop_child(child);
+        }
+        // Both pipes of each of the five reach their end once its process
+        // is gone: the threads that read them are let to finish (round 26).
+        // Read for as long as it takes, within a bound.
+        let by = Instant::now() + Duration::from_secs(5);
+        loop {
+            seen.pipes_open = logs.iter().filter(|log| !log.pipes_ended()).count();
+            if seen.pipes_open == 0 || Instant::now() >= by {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
         }
         let _ = say_tx.send(OuterSays::Cancel);
         holder_go.store(true, Ordering::SeqCst);
@@ -4131,6 +4874,115 @@ fn matrix_guard_reaps_children_while_a_worker_holds_the_chain() {
     if let Err(why) = &seen.played {
         wrong.push(why.clone());
     }
+    // Both pipes of each of the five ended (round 26).
+    if seen.pipes_open != 0 {
+        wrong.push(format!(
+            "{} of the five still had a pipe that was not at its end",
+            seen.pipes_open
+        ));
+    }
+    if !seen.gone_dir {
+        wrong.push("the chain's directory is still there".to_string());
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+}
+
+/// Round 26 (review 24's R2-09; the plan of 2026-11-28, section F.2): the
+/// controlled red case that had no test — ready, the channel to the player
+/// still connected, the holder holding, and the outer thread withholds the
+/// permit. The preconditions hold, so a failure would have been the real
+/// one; none is let: for a bounded while the player says nothing, and then
+/// the cancel ends its chain normally, without the guard's failure marker.
+/// That is the case's own negative — the permit withheld — and it is clean:
+/// the cancel is what ended the player, the five original handles are
+/// reclaimed, both pipes of each of the five reach their end, the worker's
+/// thread and the holder's are joined, and the chain's directory goes last.
+#[test]
+fn the_guard_case_with_the_permit_withheld_ends_by_the_cancel_and_never_fails() {
+    let seen = guard_case(Play::WithholdsThePermit, Duration::from_secs(120));
+    let mut wrong: Vec<String> = Vec::new();
+    // The preconditions held: a failure would have been let.
+    if seen.before != Ok(vec!["running"; 5]) {
+        wrong.push(format!(
+            "the five were not read as running before the permit was withheld: {:?}",
+            seen.before
+        ));
+    }
+    if !matches!(seen.holder_before, Ok(count) if count >= 2) {
+        wrong.push(format!(
+            "the holder did not say that it holds: {:?}",
+            seen.holder_before
+        ));
+    }
+    // The permit was withheld, on a channel still connected.
+    if !seen.permit_withheld {
+        wrong.push("the permit was not withheld".to_string());
+    }
+    if !seen.channel_open {
+        wrong.push("the channel to the player was gone before it was cancelled".to_string());
+    }
+    if let Some(characters) = seen.said_while_withheld {
+        wrong.push(format!(
+            "the player said something ({characters} character(s)) while the permit was withheld"
+        ));
+    }
+    if seen.let_to_fail {
+        wrong.push("let to fail although the permit was withheld".to_string());
+    }
+    // The cancel ended the player.
+    match seen.gone.as_deref() {
+        Some("cancelled: the chain ended normally") => {}
+        _ => wrong.push("the player did not end by the cancel".to_string()),
+    }
+    if seen
+        .gone
+        .as_deref()
+        .is_some_and(|text| text.contains(GUARD_MARKER))
+    {
+        wrong.push("it failed through the exit".to_string());
+    }
+    // The original handles were reclaimed.
+    if seen.after != ["ended"; 5] {
+        wrong.push(format!("after the player ended: {:?}", seen.after));
+    }
+    // Both pipes of each of the five ended.
+    if seen.pipes_open != 0 {
+        wrong.push(format!(
+            "{} of the five still had a pipe that was not at its end",
+            seen.pipes_open
+        ));
+    }
+    // The holder's thread and the player's were joined; the chain ended
+    // as a normal end does, with no report frozen.
+    if let Err(why) = &seen.holder_released {
+        wrong.push(why.clone());
+    }
+    if let Err(why) = &seen.played {
+        wrong.push(why.clone());
+    }
+    if seen.order
+        != [
+            "list closed",
+            "processes stopped",
+            "threads joined",
+            "chain released",
+        ]
+    {
+        wrong.push(format!(
+            "the chain ended in another order: {:?}",
+            seen.order
+        ));
+    }
+    if seen.between != Some(0) {
+        wrong.push(format!(
+            "{} report(s) were frozen on an end by the cancel",
+            seen.between.map_or("none".to_string(), |n| n.to_string())
+        ));
+    }
+    if seen.late != Some((false, 1)) {
+        wrong.push(format!("the late launch: {:?}", seen.late));
+    }
+    // The directory last.
     if !seen.gone_dir {
         wrong.push("the chain's directory is still there".to_string());
     }
@@ -4189,6 +5041,13 @@ fn the_guard_case_is_not_let_to_fail_when_a_precondition_does_not_hold() {
         }
         if let Err(why) = &seen.played {
             wrong.push(why.clone());
+        }
+        // Both pipes of each of the five ended (round 26).
+        if seen.pipes_open != 0 {
+            wrong.push(format!(
+                "{} of the five still had a pipe that was not at its end",
+                seen.pipes_open
+            ));
         }
         if !seen.gone_dir {
             wrong.push("the chain's directory is still there".to_string());

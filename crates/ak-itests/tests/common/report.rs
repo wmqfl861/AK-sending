@@ -6,7 +6,9 @@
 //! the task code in every form the parser takes; hex runs of 32 or more
 //! (a registry fingerprint, a pairing id); paths and file names, quoted or
 //! not, spaces included; the source root name the receiver prints;
-//! addresses that are not loopback (their ports stay). The rules are about
+//! addresses that are not loopback (their ports stay); a device's free
+//! display name behind `(name`; a fingerprint check code (`123-456`), and
+//! the six bare digits of one behind `pairing code`. The rules are about
 //! shapes and a few introducing words, so they cannot see a file name that
 //! sits in an ordinary sentence, and only ports are printed, so two
 //! loopback targets with the same port are told apart nowhere here.
@@ -251,6 +253,54 @@ fn task_code_len(text: &str) -> Option<usize> {
         .flatten()
         .find(|code| ak_identity::invite::InviteCode::parse(code).is_ok())
         .map(str::len)
+}
+
+/// Whether `text` is a fingerprint check code as the CLI prints it
+/// (`ak_identity::pairing_code`): three digits, a hyphen, three digits.
+fn is_check_code(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    bytes.len() == 7
+        && bytes[..3].iter().all(u8::is_ascii_digit)
+        && bytes[3] == b'-'
+        && bytes[4..].iter().all(u8::is_ascii_digit)
+}
+
+/// The `=` in front of a check code that `stem` (a word's stem, starting at
+/// `at` of `line`) is — `""` when there is none — or `None` when the stem is
+/// no check code. The code is hidden wherever it stands. Six bare digits
+/// are one only behind the words that name it — `pairing code`, with a
+/// colon, `is` or `must be` in between —, which is where the CLI echoes the
+/// form a user typed; elsewhere six digits are a number like any other.
+fn check_code_lead<'a>(stem: &'a str, before: &str) -> Option<&'a str> {
+    let (equals, code) = stem
+        .strip_prefix('=')
+        .map_or(("", stem), |rest| ("=", rest));
+    let typed = code.len() == 6
+        && code.bytes().all(|byte| byte.is_ascii_digit())
+        && names_a_check_code(before);
+    (is_check_code(code) || typed).then_some(equals)
+}
+
+/// Whether the text in front of a word is the words that name a check code.
+fn names_a_check_code(before: &str) -> bool {
+    let before = before.trim_end();
+    let before = [" must be", " is"]
+        .iter()
+        .find_map(|gap| before.strip_suffix(gap))
+        .unwrap_or(before);
+    before
+        .strip_suffix(':')
+        .unwrap_or(before)
+        .ends_with("pairing code")
+}
+
+/// Whether a word opens a display name: `name` right behind an opening
+/// parenthesis, as the daemon prints a device's free display name.
+fn opens_a_name(word: &str) -> bool {
+    word.strip_suffix("(name").is_some_and(|head| {
+        head.chars()
+            .all(|c| matches!(c, '(' | '[' | '{' | '<' | '（'))
+    })
 }
 
 /// `text` with the task codes and the hex runs of 32 or more hidden,
@@ -714,6 +764,15 @@ fn show_unit(
         let c = body.chars().next().expect("a character");
         return Unit::plain(format!("{lead}{c}"), lead.len() + c.len_utf8());
     }
+    // A fingerprint check code — `123-456`, what the CLI prints for a peer
+    // — is hidden wherever it stands; so is the form a user typed, behind
+    // the words that name it (round 26, review 24's R4-11).
+    if let Some(equals) = check_code_lead(stem, &line[..at]) {
+        return Unit::hidden(
+            format!("{lead}{equals}<check code>"),
+            lead.len() + stem.len(),
+        );
+    }
     match whole_secret(stem, false, previous) {
         Some(whole) => {
             // An unquoted path takes the words after it only when it ends
@@ -1138,6 +1197,9 @@ fn scan(line: &str, keep_space: bool) -> String {
     let mut previous = String::new();
     // Whether an unquoted path is running on over the words, and how.
     let mut run_on = RunOn::No;
+    // Whether a display name is open: `(name` was shown, and what follows
+    // is the name.
+    let mut name_open = false;
     let mut at = 0;
     while at < line.len() {
         let word_at = match line[at..].find(|c: char| !c.is_whitespace()) {
@@ -1153,6 +1215,27 @@ fn scan(line: &str, keep_space: bool) -> String {
         // it is, and only when the word is shown: a word a path takes goes
         // with its space.
         let space = &line[at..word_at];
+        // A display name, to the end of the line: a name may hold any
+        // character — a closing parenthesis too —, so no shorter end can be
+        // told; one that closes the line is kept (round 26, review 24's
+        // R4-11).
+        if name_open {
+            let rest = line[word_at..].trim_end();
+            if keep_space {
+                shown.push_str(space);
+            } else if !shown.is_empty() {
+                shown.push(' ');
+            }
+            if rest == ")" {
+                shown.push(')');
+            } else {
+                shown.push_str("<name>");
+                if rest.ends_with(')') {
+                    shown.push(')');
+                }
+            }
+            break;
+        }
         let word_end = line[word_at..]
             .find(char::is_whitespace)
             .map_or(line.len(), |offset| word_at + offset);
@@ -1172,6 +1255,7 @@ fn scan(line: &str, keep_space: bool) -> String {
             continue;
         }
         let word = &line[word_at..word_end];
+        let opens_name = opens_a_name(word);
         let (shown_word, from_the_path) = match run_on {
             RunOn::No => (show_word(word, line, word_at, word_end, &previous), false),
             RunOn::Yes | RunOn::Maybe => match run_on_end(word, line, word_at, word_end, run_on) {
@@ -1198,6 +1282,8 @@ fn scan(line: &str, keep_space: bool) -> String {
         }
         shown.push_str(&shown_word.text);
         previous = the_previous(&shown_word.text);
+        // Shown as its own word, `(name` opens the display name behind it.
+        name_open |= opens_name;
     }
     shown
 }
@@ -1322,6 +1408,17 @@ pub fn announced_registry_port(line: &str) -> u16 {
 /// pipe ended (closed by the writer, or a read error) and each process's
 /// exit status, and never prints a task code, a registry fingerprint, a
 /// pairing id, a filesystem path or an address that is not loopback.
+///
+/// What a report keeps on purpose (round 26, review 24's R4-11), for a
+/// failure of a chain is located by it: the first four bytes of an id the
+/// product itself prints in that short form — a pairing's, a device's, a
+/// registry's, a code's, a peer's — as eight hex digits (`pairing 0badf00d`,
+/// `device 1a2b3c4d`, `peer 5a5aa5a5`), never the whole id; and a loopback
+/// address with its port. The same four bytes are the key that lines the
+/// processes of one chain up: the registry's decision lines name a pairing
+/// by them, and the database is asked about them under an alias. A device's
+/// free display name behind `(name` and a peer's complete check code are
+/// not kept: they locate nothing.
 #[derive(Clone, Default)]
 pub struct LineLog {
     pub state: Arc<Mutex<LogState>>,
@@ -2156,7 +2253,11 @@ impl LineLog {
     /// so its log and a read-only snapshot of its database go into the
     /// report. A line counts only when it was read strictly before the
     /// deadline (review 22); one read later shows in that report and does
-    /// not count as the line having come in time.
+    /// not count as the line having come in time. A line can still come in
+    /// between the wait's look at the buffer and its reading of the clock;
+    /// as the wait is about to end it looks once more, and a line then in
+    /// the buffer that was read strictly before the deadline is taken
+    /// (round 26, review 24's R1-8). The stop itself is decided once.
     pub fn wait_for_stream(
         &self,
         stream: Stream,
@@ -2166,15 +2267,14 @@ impl LineLog {
     ) -> String {
         let deadline = clock_now() + timeout;
         loop {
-            if let Some(line) = self
-                .lines_of(stream)
-                .into_iter()
-                .find(|line| line.was_read_before(deadline) && line.text.contains(needle))
-            {
+            if let Some(line) = self.line_read_before(stream, needle, deadline) {
                 return line.text;
             }
             let now = clock_now();
             if let Some(stop) = self.stop_at(deadline, now, others) {
+                if let Some(line) = self.line_read_before(stream, needle, deadline) {
+                    return line.text;
+                }
                 self.give_up(
                     &stop,
                     stream,
@@ -2189,21 +2289,42 @@ impl LineLog {
         }
     }
 
+    /// The first line of `stream` that contains `needle` and was read
+    /// strictly before `deadline`: what a wait takes.
+    pub fn line_read_before(
+        &self,
+        stream: Stream,
+        needle: &str,
+        deadline: Instant,
+    ) -> Option<TimedLine> {
+        self.lines_of(stream)
+            .into_iter()
+            .find(|line| line.was_read_before(deadline) && line.text.contains(needle))
+    }
+
+    /// How many lines of `stream` contain `needle` and were read strictly
+    /// before `deadline`.
+    pub fn lines_read_before(&self, stream: Stream, needle: &str, deadline: Instant) -> usize {
+        self.lines_of(stream)
+            .into_iter()
+            .filter(|line| line.was_read_before(deadline) && line.text.contains(needle))
+            .count()
+    }
+
     /// Wait until at least `count` lines of stdout contain `needle`; a wait
-    /// that gives up reports as [`Self::wait_for_stream`] does.
+    /// that gives up reports as [`Self::wait_for_stream`] does, and looks
+    /// once more before it gives up as that does.
     pub fn wait_count(&self, needle: &str, count: usize, timeout: std::time::Duration) {
         let deadline = clock_now() + timeout;
         loop {
-            let have = self
-                .lines_of(Stream::Stdout)
-                .into_iter()
-                .filter(|line| line.was_read_before(deadline) && line.text.contains(needle))
-                .count();
-            if have >= count {
+            if self.lines_read_before(Stream::Stdout, needle, deadline) >= count {
                 return;
             }
             let now = clock_now();
             if let Some(stop) = self.stop_at(deadline, now, &[]) {
+                if self.lines_read_before(Stream::Stdout, needle, deadline) >= count {
+                    return;
+                }
                 self.give_up(
                     &stop,
                     Stream::Stdout,
@@ -2906,7 +3027,11 @@ pub enum SnapshotFailure {
     },
     /// It exited well, but the output is not what was asked for.
     InvalidOutput(String, Box<SnapshotStages>),
-    /// One JSON object with `ok: false`: the database could not be read.
+    /// The database could not be read. The text is the snapshot's own
+    /// answer — one JSON object with `ok: false` —, or the executor's
+    /// sentence for an interpreter it could not be waited for (see
+    /// [`COULD_NOT_WAIT`]); a verdict reads it, a report shows a category
+    /// and an OS code of it only.
     Unavailable(String, Box<SnapshotStages>),
 }
 
@@ -2941,7 +3066,10 @@ impl SnapshotFailure {
                 format!("not taken: the snapshot's output is not usable ({why})")
             }
             SnapshotFailure::Unavailable(output, _) => {
-                format!("not taken: the database could not be read: {output}")
+                format!(
+                    "not taken: the database could not be read: {}",
+                    unavailable_shown(output)
+                )
             }
         };
         if let Some(stages) = self.stages() {
@@ -2950,6 +3078,91 @@ impl SnapshotFailure {
         }
         text
     }
+}
+
+/// The executor's own sentence for an interpreter it could not be waited
+/// for (see [`registry_snapshot_about_until`]). Behind it, in what the
+/// failure holds, is what was kept of the wait's error — its kind and its
+/// OS code —, then `; stderr: ` and the interpreter's stderr as [`redact`]
+/// showed it; a report shows the sentence, the kind and the code only.
+const COULD_NOT_WAIT: &str = "the interpreter could not be waited for: ";
+
+/// The kinds the snapshot names under `error_kind` that a report shows as
+/// they are: the script's own two, the `sqlite3` module's exception classes
+/// and the errors Python raises for a file it cannot deal with. Anything
+/// else there is a value of nobody's (round 26).
+const SNAPSHOT_KINDS: &[&str] = &[
+    "missing",
+    "usage",
+    "Warning",
+    "Error",
+    "InterfaceError",
+    "DatabaseError",
+    "DataError",
+    "OperationalError",
+    "IntegrityError",
+    "InternalError",
+    "ProgrammingError",
+    "NotSupportedError",
+    "OSError",
+    "FileNotFoundError",
+    "PermissionError",
+    "IsADirectoryError",
+    "NotADirectoryError",
+    "FileExistsError",
+    "UnicodeError",
+    "UnicodeDecodeError",
+    "UnicodeEncodeError",
+    "ValueError",
+    "MemoryError",
+];
+
+/// What a report shows of why the database could not be read
+/// ([`SnapshotFailure::Unavailable`]): the error category — when it is one
+/// this knows — and the OS code, and nothing else of the output, whose free
+/// words may be anything. The output stays whole inside the failure, for
+/// the verdict that reads it (round 26, review 24's cross-section hint).
+fn unavailable_shown(output: &str) -> String {
+    if let Some(rest) = output.strip_prefix(COULD_NOT_WAIT) {
+        // The executor's own sentence: what follows it is shown as an
+        // error's kept form is — a kind and an OS code.
+        let kept = rest.split_once("; stderr: ").map_or(rest, |(kept, _)| kept);
+        return format!("{COULD_NOT_WAIT}{}", error_shown(kept));
+    }
+    // The snapshot's own answer: one object with `ok` false.
+    let Some(members) = json_members(output) else {
+        return "<value>".to_string();
+    };
+    let text_of = |name: &str| {
+        members
+            .iter()
+            .find(|(key, _)| key == name)
+            .and_then(|(_, raw)| raw.strip_prefix('"').and_then(|raw| raw.strip_suffix('"')))
+            .map(|raw| json_unescape(raw).0)
+    };
+    let kind = text_of("error_kind").map_or("<value>".to_string(), |kind| {
+        if SNAPSHOT_KINDS.contains(&kind.as_str()) {
+            kind
+        } else {
+            "<value>".to_string()
+        }
+    });
+    match text_of("error").and_then(|error| os_code_in(&error)) {
+        Some(code) => format!("{kind} (os error {code})"),
+        None => kind,
+    }
+}
+
+/// The first OS code `text` carries, as the executor writes one —
+/// `(os error 32)` — or as Python does — `[WinError 32]`, `[Errno 13]`.
+fn os_code_in(text: &str) -> Option<String> {
+    ["(os error ", "[WinError ", "[Errno "]
+        .iter()
+        .find_map(|opening| {
+            let from = text.find(opening)? + opening.len();
+            let end = from + text[from..].bytes().take_while(u8::is_ascii_digit).count();
+            (end > from).then(|| text[from..end].to_string())
+        })
 }
 
 /// A pipe read to its end on a thread of its own: what it gave.
@@ -3074,11 +3287,12 @@ fn stage_marks(lines: &[(Instant, String)], stages: &mut SnapshotStages) {
 /// in turn (`python`, `python3`, `py -3` on Windows; `python3`, `python`
 /// elsewhere) and the first that starts is used. The deadline is absolute:
 /// it is looked at before anything is started, while the interpreter runs,
-/// and again once both pipes are read and the output checked — a result the
-/// parent only holds after it does not count. When it passes while the
-/// interpreter runs, the interpreter is killed and waited for. What could
-/// be timed of the run is kept with the outcome, be it a snapshot or the
-/// reason there is none.
+/// and once more after an interpreter that is over had both its pipes read
+/// in and what it said judged — and from the deadline on nothing of that
+/// counts, be it a success or any other way of ending (round 26). When it
+/// passes while the interpreter runs, the interpreter is killed and waited
+/// for. What could be timed of the run is kept with the outcome, be it a
+/// snapshot or the reason there is none.
 pub fn registry_snapshot_about_until(
     db: &std::path::Path,
     about: &[(&str, [u8; 4])],
@@ -3199,68 +3413,64 @@ pub fn registry_snapshot_about_until(
         let status = match outcome {
             Ok(status) => status,
             Err(Some(error)) => {
+                // The error by its kind and its OS code, never the system's
+                // words (round 26).
                 return Err(SnapshotFailure::Unavailable(
-                    format!("the interpreter could not be waited for: {error}; stderr: {stderr}"),
+                    format!(
+                        "{COULD_NOT_WAIT}{}; stderr: {stderr}",
+                        io_error_kept(&error)
+                    ),
                     Box::new(stages),
                 ));
             }
             Err(None) => unreachable!("a timeout returned above"),
         };
-        if !status.success() {
-            stages.checked = Some(Instant::now());
-            return Err(SnapshotFailure::Exited {
-                status,
-                stderr,
-                stages: Box::new(stages),
-            });
+        // What the interpreter said, judged: both pipes are read in first,
+        // then this (round 26, review 24's R2-03).
+        enum Judged {
+            Taken(String),
+            Unavailable(String),
+            Invalid(&'static str),
+            Exited(std::process::ExitStatus),
         }
-        let text = match String::from_utf8(stdout) {
-            Ok(text) => text.trim().to_string(),
-            Err(_) => {
-                stages.checked = Some(Instant::now());
-                return Err(SnapshotFailure::InvalidOutput(
-                    "not UTF-8".to_string(),
-                    Box::new(stages),
-                ));
+        let judged = if !status.success() {
+            Judged::Exited(status)
+        } else {
+            match String::from_utf8(stdout) {
+                Err(_) => Judged::Invalid("not UTF-8"),
+                Ok(text) => {
+                    // Around the object, JSON's whitespace and nothing else:
+                    // space, tab, CR, LF (round 26, review 24's R2-04 —
+                    // `str::trim` also took a no-break space and more).
+                    let text = text.trim_matches([' ', '\t', '\r', '\n']).to_string();
+                    // A success is one JSON object, written strictly, with
+                    // exactly one `ok` at the top level that is `true`.
+                    // `ok:false` is the database being unavailable; anything
+                    // else is no output to go by (review 23).
+                    let ok = strict_object(&text).map(|members| {
+                        members
+                            .iter()
+                            .filter(|(key, _)| *key == "ok")
+                            .map(|(_, value)| *value)
+                            .collect::<Vec<&str>>()
+                    });
+                    match ok.as_deref() {
+                        None => Judged::Invalid("not one JSON object, written strictly"),
+                        Some([]) => Judged::Invalid("no `ok` at the top level"),
+                        Some([value]) if *value == "true" => Judged::Taken(text),
+                        Some([value]) if *value == "false" => Judged::Unavailable(text),
+                        Some([_]) => Judged::Invalid("`ok` is not a boolean"),
+                        Some(_) => Judged::Invalid("`ok` more than once"),
+                    }
+                }
             }
         };
-        // A success is one JSON object, written strictly, with exactly one
-        // `ok` at the top level that is `true`. `ok:false` in time is the
-        // database being unavailable; anything else is no output to go by
-        // (review 23).
-        let ok = strict_object(&text).map(|members| {
-            members
-                .iter()
-                .filter(|(key, _)| *key == "ok")
-                .map(|(_, value)| *value)
-                .collect::<Vec<&str>>()
-        });
-        #[derive(PartialEq, Eq)]
-        enum Judged {
-            Taken,
-            Unavailable,
-            Invalid(&'static str),
-        }
-        let judged = match ok.as_deref() {
-            None => Judged::Invalid("not one JSON object, written strictly"),
-            Some([]) => Judged::Invalid("no `ok` at the top level"),
-            Some([value]) if *value == "true" => Judged::Taken,
-            Some([value]) if *value == "false" => Judged::Unavailable,
-            Some([_]) => Judged::Invalid("`ok` is not a boolean"),
-            Some(_) => Judged::Invalid("`ok` more than once"),
-        };
-        if judged != Judged::Taken {
-            stages.checked = Some(Instant::now());
-            return Err(match judged {
-                Judged::Unavailable => SnapshotFailure::Unavailable(text, Box::new(stages)),
-                Judged::Invalid(why) => {
-                    SnapshotFailure::InvalidOutput(why.to_string(), Box::new(stages))
-                }
-                Judged::Taken => unreachable!("handled above"),
-            });
-        }
         stages.checked = Some(Instant::now());
-        // The deadline is absolute: read and checked after it is still late.
+        // The deadline is absolute (round 26, review 24's R2-03): read in
+        // and checked after it is still late — whatever the interpreter,
+        // which is over, said: a success as much as `ok:false`, output that
+        // is not usable or an exit that is not success. The interpreter
+        // was reaped already: there is nothing to take back.
         if clock_now() >= deadline {
             stages.given_up = Some((Instant::now(), std::time::Duration::ZERO));
             return Err(SnapshotFailure::TimedOut {
@@ -3268,12 +3478,24 @@ pub fn registry_snapshot_about_until(
                 stages: Box::new(stages),
             });
         }
-        return Ok(TimedSnapshot {
-            text,
-            started: stages.started,
-            ended: stages.checked.unwrap_or_else(Instant::now),
-            stages,
-        });
+        return match judged {
+            Judged::Taken(text) => Ok(TimedSnapshot {
+                text,
+                started: stages.started,
+                ended: stages.checked.unwrap_or_else(Instant::now),
+                stages,
+            }),
+            Judged::Unavailable(text) => Err(SnapshotFailure::Unavailable(text, Box::new(stages))),
+            Judged::Invalid(why) => Err(SnapshotFailure::InvalidOutput(
+                why.to_string(),
+                Box::new(stages),
+            )),
+            Judged::Exited(status) => Err(SnapshotFailure::Exited {
+                status,
+                stderr,
+                stages: Box::new(stages),
+            }),
+        };
     }
     Err(failure)
 }
@@ -3542,8 +3764,19 @@ impl Proc {
 
     /// [`Self::spawn`] with extra environment variables for the child.
     pub fn spawn_with_env(tag: &str, args: &[String], env: &[(&str, &str)]) -> Proc {
-        let cli = cli_exe();
-        let mut command = Command::new(&cli);
+        Self::spawn_program(cli_exe(), tag, args, env)
+    }
+
+    /// [`Self::spawn_with_env`] of `program` instead of the CLI: for a test
+    /// of what a start that fails prints, which needs a program that does
+    /// not start.
+    pub fn spawn_program(
+        program: impl AsRef<std::ffi::OsStr>,
+        tag: &str,
+        args: &[String],
+        env: &[(&str, &str)],
+    ) -> Proc {
+        let mut command = Command::new(program);
         command
             .args(args)
             .stdout(Stdio::piped())
@@ -3552,9 +3785,17 @@ impl Proc {
         for (key, value) in env {
             command.env(key, value);
         }
-        let child = command
-            .spawn()
-            .unwrap_or_else(|err| panic!("spawn {tag} ({}): {err}", argv_summary(args)));
+        let child = command.spawn().unwrap_or_else(|err| {
+            // The tag is shown as any other text is, the error by its kind
+            // and its OS code, the arguments by their summary (round 26,
+            // review 24's cross-section hint).
+            panic!(
+                "spawn {} ({}): {}",
+                redact(tag),
+                argv_summary(args),
+                io_error_kept(&err)
+            )
+        });
         let child = Arc::new(Mutex::new(child));
         let stderr = LineLog::spawn_reader(
             child

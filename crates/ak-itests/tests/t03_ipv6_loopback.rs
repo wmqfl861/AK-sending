@@ -658,6 +658,164 @@ fn redaction_covers_the_exits_review_22_found() {
     check_redaction_cases("the exits review 22 found", &cases, 1);
 }
 
+/// A synthetic display name and a synthetic fingerprint check code, as the
+/// CLI prints them (round 26, review 24's R4-11). Neither is a sample of a
+/// real run.
+const DISPLAY_NAME: &str = "Synthetic Display Name";
+const CHECK_CODE: &str = "246-135";
+
+/// Round 26 (review 24's R4-11): what the CLI prints of a device's free
+/// display name — `(name …)` behind `mDNS: advertised …` and behind `daemon
+/// listening on …` — and of a peer's complete fingerprint check code leaves
+/// a report. The short id in front of them and the loopback address with its
+/// port stay: they are what a failure of a chain is located by. One table;
+/// every input is redacted on its own.
+#[test]
+fn redaction_hides_the_display_name_and_the_check_code() {
+    let cases: Vec<(&str, String, String)> = vec![
+        (
+            "a daemon's mDNS line",
+            format!(
+                "mDNS: advertised _ak._udp instance 5a5aa5a5 on port 41661 (name {DISPLAY_NAME})"
+            ),
+            "mDNS: advertised _ak._udp instance 5a5aa5a5 on port 41661 (name <name>)".to_string(),
+        ),
+        (
+            "a daemon's listening line",
+            format!("daemon listening on [::1]:41661 into C:\\lab (name {DISPLAY_NAME})"),
+            "daemon listening on [::1]:41661 into <path> (name <name>)".to_string(),
+        ),
+        (
+            "a display name with a closing parenthesis inside it",
+            "(name Al)ice)".to_string(),
+            "(name <name>)".to_string(),
+        ),
+        (
+            "a display name cut off",
+            "into C:\\lab (name Synthetic Disp".to_string(),
+            "into <path> (name <name>".to_string(),
+        ),
+        (
+            "an empty display name",
+            "(name)".to_string(),
+            "(name)".to_string(),
+        ),
+        (
+            "a check code behind `must be`",
+            format!("sending 1 path(s) to peer 5a5aa5a5 (its pairing code must be {CHECK_CODE})"),
+            "sending 1 path(s) to peer 5a5aa5a5 (its pairing code must be <check code>)"
+                .to_string(),
+        ),
+        (
+            "a check code behind a colon",
+            format!("pairing code: {CHECK_CODE}"),
+            "pairing code: <check code>".to_string(),
+        ),
+        (
+            "a check code at the end of a sentence",
+            format!("its pairing code is {CHECK_CODE}."),
+            "its pairing code is <check code>.".to_string(),
+        ),
+        (
+            "a check code behind an equals sign",
+            format!("code={CHECK_CODE};"),
+            "code=<check code>;".to_string(),
+        ),
+        (
+            "a check code in a JSON string",
+            format!("{{\"pairing_code\":\"{CHECK_CODE}\"}}"),
+            "{\"<key>\":\"<check code>\"}".to_string(),
+        ),
+        (
+            "six bare digits behind the words that name a check code",
+            "accept policy: only the peer presenting pairing code 246135".to_string(),
+            "accept policy: only the peer presenting pairing code <check code>".to_string(),
+        ),
+        (
+            "the control: six bare digits elsewhere stay",
+            "accept policy: 246135 paired peer(s)".to_string(),
+            "accept policy: 246135 paired peer(s)".to_string(),
+        ),
+        (
+            "the control: a hyphenated number that is no check code stays",
+            "ports 4166-41661 and 12-345".to_string(),
+            "ports 4166-41661 and 12-345".to_string(),
+        ),
+        (
+            "the control: a short id and a loopback port stay",
+            "peer 5a5aa5a5 at [::1]:41661".to_string(),
+            "peer 5a5aa5a5 at [::1]:41661".to_string(),
+        ),
+    ];
+    check_redaction_cases("the display name and the check code", &cases, 0);
+}
+
+/// Round 26 (review 24's R4-11), in an actual report — a chain frozen once
+/// and rendered — of lines that carry a device's free display name and a
+/// peer's complete check code next to what locates a failure: the short
+/// ids, the loopback address with its port and the event's type. The values
+/// are synthetic.
+#[test]
+fn a_report_hides_the_display_name_and_the_check_code_and_keeps_what_locates_a_failure() {
+    let fingerprint = "9f".repeat(32);
+    let listening = format!(
+        "{{\"type\":\"listening\",\"addr\":\"[::1]\",\"port\":41661,\"fingerprint\":\"{fingerprint}\",\
+         \"name\":\"{DISPLAY_NAME}\",\"mdns\":true,\"candidates\":[\"[::1]:41661\"]}}"
+    );
+    let receiver = LineLog::synthetic(
+        "receiver",
+        &[
+            listening,
+            format!(
+                "mDNS: advertised _ak._udp instance 5a5aa5a5 on port 41661 (name {DISPLAY_NAME})"
+            ),
+            format!("daemon listening on [::1]:41661 into C:\\lab (name {DISPLAY_NAME})"),
+            format!("pairing code: {CHECK_CODE}"),
+        ],
+        &[],
+        true,
+        Watched::Exited(exit_status(0)),
+    );
+    let sender = LineLog::synthetic(
+        "sender",
+        &[
+            format!(
+                "sending 1 path(s) to peer 5a5aa5a5 (its pairing code must be {CHECK_CODE})"
+            ),
+            "[send] ready pairing relation 0badf00d (code 1a2b3c4d): requesting scheduler admission"
+                .to_string(),
+            "accept policy: only the peer presenting pairing code 246135".to_string(),
+        ],
+        &[],
+        true,
+        Watched::Exited(exit_status(0)),
+    );
+    let text = freeze(&[("receiver", &receiver), ("sender", &sender)]).render();
+    for (category, value) in [
+        ("the display name", DISPLAY_NAME),
+        ("the check code", CHECK_CODE),
+        ("the check code without its hyphen", "246135"),
+        ("the fingerprint", fingerprint.as_str()),
+    ] {
+        assert!(!text.contains(value), "the report shows {category}");
+    }
+    for kept in [
+        "\"type\":\"listening\"",
+        "\"port\":41661",
+        "\"name\":\"<name>\"",
+        "\"fingerprint\":\"<hex>\"",
+        "\"[::1]:41661\"",
+        "instance 5a5aa5a5 on port 41661 (name <name>)",
+        "listening on [::1]:41661 into <path> (name <name>)",
+        "pairing code: <check code>",
+        "to peer 5a5aa5a5 (its pairing code must be <check code>)",
+        "ready pairing relation 0badf00d (code 1a2b3c4d)",
+        "presenting pairing code <check code>",
+    ] {
+        assert!(text.contains(kept), "the report lost {kept:?}");
+    }
+}
+
 /// Plan of 2026-11-30 (after review 23), section A: the validator itself
 /// made to fail, in a child copy of this program, so that what is scanned
 /// is the real stderr and stdout — the hook's panic and the harness's own
@@ -674,6 +832,7 @@ fn a_failing_validator_prints_the_case_and_not_its_texts() {
         for table in [
             redaction_covers_the_word_shapes_review_21_found as fn(),
             redaction_covers_the_exits_review_22_found as fn(),
+            redaction_hides_the_display_name_and_the_check_code as fn(),
         ] {
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(table));
         }
@@ -890,6 +1049,11 @@ fn review_22_secrets() -> Vec<(&'static str, String)> {
         ("a private directory", "Private Dir".to_string()),
         ("a fingerprint", "9f".repeat(32)),
         ("a pairing id", SYNTHETIC_PAIRING.to_string()),
+        // Round 26 (review 24's R4-11): a device's free display name and a
+        // peer's complete check code.
+        ("the daemon's display name", DISPLAY_NAME.to_string()),
+        ("a check code", CHECK_CODE.to_string()),
+        ("a check code without its hyphen", "246135".to_string()),
     ]
 }
 
@@ -919,6 +1083,10 @@ fn review_22_chain() -> (LineLog, LineLog, LineLog) {
         "receiver",
         &[
             listening,
+            format!(
+                "mDNS: advertised _ak._udp instance 5a5aa5a5 on port 41661 (name {DISPLAY_NAME})"
+            ),
+            format!("sending 1 path(s) to peer 5a5aa5a5 (its pairing code must be {CHECK_CODE})"),
             "[task] the peer wants to send 1 file(s) (1 KiB under \"a b\\\"ce dee\") \
              into C:\\Private Dir\\leaf"
                 .to_string(),
@@ -1008,6 +1176,9 @@ fn the_wait_and_punch_exits_show_none_of_the_review_22_secrets() {
             "Error: invite redeem <path>",
             "under \"<name>\"",
             "AKI1-<code>",
+            // Round 26: what locates a failure stays.
+            "instance 5a5aa5a5 on port 41661 (name <name>)",
+            "to peer 5a5aa5a5 (its pairing code must be <check code>)",
         ] {
             assert!(text.contains(kept), "{exit} lost {kept:?}");
         }
@@ -1028,7 +1199,11 @@ fn the_wait_and_punch_exits_show_none_of_the_review_22_secrets() {
 /// Plan of 2026-11-28 (after review 22), section A: the same exits failing
 /// in a child copy of this test program, so that what is scanned is the
 /// real stderr and stdout — the default hook's panic and the harness's own
-/// listing of the failure — not only the panic payload.
+/// listing of the failure — not only the panic payload. Each pipe is
+/// scanned on its own, and the wait fails the way test 1's does when a
+/// process ended badly with budget left: it stops early (round 26, review
+/// 24's R1-5 — it used to be given no budget, which is the deadline, and
+/// so it ran out in time instead).
 #[test]
 fn a_failing_child_process_prints_none_of_the_review_22_secrets() {
     const CHILD: &str = "AK_T03_REPORT_LEAK_CHILD";
@@ -1063,10 +1238,60 @@ fn a_failing_child_process_prints_none_of_the_review_22_secrets() {
                 )
             })
         );
+        // …and (round 26, review 24's cross-section hint) the report of a
+        // start that fails — a marker inside a path in its tag and in a
+        // value of its arguments — and of a wait that gives up while this
+        // thread's registry has a database the snapshot cannot read: the
+        // snapshot's own answer carries markers.
+        let [error, .., tag, kind, stderr_marker] = MARKERS;
+        let scratch = tempfile::tempdir().expect("a temporary directory");
+        let missing = scratch.path().join("no-such-program");
+        let tag_text = format!("receiver C:\\{tag} dir\\leaf");
+        let args = [
+            "--id-dir".to_string(),
+            format!("C:\\{tag} dir\\id"),
+            "task".to_string(),
+        ];
+        eprintln!(
+            "{}",
+            panic_text(|| {
+                drop(Proc::spawn_program(&missing, &tag_text, &args, &[]));
+            })
+        );
+        let registry = LineLog::synthetic(
+            "registry",
+            &["v2 pairing registry on tls 127.0.0.1:41661".to_string()],
+            &[],
+            true,
+            Watched::Exited(exit_status(0)),
+        );
+        common::report::register_registry(&registry, scratch.path().join("registry.db"));
+        let script = stand_in_script(
+            scratch.path(),
+            &format!(
+                "import sys\nsys.stdout.buffer.write(b'{{\"ok\": false, \"error_kind\": \"{kind}\", \
+                 \"error\": \"{error} [WinError 32] {stderr_marker}\"}}')\n"
+            ),
+        );
+        let _held = common::report::hold_snapshot_script(script);
+        let waiting = LineLog::synthetic("waiting", &[], &[], false, Watched::Running);
+        eprintln!(
+            "{}",
+            panic_text(|| {
+                waiting.wait_for_stream(
+                    Stream::Stdout,
+                    "never comes",
+                    std::time::Duration::from_millis(50),
+                    &[],
+                );
+            })
+        );
+        // The same exit as the parent's check of it: budget left when the
+        // receiver is seen to be over, so the wait stops early (round 26).
         receiver.wait_for_stream(
             Stream::Stdout,
             "never on stdout",
-            std::time::Duration::ZERO,
+            std::time::Duration::from_secs(30),
             others,
         );
         return;
@@ -1075,18 +1300,63 @@ fn a_failing_child_process_prints_none_of_the_review_22_secrets() {
     command.args(["--exact", TEST, "--nocapture", "--test-threads=1"]);
     command.env(CHILD, "1");
     let output = command.output().expect("start the child test process");
-    let text = format!(
-        "{}{}",
-        String::from_utf8_lossy(&output.stderr),
-        String::from_utf8_lossy(&output.stdout)
-    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(!output.status.success(), "the child must fail");
+    // The harness's own listing is on stdout; the hook's panic on stderr.
     assert!(
-        text.contains("test result: FAILED. 0 passed; 1 failed"),
+        stdout.contains("test result: FAILED. 0 passed; 1 failed"),
         "the child must have run this one test"
     );
-    let shown = shown_categories(&text, &review_22_secrets());
-    assert!(shown.is_empty(), "the child's output shows: {shown:?}");
+    // The wait stops early, as it does when there is budget left.
+    assert!(
+        stderr.contains("stopped early: receiver had already ended without success"),
+        "the child's wait did not stop early"
+    );
+    // Each pipe on its own.
+    for (pipe, text) in [("stdout", stdout.as_ref()), ("stderr", stderr.as_ref())] {
+        let shown = shown_categories(text, &review_22_secrets());
+        assert!(shown.is_empty(), "the child's {pipe} shows: {shown:?}");
+    }
+    // The control (round 26): what these reports keep is there — the kind
+    // and the OS code of the start that failed, the flag without its value,
+    // and the snapshot's OS code and stages.
+    for kept in [
+        "spawn receiver <path> (--id-dir <value> task): NotFound (os error 2)",
+        "the database could not be read: <value> (os error 32)",
+        "the interpreter started +",
+    ] {
+        assert!(stderr.contains(kept), "the child's stderr lost {kept:?}");
+    }
+    // The markers, on both pipes.
+    for (pipe, text) in [("stdout", stdout.as_ref()), ("stderr", stderr.as_ref())] {
+        let markers = shown_markers(text);
+        assert!(markers.is_empty(), "the child's {pipe} shows: {markers:?}");
+    }
+}
+
+/// The synthetic markers the exits of a report are handed, each a different
+/// one: the six of review 23, and (round 26) the three of a start that
+/// failed and of a snapshot that could not be read.
+const MARKERS: [&str; 9] = [
+    "ZQMARKERERROR",
+    "ZQMARKERNEEDLE",
+    "ZQMARKERNAME",
+    "ZQMARKERVALUE",
+    "ZQMARKERKEY",
+    "ZQMARKERLITERAL",
+    "ZQMARKERTAG",
+    "ZQMARKERKIND",
+    "ZQMARKERSTDERR",
+];
+
+/// Which markers `text` shows.
+fn shown_markers(text: &str) -> Vec<&'static str> {
+    MARKERS
+        .iter()
+        .filter(|marker| text.contains(**marker))
+        .copied()
+        .collect()
 }
 
 /// Plan of 2026-11-30 (after review 23), section A: the exits of a report
@@ -1101,30 +1371,24 @@ fn a_failing_child_process_prints_none_of_the_review_22_secrets() {
 /// never the text.
 #[test]
 fn the_report_exits_review_23_found_show_a_category_not_the_text() {
-    const MARKERS: [&str; 6] = [
-        "ZQMARKERERROR",
-        "ZQMARKERNEEDLE",
-        "ZQMARKERNAME",
-        "ZQMARKERVALUE",
-        "ZQMARKERKEY",
-        "ZQMARKERLITERAL",
-    ];
-    let [error, needle, name, value, key, literal] = MARKERS;
+    let [error, needle, name, value, key, literal, _tag, kind, stderr_marker] = MARKERS;
     let private = |tail: &str| format!("C:\\Private Dir\\{tail}\\leaf");
     let mut wrong: Vec<String> = Vec::new();
     let mut texts: Vec<(&'static str, String)> = Vec::new();
-    let process =
-        |out_end: Option<(u128, Option<String>)>, exit: Watched| common::report::FrozenProcess {
-            name: "owner".to_string(),
-            out: Vec::new(),
-            err: Vec::new(),
-            out_end,
-            err_end: None,
-            exit,
-        };
+    let process = |out_end: Option<(u128, Option<String>)>,
+                   err_end: Option<(u128, Option<String>)>,
+                   exit: Watched| common::report::FrozenProcess {
+        name: "owner".to_string(),
+        out: Vec::new(),
+        err: Vec::new(),
+        out_end,
+        err_end,
+        exit,
+    };
 
-    // A pipe lost on a read error, and the watcher's error: the kind and
-    // the OS code stay, the free words do not.
+    // A pipe lost on a read error — each pipe on its own (round 26, review
+    // 24's R1-9: only stdout's end was handed a marker) — and the watcher's
+    // error: the kind and the OS code stay, the free words do not.
     for (index, (given, kept)) in [
         (
             format!("BrokenPipe {error} (os error 109)"),
@@ -1139,16 +1403,21 @@ fn the_report_exits_review_23_found_show_a_category_not_the_text() {
     .into_iter()
     .enumerate()
     {
-        let text = process(Some((5, Some(given.clone()))), Watched::Running)
-            .timeline(0)
-            .join("\n");
-        if !text.contains(&kept) {
-            wrong.push(format!(
-                "a pipe's read error, case {index}: lost what it had to keep"
-            ));
+        for (pipe, out_end, err_end) in [
+            ("out", Some((5, Some(given.clone()))), None),
+            ("err", None, Some((5, Some(given.clone())))),
+        ] {
+            let text = process(out_end, err_end, Watched::Running)
+                .timeline(0)
+                .join("\n");
+            if !text.contains(&format!("{pipe}: <pipe lost on a read error: {kept}>")) {
+                wrong.push(format!(
+                    "a pipe's read error on {pipe}, case {index}: lost what it had to keep"
+                ));
+            }
+            texts.push(("a pipe's read error", text));
         }
-        texts.push(("a pipe's read error", text));
-        let text = process(None, Watched::Unwatched(given))
+        let text = process(None, None, Watched::Unwatched(given))
             .timeline(0)
             .join("\n");
         if !text.contains(&format!("could not poll the child: {kept}")) {
@@ -1258,6 +1527,20 @@ fn the_report_exits_review_23_found_show_a_category_not_the_text() {
             format!("{{\"type\":\"listening\",\"port\":41{literal}}}"),
             "{\"type\":\"listening\",\"port\":<literal>}".to_string(),
         ),
+        // Cut off with a marker behind the cut (round 26, review 24's
+        // R1-9): inside a value, a key and a literal.
+        (
+            format!("{{\"type\":\"starting\",\"phase\":\"{value}"),
+            "{\"type\":\"starting\",\"phase\":<unparsed>".to_string(),
+        ),
+        (
+            format!("{{\"type\":\"stopped\",\"reason\":\"shutdown\",\"{key}"),
+            "{\"type\":\"stopped\",\"reason\":\"shutdown\",<unparsed>".to_string(),
+        ),
+        (
+            format!("{{\"type\":\"job_done\",\"files\":{literal}"),
+            "{\"type\":\"job_done\",\"files\":<literal>".to_string(),
+        ),
     ]
     .into_iter()
     .enumerate()
@@ -1288,6 +1571,55 @@ fn the_report_exits_review_23_found_show_a_category_not_the_text() {
             }
             Err(_) => wrong.push(format!("a lone opener, case {index}: panicked")),
         }
+    }
+
+    // Round 26 (review 24's cross-section hint): why a snapshot was not
+    // taken is shown by its category and its OS code, never by its text —
+    // the snapshot's own answer, one object with `ok` false, and the
+    // executor's sentence for an interpreter it could not wait for. A
+    // category nobody knows, the free words and the stderr behind them are
+    // not shown; a known category and the code stay, and the stages with
+    // them. What a verdict reads stays inside the failure.
+    for (index, (given, kept)) in [
+        (
+            format!(
+                "{{\"ok\": false, \"error_kind\": \"{kind}\", \"error\": \"{error} [WinError 32] {stderr_marker}\"}}"
+            ),
+            "the database could not be read: <value> (os error 32)",
+        ),
+        (
+            "{\"ok\": false, \"error_kind\": \"OperationalError\", \"error\": \"unable to open the database file\"}"
+                .to_string(),
+            "the database could not be read: OperationalError",
+        ),
+        (
+            format!("the interpreter could not be waited for: {error} (os error 6); stderr: {stderr_marker}"),
+            "the interpreter could not be waited for: os error 6",
+        ),
+        (
+            "the interpreter could not be waited for: Uncategorized (os error 6)".to_string(),
+            "the interpreter could not be waited for: Uncategorized (os error 6)",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let failure = common::report::SnapshotFailure::Unavailable(
+            given,
+            Box::new(common::report::SnapshotStages::nothing_at(Instant::now())),
+        );
+        let text = failure.report();
+        if !text.contains(kept) {
+            wrong.push(format!(
+                "why the snapshot was not taken, case {index}: lost what it had to keep"
+            ));
+        }
+        if !text.contains("the interpreter started not observed") {
+            wrong.push(format!(
+                "why the snapshot was not taken, case {index}: the stages are missing"
+            ));
+        }
+        texts.push(("why the snapshot was not taken", text));
     }
 
     // Every text is scanned for every marker. The control first: a text
@@ -3325,6 +3657,20 @@ fn an_error_record_is_a_line_shape_not_a_word_inside_a_name() {
         text.contains("waited the full"),
         "a wait does not stop for text on stdout"
     );
+    // …and the same process gives the line: both its pipes are closed, it
+    // exited 0 and its stdout holds `Error:` — and the wait returns that
+    // line, not a stop (round 26, review 24's R1-6: the control above only
+    // says that the wait was not stopped).
+    let found = loud.wait_for_stream(
+        Stream::Stdout,
+        "Error: written to stdout",
+        std::time::Duration::from_secs(30),
+        &[("waited", &waited)],
+    );
+    assert_eq!(
+        found, "Error: written to stdout by a process that ended well",
+        "the wait did not return the line the waited process gave"
+    );
     for record in [
         "Error: invite redeem C:\\x",
         "thread 'main' panicked at src/main.rs:1:2:",
@@ -3453,13 +3799,22 @@ fn a_line_counts_only_when_it_was_read_strictly_before_the_deadline() {
     assert_eq!(found, "in time");
 }
 
-/// Plan of 2026-11-30 (after review 23), section B: why a wait stopped is
-/// decided once, and the deadline decides first. A bad end first seen one
-/// nanosecond before the deadline stops the wait early; first seen at the
-/// deadline, or one nanosecond after it, the wait has run out in time,
-/// whatever else is true then — with a zero budget too. A line read one
-/// nanosecond before the deadline is taken when the wait looks after it.
-/// The waits are the real ones, on a clock this test holds; a failure
+/// Plan of 2026-11-30 (after review 23), section B; round 26 (review 24's
+/// R1-4, R1-6 and R1-8): why a wait stopped is decided once, and the deadline
+/// decides first. A bad end first seen one nanosecond before the deadline
+/// stops the wait early; first seen at the deadline, or one nanosecond after
+/// it, the wait has run out in time, whatever else is true then — with a zero
+/// budget too, which is a control only when the bad end is there before the
+/// wait starts: a wait with no budget has run out at its first reading of the
+/// clock and never looks again, so an end set behind it is one it never saw.
+/// A line read strictly before the deadline is taken when the wait looks
+/// after it — also when it comes in between a wait's look at the buffer and
+/// its reading of the clock, behind which there is no next round: the wait
+/// looks once more before it gives up. One nanosecond before the deadline
+/// such a line is taken; at the deadline and one nanosecond after it the wait
+/// has run out. The waits are the real ones, on a clock this test holds; the
+/// line is put into the buffer at the very reading of the clock that lets the
+/// wait run out, so where it comes in needs no sleep to be told. A failure
 /// names the case and the reason that was taken.
 #[test]
 fn a_wait_stops_early_only_before_its_deadline() {
@@ -3496,6 +3851,12 @@ fn a_wait_stops_early_only_before_its_deadline() {
             (other.clone(), "other")
         };
         let ended_exit = Arc::clone(ended.exit.as_ref().expect("a watched log"));
+        // A wait with no budget is over at its first reading of the clock:
+        // its bad end has to be there before the wait starts.
+        let zero = budget.is_zero();
+        if zero {
+            *ended_exit.lock().unwrap() = Watched::Exited(bad_exit);
+        }
         let clock = Arc::clone(&held);
         let read = Arc::clone(&reads);
         let waiter = std::thread::spawn(move || {
@@ -3516,17 +3877,19 @@ fn a_wait_stops_early_only_before_its_deadline() {
                 }
             })
         });
-        // The bad end is first seen `offset` from the deadline. The waiter
-        // has its deadline (the first reading of the clock) and has looked
-        // once (the second) before the clock is put there and the end is
-        // set — a wait that starts late has a later deadline, and is not
-        // what these cases are about.
-        let by = Instant::now() + Duration::from_secs(5);
-        while reads.load(Ordering::SeqCst) < 2 && Instant::now() < by {
-            std::thread::sleep(Duration::from_millis(1));
+        if !zero {
+            // The bad end is first seen `offset` from the deadline. The
+            // waiter has its deadline (the first reading of the clock) and
+            // has looked once (the second) before the clock is put there and
+            // the end is set — a wait that starts late has a later deadline,
+            // and is not what these cases are about.
+            let by = Instant::now() + Duration::from_secs(5);
+            while reads.load(Ordering::SeqCst) < 2 && Instant::now() < by {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            held.store(budget_ns as i64 + offset, Ordering::SeqCst);
+            *ended_exit.lock().unwrap() = Watched::Exited(bad_exit);
         }
-        held.store(budget_ns as i64 + offset, Ordering::SeqCst);
-        *ended_exit.lock().unwrap() = Watched::Exited(bad_exit);
         let text = waiter.join().expect("the wait ends");
         let early = text.contains("stopped early:") && !text.contains("waited the full");
         let on_time = text.contains(&format!("waited the full {budget:?}"))
@@ -3549,40 +3912,139 @@ fn a_wait_stops_early_only_before_its_deadline() {
             ));
         }
     }
-    // A line read one nanosecond before the deadline is taken when the wait
-    // looks after it. The waiter has its deadline and has looked once
-    // before the line is put into the buffer and the clock is moved: the
-    // order of the two is the safe one — a look between them still finds
-    // the line.
+
+    // A line that comes in between a wait's look at the buffer and its
+    // reading of the clock. The clock this test holds is read twice before
+    // the wait decides anything: the first reading gives the deadline, and
+    // the second — after the first look, before the decision — is where the
+    // line is put into the buffer, at `offset` from the deadline; that same
+    // reading says the deadline is past. Both entries of this module, for a
+    // line and for a count (the admission file has a wait of its own, checked
+    // there).
     let budget = Duration::from_secs(10);
-    let base = Instant::now();
-    let held = Arc::new(AtomicI64::new(0));
-    let clock_reads = Arc::new(AtomicUsize::new(0));
-    let log = LineLog::synthetic("p", &[], &[], false, Watched::Running);
-    let lines = Arc::clone(&log.state);
-    let clock = Arc::clone(&held);
-    let read = Arc::clone(&clock_reads);
-    let waiter = std::thread::spawn(move || {
-        let _held = hold_clock(move || {
-            let _ = read.fetch_add(1, Ordering::SeqCst);
-            base + Duration::from_nanos(clock.load(Ordering::SeqCst).max(0) as u64)
+    let late_cases: [(&'static str, bool, i64, bool); 6] = [
+        (
+            "a wait for a line, the line one nanosecond before the deadline",
+            false,
+            -1,
+            true,
+        ),
+        (
+            "a wait for a line, the line at the deadline",
+            false,
+            0,
+            false,
+        ),
+        (
+            "a wait for a line, the line one nanosecond after the deadline",
+            false,
+            1,
+            false,
+        ),
+        (
+            "a wait for a count, the line one nanosecond before the deadline",
+            true,
+            -1,
+            true,
+        ),
+        (
+            "a wait for a count, the line at the deadline",
+            true,
+            0,
+            false,
+        ),
+        (
+            "a wait for a count, the line one nanosecond after the deadline",
+            true,
+            1,
+            false,
+        ),
+    ];
+    for (named, counted, offset, taken) in late_cases {
+        let base = Instant::now();
+        // The deadline, less or plus the offset's nanoseconds.
+        let read_at = match offset {
+            -1 => base + budget - Duration::from_nanos(1),
+            0 => base + budget,
+            _ => base + budget + Duration::from_nanos(1),
+        };
+        let past = budget + Duration::from_nanos(1);
+        let reads = Arc::new(AtomicUsize::new(0));
+        let log = LineLog::synthetic("p", &[], &[], false, Watched::Running);
+        let lines = Arc::clone(&log.state);
+        let read = Arc::clone(&reads);
+        let waiter = std::thread::spawn(move || {
+            let _held = hold_clock(move || {
+                let reading = read.fetch_add(1, Ordering::SeqCst);
+                if reading == 1 {
+                    // After the first look at the buffer, before the decision.
+                    lines
+                        .lock()
+                        .unwrap()
+                        .lines
+                        .push(TimedLine::read_at(read_at, "in time".to_string()));
+                    return base + past;
+                }
+                base
+            });
+            let waited = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                if counted {
+                    log.wait_count("in time", 1, budget);
+                    "counted".to_string()
+                } else {
+                    log.wait_for_stream(Stream::Stdout, "in time", budget, &[])
+                }
+            }));
+            match waited {
+                Ok(found) => Ok(found),
+                Err(payload) => Err(said(payload.as_ref())),
+            }
         });
-        log.wait_for_stream(Stream::Stdout, "in time", budget, &[])
-    });
-    while clock_reads.load(Ordering::SeqCst) < 2 {
-        std::thread::sleep(Duration::from_millis(1));
-    }
-    lines.lock().unwrap().lines.push(TimedLine::read_at(
-        base + Duration::from_nanos(budget.as_nanos() as u64 - 1),
-        "in time".to_string(),
-    ));
-    held.store(budget.as_nanos() as i64 + 1, Ordering::SeqCst);
-    match waiter.join() {
-        Ok(found) if found == "in time" => {}
-        Ok(_) => wrong.push("the buffered line: another line was taken".to_string()),
-        Err(_) => wrong.push("the buffered line: the wait gave up".to_string()),
+        let how = |text: &str| {
+            let early = text.contains("stopped early:") && !text.contains("waited the full");
+            let on_time = text.contains(&format!("waited the full {budget:?}"))
+                && !text.contains("stopped early:");
+            match (early, on_time) {
+                (true, false) => "stopped early",
+                (false, true) => "ran out in time",
+                _ => "neither stopped early nor ran out in time",
+            }
+        };
+        let expected = if counted { "counted" } else { "in time" };
+        match waiter.join().expect("the waiter ends") {
+            Ok(found) if taken => {
+                if found != expected {
+                    wrong.push(format!("{named}: another line was taken"));
+                }
+            }
+            Ok(_) => wrong.push(format!("{named}: the wait did not give up")),
+            Err(text) if taken => wrong.push(format!(
+                "{named}: the wait gave up although the line was read before the deadline ({})",
+                how(&text)
+            )),
+            Err(text) => {
+                if how(&text) != "ran out in time" {
+                    wrong.push(format!("{named}: {}", how(&text)));
+                }
+                // The line is in the report, for it was read.
+                if !text.contains("in time") {
+                    wrong.push(format!("{named}: the line is missing from the report"));
+                }
+            }
+        }
     }
     assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+}
+
+/// What a thread that panicked said, when it said something.
+fn said(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(text) = payload.downcast_ref::<String>() {
+        return text.clone();
+    }
+    if let Some(text) = payload.downcast_ref::<&str>() {
+        return (*text).to_string();
+    }
+    "something that is neither a String nor a &str".to_string()
 }
 
 /// A registry database with one transaction whose pairing id starts with
@@ -4064,6 +4526,152 @@ fn stand_in_script(dir: &std::path::Path, body: &str) -> std::path::PathBuf {
     script
 }
 
+/// Whether a stage of one run of the snapshot was observed (round 26,
+/// review 24's R2-05): at its offset in milliseconds from the start of the
+/// call, or not at all. Every scenario settles every stage: observed, or
+/// known not to be.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Seen {
+    At(u128),
+    Not,
+}
+
+/// The stages a record of one scenario keeps, in order.
+const STAGES: [&str; 7] = [
+    "the interpreter started",
+    "the marker before opening was read",
+    "the marker after closing was read",
+    "the script's own measure was taken",
+    "both pipes were read in",
+    "the output was checked",
+    "the deadline was noticed",
+];
+
+/// What one scenario of the snapshot executor observed — a record the test
+/// prints, for the log, and judges stage by stage: how the read ended, what
+/// was timed of it, and whether the threads that read the interpreter's
+/// pipes were all gone after it.
+#[derive(Debug)]
+struct Observed {
+    scenario: &'static str,
+    ended: &'static str,
+    stages: [Seen; 7],
+    readers_alive: usize,
+}
+
+impl Observed {
+    /// The record of one scenario, from how its read ended.
+    fn of(
+        scenario: &'static str,
+        outcome: &Result<common::report::TimedSnapshot, common::report::SnapshotFailure>,
+    ) -> Observed {
+        use common::report::SnapshotFailure;
+        let (ended, stages) = match outcome {
+            Ok(timed) => ("taken", Some(&timed.stages)),
+            Err(SnapshotFailure::TimedOut { stages, .. }) => ("late", Some(&**stages)),
+            Err(SnapshotFailure::Unavailable(_, stages)) => ("unavailable", Some(&**stages)),
+            Err(SnapshotFailure::InvalidOutput(_, stages)) => ("invalid output", Some(&**stages)),
+            Err(SnapshotFailure::Exited { stages, .. }) => {
+                ("an exit that is not success", Some(&**stages))
+            }
+            Err(SnapshotFailure::Interpreter(_)) => ("no interpreter started", None),
+            Err(SnapshotFailure::NoDatabase) => ("no database", None),
+        };
+        let stages = stages.map_or([Seen::Not; 7], |stages| {
+            let seen = |at: Option<Instant>| {
+                at.map_or(Seen::Not, |at| {
+                    Seen::At(at.saturating_duration_since(stages.started).as_millis())
+                })
+            };
+            [
+                seen(stages.spawned),
+                seen(stages.opening),
+                seen(stages.closed),
+                stages
+                    .open_to_close
+                    .map_or(Seen::Not, |taken| Seen::At(taken.as_millis())),
+                seen(stages.collected),
+                seen(stages.checked),
+                seen(stages.given_up.map(|(at, _)| at)),
+            ]
+        });
+        Observed {
+            scenario,
+            ended,
+            stages,
+            readers_alive: common::report::snapshot_readers_alive(),
+        }
+    }
+
+    /// The record as one line, for the log.
+    fn said(&self) -> String {
+        let stages = self
+            .stages
+            .iter()
+            .zip(STAGES)
+            .map(|(seen, named)| match seen {
+                Seen::At(ms) => format!("{named} (+{ms} ms)"),
+                _ => format!("{named} (not observed)"),
+            })
+            .collect::<Vec<_>>()
+            .join("; ");
+        format!(
+            "{}: {}; {}; {} reader thread(s) still running",
+            self.scenario, self.ended, stages, self.readers_alive
+        )
+    }
+
+    /// Whether the record is what its scenario settles: how it ended, each
+    /// stage observed or known not to be, and no reader thread left. What
+    /// is not names the scenario, the stage and what was observed of it.
+    fn judged(&self, ended: &'static str, stages: [Seen; 7], wrong: &mut Vec<String>) {
+        if self.ended != ended {
+            wrong.push(format!(
+                "{}: ended as {}, not {ended}",
+                self.scenario, self.ended
+            ));
+        }
+        for ((seen, expected), named) in self.stages.iter().zip(stages).zip(STAGES) {
+            // Whether the stage was observed must be what the scenario
+            // settles; the offset is the record's to print.
+            let observed = |seen: Seen| matches!(seen, Seen::At(_));
+            if observed(*seen) != observed(expected) {
+                wrong.push(format!(
+                    "{}: {named}: {}, not {}",
+                    self.scenario,
+                    match seen {
+                        Seen::At(ms) => format!("at +{ms} ms"),
+                        Seen::Not => "not observed".to_string(),
+                    },
+                    if observed(expected) {
+                        "observed".to_string()
+                    } else {
+                        "not observed".to_string()
+                    }
+                ));
+            }
+        }
+        if self.readers_alive != 0 {
+            wrong.push(format!(
+                "{}: {} reader thread(s) still running",
+                self.scenario, self.readers_alive
+            ));
+        }
+    }
+}
+
+/// Take a scenario's record — printed, so that it stays in the log — and
+/// keep it with the others.
+fn observe(
+    records: &mut Vec<Observed>,
+    scenario: &'static str,
+    outcome: &Result<common::report::TimedSnapshot, common::report::SnapshotFailure>,
+) {
+    let record = Observed::of(scenario, outcome);
+    eprintln!("t03 snapshot: {}", record.said());
+    records.push(record);
+}
+
 /// Plan of 2026-11-30 (after review 23), the snapshot executor: the
 /// deadline is looked at before every start and when a start fails. A
 /// first interpreter that does not start, with no budget left by the time
@@ -4101,6 +4709,10 @@ fn a_snapshot_starts_no_interpreter_once_its_deadline_has_passed() {
     );
     let _script = common::report::hold_snapshot_script(script);
     let mut wrong: Vec<String> = Vec::new();
+    // Each scenario leaves a record of what it observed (round 26, review
+    // 24's R2-05): the five scenarios of the plan of 2026-11-30, section F,
+    // are this one — both of its halves — and the four of the test below.
+    let mut records: Vec<Observed> = Vec::new();
     // No budget left when the first start fails.
     {
         let base = Instant::now();
@@ -4118,6 +4730,11 @@ fn a_snapshot_starts_no_interpreter_once_its_deadline_has_passed() {
         });
         let _interpreters = hold_interpreters(vec![missing.clone(), second.clone()]);
         let outcome = registry_snapshot_about_until(&none, &[], base + Duration::from_secs(10));
+        observe(
+            &mut records,
+            "the first candidate does not start, with no budget left",
+            &outcome,
+        );
         match outcome {
             Err(SnapshotFailure::TimedOut { cleanup, stages }) => {
                 if !cleanup.is_zero() {
@@ -4138,6 +4755,11 @@ fn a_snapshot_starts_no_interpreter_once_its_deadline_has_passed() {
         let _interpreters = hold_interpreters(vec![missing.clone(), second.clone()]);
         let outcome =
             registry_snapshot_about_until(&none, &[], Instant::now() + Duration::from_secs(30));
+        observe(
+            &mut records,
+            "the first candidate does not start, with budget left",
+            &outcome,
+        );
         if !marker.exists() {
             wrong.push("with budget left the second interpreter is not started".to_string());
         }
@@ -4155,6 +4777,48 @@ fn a_snapshot_starts_no_interpreter_once_its_deadline_has_passed() {
             Ok(status) if status.success() => {}
             _ => wrong.push("the fixture does not try the second interpreter".to_string()),
         }
+    }
+    // The two halves, each with the stages that apply to it: nothing was
+    // started when there was no budget; the stand-in writes no markers, and
+    // the deadline was never noticed when there was budget left.
+    let names: Vec<&str> = records.iter().map(|record| record.scenario).collect();
+    if names
+        != [
+            "the first candidate does not start, with no budget left",
+            "the first candidate does not start, with budget left",
+        ]
+    {
+        wrong.push(format!("the scenarios that left a record: {names:?}"));
+    }
+    if let Some(record) = records.first() {
+        record.judged(
+            "late",
+            [
+                Seen::Not,
+                Seen::Not,
+                Seen::Not,
+                Seen::Not,
+                Seen::Not,
+                Seen::Not,
+                Seen::At(0),
+            ],
+            &mut wrong,
+        );
+    }
+    if let Some(record) = records.get(1) {
+        record.judged(
+            "taken",
+            [
+                Seen::At(0),
+                Seen::Not,
+                Seen::Not,
+                Seen::Not,
+                Seen::At(0),
+                Seen::At(0),
+                Seen::Not,
+            ],
+            &mut wrong,
+        );
     }
     assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
 }
@@ -4228,6 +4892,281 @@ fn a_snapshot_is_a_success_only_for_one_strict_object_saying_ok_true() {
     assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
 }
 
+/// Round 26 (review 24's R2-03 and R2-04), the snapshot executor: the
+/// deadline is absolute for everything an interpreter that is over said.
+/// Five ways a read can end — a success object, `ok:false`, output that is
+/// not UTF-8, output that is not one strict object, an exit that is not
+/// success over a good success object — each with the parent's clock put
+/// one nanosecond before the deadline, at it and one nanosecond after it,
+/// by the hook that runs once the interpreter's exit is confirmed and
+/// before its pipes are read in. Inside the window each is exactly what it
+/// is — the `Ok` text, the `Unavailable` output, the `InvalidOutput` reason
+/// or the `Exited` status; from the deadline on every one is late:
+/// `TimedOut`, with nothing to clean up — the interpreter was reaped
+/// already — and the stages it did reach kept; and no reader thread is
+/// left. Only JSON's four whitespace characters are taken around the
+/// object: a no-break space before or behind it, a vertical tab or a form
+/// feed behind it, is no success. An interpreter that is still running when
+/// the deadline passes is really taken back: by the time the call returns
+/// nothing of it holds what it took, and the time that took is the one
+/// reported. The real executor and the real interpreter; the stands-in are
+/// scripts of the test's own. A failure names the case and what was made
+/// of it.
+#[test]
+fn a_snapshot_that_is_over_by_its_deadline_is_late_whatever_it_said() {
+    use common::report::{
+        hold_clock, hold_snapshot_script, on_before_snapshot_collect,
+        registry_snapshot_about_until, run_python, snapshot_readers_alive, SnapshotFailure,
+        TimedSnapshot,
+    };
+    type Outcome = Result<TimedSnapshot, SnapshotFailure>;
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let none = dir.path().join("none.db");
+    let budget = std::time::Duration::from_secs(10);
+    let mut wrong: Vec<String> = Vec::new();
+
+    // How a read ended, for the checks: `taken`, `unavailable`, the
+    // `InvalidOutput` reason, the exit's code, or `late`.
+    let made_of = |outcome: &Outcome| match outcome {
+        Ok(_) => "taken",
+        Err(SnapshotFailure::Unavailable(_, _)) => "unavailable",
+        Err(SnapshotFailure::InvalidOutput(why, _)) => match why.as_str() {
+            "not UTF-8" => "not UTF-8",
+            "not one JSON object, written strictly" => "not one strict object",
+            _ => "another invalid output",
+        },
+        Err(SnapshotFailure::Exited { status, .. }) => match status.code() {
+            Some(3) => "exit code 3",
+            _ => "another exit",
+        },
+        Err(SnapshotFailure::TimedOut { .. }) => "late",
+        Err(_) => "something else",
+    };
+    // (what the stand-in writes and how it ends, what the window makes of it)
+    let ends: [(&str, &str, &str); 5] = [
+        (
+            "a success object",
+            "sys.stdout.buffer.write(b'{\"ok\":true}')",
+            "taken",
+        ),
+        (
+            "ok is false",
+            "sys.stdout.buffer.write(b'{\"ok\":false,\"error_kind\":\"missing\"}')",
+            "unavailable",
+        ),
+        (
+            "output that is not UTF-8",
+            "sys.stdout.buffer.write(b'\\xff\\xfe{\"ok\":true}')",
+            "not UTF-8",
+        ),
+        (
+            "output that is not one strict object",
+            "sys.stdout.buffer.write(b'{\"ok\":tru}')",
+            "not one strict object",
+        ),
+        (
+            "an exit that is not success over a success object",
+            "sys.stdout.buffer.write(b'{\"ok\":true}')\nsys.exit(3)",
+            "exit code 3",
+        ),
+    ];
+    for (named, body, in_time) in ends {
+        let script = stand_in_script(dir.path(), &format!("import sys\n{body}\n"));
+        let _held = hold_snapshot_script(script);
+        for (at, offset, late) in [
+            ("one nanosecond before it", -1i64, false),
+            ("at it", 0, true),
+            ("one nanosecond after it", 1, true),
+        ] {
+            let base = Instant::now();
+            let nanos = Arc::new(std::sync::atomic::AtomicI64::new(0));
+            let read = Arc::clone(&nanos);
+            let _clock = hold_clock(move || {
+                base + std::time::Duration::from_nanos(
+                    read.load(std::sync::atomic::Ordering::SeqCst).max(0) as u64,
+                )
+            });
+            // The interpreter's exit is confirmed: from here the parent's
+            // clock stands where the case says.
+            let set = Arc::clone(&nanos);
+            let _hook = on_before_snapshot_collect(move || {
+                set.store(
+                    (budget.as_nanos() as i64) + offset,
+                    std::sync::atomic::Ordering::SeqCst,
+                );
+            });
+            let outcome = registry_snapshot_about_until(&none, &[], base + budget);
+            let made = made_of(&outcome);
+            let expected = if late { "late" } else { in_time };
+            if made != expected {
+                wrong.push(format!("{named}, the clock {at}: {made}, not {expected}"));
+            }
+            if late {
+                if let Err(SnapshotFailure::TimedOut { cleanup, stages }) = &outcome {
+                    if !cleanup.is_zero() {
+                        wrong.push(format!(
+                            "{named}, the clock {at}: an interpreter that was over had to be cleaned up"
+                        ));
+                    }
+                    if stages.collected.is_none() || stages.checked.is_none() {
+                        wrong.push(format!(
+                            "{named}, the clock {at}: the stages it did reach are not kept"
+                        ));
+                    }
+                    if !matches!(
+                        stages.given_up,
+                        Some((_, taken_back)) if taken_back.is_zero()
+                    ) {
+                        wrong.push(format!(
+                            "{named}, the clock {at}: the stage record says something was taken back"
+                        ));
+                    }
+                }
+            }
+            // Inside the window, exactly what a verdict reads.
+            match (&outcome, in_time) {
+                (Ok(timed), "taken") => {
+                    if timed.text != "{\"ok\":true}" {
+                        wrong.push(format!("{named}, the clock {at}: not the object itself"));
+                    }
+                }
+                (Err(SnapshotFailure::Unavailable(text, _)), "unavailable")
+                    if !text.contains(r#""ok":false"#) =>
+                {
+                    wrong.push(format!(
+                        "{named}, the clock {at}: the output is not kept whole inside the failure"
+                    ));
+                }
+                _ => {}
+            }
+            if snapshot_readers_alive() != 0 {
+                wrong.push(format!(
+                    "{named}, the clock {at}: a reader thread is still running"
+                ));
+            }
+        }
+    }
+
+    // Only JSON's whitespace around the object: space, tab, CR and LF.
+    let spaces: [(&str, &str, bool); 8] = [
+        ("a space on either side", "b' {\"ok\":true} '", true),
+        (
+            "a tab and a CR before, a LF behind",
+            "b'\\t\\r{\"ok\":true}\\n'",
+            true,
+        ),
+        (
+            "all four on either side",
+            "b' \\t\\r\\n{\"ok\":true}\\r\\n\\t '",
+            true,
+        ),
+        (
+            "a no-break space before",
+            "b'\\xc2\\xa0{\"ok\":true}'",
+            false,
+        ),
+        (
+            "a no-break space behind",
+            "b'{\"ok\":true}\\xc2\\xa0'",
+            false,
+        ),
+        (
+            "a no-break space on either side",
+            "b'\\xc2\\xa0{\"ok\":true}\\xc2\\xa0'",
+            false,
+        ),
+        ("a vertical tab behind", "b'{\"ok\":true}\\x0b'", false),
+        ("a form feed behind", "b'{\"ok\":true}\\x0c'", false),
+    ];
+    for (named, said, taken) in spaces {
+        let script = stand_in_script(
+            dir.path(),
+            &format!("import sys\nsys.stdout.buffer.write({said})\n"),
+        );
+        let _held = hold_snapshot_script(script);
+        let outcome = registry_snapshot_about_until(
+            &none,
+            &[],
+            Instant::now() + std::time::Duration::from_secs(30),
+        );
+        let made = made_of(&outcome);
+        if taken {
+            if made != "taken" {
+                wrong.push(format!("{named}: {made}, not taken"));
+            }
+        } else if made == "taken" {
+            wrong.push(format!("{named}: taken"));
+        }
+        if snapshot_readers_alive() != 0 {
+            wrong.push(format!("{named}: a reader thread is still running"));
+        }
+    }
+
+    // An interpreter that is still running when the deadline passes: it
+    // holds a lock of its own and never ends. Taken back before the call
+    // returns — the lock is free again when it does — and the time that
+    // took is reported, once as the cleanup and once in the stage record.
+    const LOCK: &str = "still-running.lock";
+    let script = stand_in_script(
+        dir.path(),
+        &format!(
+            "import os, sqlite3, sys, time\n\
+             c = sqlite3.connect(os.path.join(os.path.dirname(__file__), '{LOCK}'), timeout=0, \
+             isolation_level=None)\n\
+             c.execute('BEGIN EXCLUSIVE')\n\
+             sys.stderr.buffer.write(b'AK_SNAPSHOT_STAGE=opening\\n')\nsys.stderr.flush()\n\
+             time.sleep(60)\n"
+        ),
+    );
+    let lock = dir.path().join(LOCK);
+    let outcome = {
+        let _held = hold_snapshot_script(script);
+        registry_snapshot_about_until(
+            &none,
+            &[],
+            Instant::now() + std::time::Duration::from_millis(600),
+        )
+    };
+    match &outcome {
+        Err(SnapshotFailure::TimedOut { cleanup, stages }) => {
+            if cleanup.is_zero() {
+                wrong.push("still running: taking the interpreter back took no time".to_string());
+            }
+            if !matches!(
+                stages.given_up,
+                Some((_, taken_back)) if !taken_back.is_zero() && taken_back <= *cleanup
+            ) {
+                wrong.push(
+                    "still running: the stage record does not carry the time it took".to_string(),
+                );
+            }
+            if stages.spawned.is_none() || stages.opening.is_none() {
+                wrong.push("still running: what was timed before is not kept".to_string());
+            }
+            if stages.collected.is_some() || stages.checked.is_some() {
+                wrong.push(
+                    "still running: the pipes were collected or the output checked".to_string(),
+                );
+            }
+        }
+        _ => wrong.push(format!("still running: {}", made_of(&outcome))),
+    }
+    if snapshot_readers_alive() != 0 {
+        wrong.push("still running: a reader thread is still running".to_string());
+    }
+    // The lock is free: the probe takes it without waiting.
+    const PROBE: &str = "import sqlite3, sys\nc = sqlite3.connect(sys.argv[1], timeout=0, \
+                         isolation_level=None)\nc.execute('BEGIN EXCLUSIVE')\nc.close()\n";
+    match run_python(&["-c", PROBE, &lock.to_string_lossy()]) {
+        Ok(status) if status.success() => {}
+        Ok(status) => wrong.push(format!(
+            "still running: the interpreter still held its lock after the call returned ({status})"
+        )),
+        Err(error) => wrong.push(format!("the probe's interpreter did not start: {error}")),
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+}
+
 /// Plan of 2026-11-30 (after review 23), the snapshot executor: a read
 /// that is not done by its deadline is late however far it got — started
 /// and never near the database; a connection really opened and never
@@ -4241,12 +5180,16 @@ fn a_snapshot_is_a_success_only_for_one_strict_object_saying_ok_true() {
 fn a_snapshot_that_is_not_done_by_its_deadline_is_late_however_far_it_got() {
     use common::report::{
         hold_snapshot_script, on_before_snapshot_collect, registry_snapshot_about_until,
-        run_python, snapshot_readers_alive, SnapshotFailure, SnapshotStages, TimedSnapshot,
+        run_python, snapshot_readers_alive, SnapshotFailure, TimedSnapshot,
     };
     type Outcome = Result<TimedSnapshot, SnapshotFailure>;
     let dir = tempfile::tempdir().expect("a temporary directory");
     let db = make_registry_db(dir.path(), "a5a5a5a5", "aborted");
     let mut wrong: Vec<String> = Vec::new();
+    // Each scenario leaves a record of what it observed (round 26, review
+    // 24's R2-05): these four, and the first candidate's two in the test
+    // above are the five scenarios of the plan of 2026-11-30, section F.
+    let mut records: Vec<Observed> = Vec::new();
     let late_stages = |outcome: &Outcome| match outcome {
         Err(SnapshotFailure::TimedOut { stages, .. }) => Some((**stages).clone()),
         _ => None,
@@ -4258,29 +5201,33 @@ fn a_snapshot_that_is_not_done_by_its_deadline_is_late_however_far_it_got() {
 
     // Started, and never near the database.
     let script = stand_in_script(dir.path(), "import time\ntime.sleep(60)\n");
-    {
+    let outcome = {
         let _held = hold_snapshot_script(script);
-        let outcome = registry_snapshot_about_until(
+        registry_snapshot_about_until(
             &db,
             &[],
             Instant::now() + std::time::Duration::from_millis(400),
-        );
-        match late_stages(&outcome) {
-            Some(stages) => {
-                if stages.spawned.is_none() {
-                    wrong.push("never near the database: the start was not seen".to_string());
-                }
-                if stages.opening.is_some() || stages.closed.is_some() || stages.collected.is_some()
-                {
-                    wrong.push("never near the database: a later stage was observed".to_string());
-                }
+        )
+    };
+    match late_stages(&outcome) {
+        Some(stages) => {
+            if stages.spawned.is_none() {
+                wrong.push("never near the database: the start was not seen".to_string());
             }
-            None => wrong.push("never near the database: the read is not late".to_string()),
+            if stages.opening.is_some() || stages.closed.is_some() || stages.collected.is_some() {
+                wrong.push("never near the database: a later stage was observed".to_string());
+            }
         }
+        None => wrong.push("never near the database: the read is not late".to_string()),
     }
     if let Some(found) = readers_alive("never near the database") {
         wrong.push(found);
     }
+    observe(
+        &mut records,
+        "started, and never near the database",
+        &outcome,
+    );
 
     // A connection really opened, and never closed.
     // The stand-in takes the write lock before it says `opening`, and
@@ -4347,28 +5294,29 @@ fn a_snapshot_that_is_not_done_by_its_deadline_is_late_however_far_it_got() {
         }
         Ok(false)
     });
-    {
+    let outcome = {
         let _held = hold_snapshot_script(script);
-        let outcome = registry_snapshot_about_until(
-            &db,
-            &[],
-            Instant::now() + std::time::Duration::from_secs(3),
-        );
-        match late_stages(&outcome) {
-            Some(stages) => {
-                if stages.opening.is_none() {
-                    wrong.push("opened, never closed: the opening was not observed".to_string());
-                }
-                if stages.closed.is_some() || stages.open_to_close.is_some() {
-                    wrong.push("opened, never closed: a closing was made up".to_string());
-                }
+        registry_snapshot_about_until(&db, &[], Instant::now() + std::time::Duration::from_secs(3))
+    };
+    match late_stages(&outcome) {
+        Some(stages) => {
+            if stages.opening.is_none() {
+                wrong.push("opened, never closed: the opening was not observed".to_string());
             }
-            None => wrong.push("opened, never closed: the read is not late".to_string()),
+            if stages.closed.is_some() || stages.open_to_close.is_some() {
+                wrong.push("opened, never closed: a closing was made up".to_string());
+            }
         }
+        None => wrong.push("opened, never closed: the read is not late".to_string()),
     }
     if let Some(found) = readers_alive("opened, never closed") {
         wrong.push(found);
     }
+    observe(
+        &mut records,
+        "a connection really opened, and never closed",
+        &outcome,
+    );
     match handshake.join() {
         Ok(Ok(true)) => {}
         Ok(Ok(false)) => {
@@ -4383,68 +5331,236 @@ fn a_snapshot_that_is_not_done_by_its_deadline_is_late_however_far_it_got() {
         dir.path(),
         "import sys\nsys.stdout.buffer.write(b'{\"ok\":true,\"pairing_transactions\":{\"present\":false}}')\n",
     );
-    {
+    let outcome = {
         let _held = hold_snapshot_script(script);
         let _hook = on_before_snapshot_collect(|| {
             std::thread::sleep(std::time::Duration::from_millis(700));
         });
-        let outcome = registry_snapshot_about_until(
+        registry_snapshot_about_until(
             &db,
             &[],
             Instant::now() + std::time::Duration::from_millis(300),
-        );
-        match &outcome {
-            Err(SnapshotFailure::TimedOut { cleanup, stages }) => {
-                if !cleanup.is_zero() {
-                    wrong.push("collected late: something had to be cleaned up".to_string());
-                }
-                if stages.spawned.is_none()
-                    || stages.collected.is_none()
-                    || stages.checked.is_none()
-                {
-                    wrong.push("collected late: the stages it did reach are not kept".to_string());
-                }
+        )
+    };
+    match &outcome {
+        Err(SnapshotFailure::TimedOut { cleanup, stages }) => {
+            if !cleanup.is_zero() {
+                wrong.push("collected late: something had to be cleaned up".to_string());
             }
-            _ => wrong
-                .push("collected late: a good success object read in late is taken".to_string()),
+            if stages.spawned.is_none() || stages.collected.is_none() || stages.checked.is_none() {
+                wrong.push("collected late: the stages it did reach are not kept".to_string());
+            }
         }
+        _ => wrong.push("collected late: a good success object read in late is taken".to_string()),
     }
     if let Some(found) = readers_alive("collected late") {
         wrong.push(found);
     }
+    observe(
+        &mut records,
+        "done, and read in only after the deadline",
+        &outcome,
+    );
 
-    // Done in time: taken, with every stage observed.
+    // Done in time: taken, with every stage observed — and the lookups by
+    // structure (round 26, review 24's R2-05). The pairing `a5a5a5a5` is in
+    // the database; an independent prefix that names nothing is asked for
+    // in the same read. The transactions table is there; each alias is in
+    // the output once; the one hits a single row, the other says `matches`
+    // 0 with a JSON `null` row.
+    let outcome = registry_snapshot_about_until(
+        &db,
+        &[
+            ("pairing-attempt-1", [0xa5; 4]),
+            ("pairing-attempt-2", [0x5a; 4]),
+        ],
+        Instant::now() + std::time::Duration::from_secs(30),
+    );
     {
-        let outcome = registry_snapshot_about_until(
-            &db,
-            &[("pairing-attempt-1", [0xa5; 4])],
-            Instant::now() + std::time::Duration::from_secs(30),
-        );
-        let stages: SnapshotStages = match &outcome {
-            Ok(timed) => {
-                if !timed.text.contains("\"matches\"") || !timed.text.contains("\"ok\"") {
-                    wrong.push("in time: the lookups are not in the output".to_string());
+        let mut lookups = |why: String| wrong.push(format!("in time, the lookups: {why}"));
+        if let Ok(timed) = &outcome {
+            // `ok` by structure, not as a word somewhere in the output.
+            let members = common::report::json_members(&timed.text);
+            let member = |name: &str| {
+                members
+                    .as_ref()
+                    .and_then(|members| {
+                        members
+                            .iter()
+                            .find(|(key, _)| key == name)
+                            .map(|(_, value)| value.as_str())
+                    })
+                    .map(str::to_string)
+            };
+            if member("ok").as_deref() != Some("true") {
+                lookups("`ok` is not true, or the output is not one object".to_string());
+            }
+            match member("pairing_transactions")
+                .as_deref()
+                .and_then(common::report::json_members)
+            {
+                Some(transactions)
+                    if transactions
+                        .iter()
+                        .any(|(key, value)| key == "present" && value == "false") =>
+                {
+                    lookups("the transactions table is not there to look in".to_string());
                 }
-                timed.stages.clone()
+                None => lookups("the snapshot says nothing of the transactions table".to_string()),
+                Some(_) => {}
             }
-            Err(_) => {
-                wrong.push("in time: the read is not taken".to_string());
-                SnapshotStages::begun()
+            let found = member("about")
+                .as_deref()
+                .and_then(common::report::json_elements);
+            let found = match found {
+                Some(found) if !found.is_empty() => found,
+                Some(_) => {
+                    lookups("the snapshot has no lookups".to_string());
+                    Vec::new()
+                }
+                None => {
+                    lookups("the snapshot has no lookups".to_string());
+                    Vec::new()
+                }
+            };
+            if found.len() != 2 {
+                lookups(format!("{} lookup(s), not one per alias", found.len()));
             }
-        };
-        if stages.spawned.is_none()
-            || stages.opening.is_none()
-            || stages.closed.is_none()
-            || stages.open_to_close.is_none()
-            || stages.collected.is_none()
-            || stages.checked.is_none()
-            || stages.given_up.is_some()
-        {
-            wrong.push("in time: not every stage was observed".to_string());
+            for (alias, matches, row) in [
+                ("pairing-attempt-1", "1", "a row"),
+                ("pairing-attempt-2", "0", "null"),
+            ] {
+                let wanted = format!("\"{alias}\"");
+                let mine: Vec<&String> = found
+                    .iter()
+                    .filter(|raw| {
+                        common::report::json_members(raw).is_some_and(|fields| {
+                            fields
+                                .iter()
+                                .any(|(key, value)| key == "alias" && *value == wanted)
+                        })
+                    })
+                    .collect();
+                let [lookup] = mine.as_slice() else {
+                    lookups(format!(
+                        "the alias {alias} is in the output {} time(s), not once",
+                        mine.len()
+                    ));
+                    continue;
+                };
+                let fields = common::report::json_members(lookup).expect("a lookup is an object");
+                let field = |name: &str| {
+                    fields
+                        .iter()
+                        .find(|(key, _)| key == name)
+                        .map(|(_, value)| value.as_str())
+                };
+                if field("matches") != Some(matches) {
+                    lookups(format!(
+                        "the lookup {alias} says `matches` {:?}, not {matches}",
+                        field("matches")
+                    ));
+                }
+                let said = field("row");
+                let is = match row {
+                    "null" => said == Some("null"),
+                    // A row: an object, with the transaction's state.
+                    _ => said
+                        .and_then(common::report::json_members)
+                        .is_some_and(|row| {
+                            row.iter()
+                                .any(|(key, value)| key == "state" && value == "\"aborted\"")
+                        }),
+                };
+                if !is {
+                    lookups(format!(
+                        "the lookup {alias} says `row` {}, not {row}",
+                        said.map_or("nothing".to_string(), |said| {
+                            if said == "null" {
+                                "null".to_string()
+                            } else {
+                                "something else".to_string()
+                            }
+                        })
+                    ));
+                }
+            }
+        } else if let Err(failure) = &outcome {
+            lookups(format!("the read is not taken: {}", failure.report()));
         }
     }
     if let Some(found) = readers_alive("in time") {
         wrong.push(found);
+    }
+    observe(&mut records, "done in time", &outcome);
+    // The four, each with the stages that apply to it.
+    let expected: [(&str, &'static str, [Seen; 7]); 4] = [
+        (
+            "started, and never near the database",
+            "late",
+            [
+                Seen::At(0),
+                Seen::Not,
+                Seen::Not,
+                Seen::Not,
+                Seen::Not,
+                Seen::Not,
+                Seen::At(0),
+            ],
+        ),
+        (
+            "a connection really opened, and never closed",
+            "late",
+            [
+                Seen::At(0),
+                Seen::At(0),
+                Seen::Not,
+                Seen::Not,
+                Seen::Not,
+                Seen::Not,
+                Seen::At(0),
+            ],
+        ),
+        (
+            "done, and read in only after the deadline",
+            "late",
+            [
+                Seen::At(0),
+                Seen::Not,
+                Seen::Not,
+                Seen::Not,
+                Seen::At(0),
+                Seen::At(0),
+                Seen::At(0),
+            ],
+        ),
+        (
+            "done in time",
+            "taken",
+            [
+                Seen::At(0),
+                Seen::At(0),
+                Seen::At(0),
+                Seen::At(0),
+                Seen::At(0),
+                Seen::At(0),
+                Seen::Not,
+            ],
+        ),
+    ];
+    let names: Vec<&str> = records.iter().map(|record| record.scenario).collect();
+    if names
+        != expected
+            .iter()
+            .map(|(name, _, _)| *name)
+            .collect::<Vec<_>>()
+    {
+        wrong.push(format!("the scenarios that left a record: {names:?}"));
+    }
+    for (record, (name, ended, stages)) in records.iter().zip(&expected) {
+        if record.scenario == *name {
+            record.judged(ended, *stages, &mut wrong);
+        }
     }
     assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
 }
@@ -5327,12 +6443,18 @@ fn the_punch_record_decides_only_on_a_unique_target_with_positive_counts() {
     }
 }
 
-/// Plan of 2026-11-30 (after review 23), section C: a selected list that is
-/// not a list of well-formed targets goes through test 1's real failure
-/// exit — `assert_punch_arrived` → `punch_failure`. The summary says that
-/// the evidence does not decide and why, by category, position and count;
-/// neither it nor the frozen receiver stderr behind it shows a secret an
-/// item of the list was made to carry. A failure names the case only.
+/// Plan of 2026-11-30 (after review 23), section C; round 26 (review 24's
+/// R1-7): a selected list that is not a list of well-formed targets with
+/// pairs of counts goes through test 1's real failure exit —
+/// `assert_punch_arrived` → `punch_failure`. Every shape the function-level
+/// case decides on is sent through it: a neighbour that is not a target, one
+/// with a single count zero, an empty item first, in the middle and last, a
+/// number that is not one or is beyond its range, the watched port twice,
+/// and the watched port's own item when it is no evidence. The summary says
+/// that the evidence does not decide and why — the category, the position
+/// and the count —; neither it nor the frozen receiver stderr behind it
+/// shows a secret an item of the list was made to carry, and the details
+/// still carry the end line itself. A failure names the case only.
 #[test]
 fn a_bad_selected_list_reports_its_shape_and_not_its_text() {
     const QUIC: u16 = 53421;
@@ -5341,29 +6463,126 @@ fn a_bad_selected_list_reports_its_shape_and_not_its_text() {
     let (code, _) = synthetic_code();
     let fingerprint = "9f".repeat(32);
     let not_a_target = "is not a well-formed target";
+    let one_zero = "has one count zero and the other not";
     let mut wrong: Vec<String> = Vec::new();
-    let cases: [(String, &str); 4] = [
+    let cases: Vec<(String, String)> = vec![
+        // A neighbour that is not a target, made to carry a secret (the
+        // four of review 23).
         (
             format!("41@2/3, 42@{fingerprint}/1"),
-            &format!("target 2 of 2 {not_a_target}"),
+            format!("target 2 of 2 {not_a_target}"),
         ),
         (
             "41@2/3, 42@1/C:\\Private Dir\\leaf".to_string(),
-            &format!("target 2 of 2 {not_a_target}"),
+            format!("target 2 of 2 {not_a_target}"),
         ),
         (
             format!("{code}, 41@2/3"),
-            &format!("target 1 of 2 {not_a_target}"),
+            format!("target 1 of 2 {not_a_target}"),
         ),
         (
             format!("41@2/3, 41@{fingerprint}/1"),
-            &format!("target 2 of 2 {not_a_target}"),
+            format!("target 2 of 2 {not_a_target}"),
+        ),
+        // A neighbour with one count zero: on either side, either way round.
+        (
+            "41@2/3, 42@0/1".to_string(),
+            format!("target 2 of 2 {one_zero}"),
+        ),
+        (
+            "42@0/1, 41@2/3".to_string(),
+            format!("target 1 of 2 {one_zero}"),
+        ),
+        (
+            "41@2/3, 42@1/0".to_string(),
+            format!("target 2 of 2 {one_zero}"),
+        ),
+        // An empty item: last, first and in the middle.
+        (
+            "41@2/3, ".to_string(),
+            format!("target 2 of 2 {not_a_target}"),
+        ),
+        (
+            ", 41@2/3".to_string(),
+            format!("target 1 of 2 {not_a_target}"),
+        ),
+        (
+            "41@2/3, , 42@1/1".to_string(),
+            format!("target 2 of 3 {not_a_target}"),
+        ),
+        // A number that is not one.
+        (
+            "41@2/3, 42@x/1".to_string(),
+            format!("target 2 of 2 {not_a_target}"),
+        ),
+        (
+            "41@x/1, 42@1/1".to_string(),
+            format!("target 1 of 2 {not_a_target}"),
+        ),
+        (
+            "41@2/3, 42@2".to_string(),
+            format!("target 2 of 2 {not_a_target}"),
+        ),
+        // A number beyond its type's range.
+        (
+            "41@2/3, 42@1/4294967296".to_string(),
+            format!("target 2 of 2 {not_a_target}"),
+        ),
+        (
+            "70000@1/1, 41@2/3".to_string(),
+            format!("target 1 of 2 {not_a_target}"),
+        ),
+        (
+            "41@2/3, 42@4294967296/1".to_string(),
+            format!("target 2 of 2 {not_a_target}"),
+        ),
+        (
+            "41@2/3, 42@1/-1".to_string(),
+            format!("target 2 of 2 {not_a_target}"),
+        ),
+        // The watched port twice.
+        (
+            "41@1/1, 41@2/3".to_string(),
+            "the port of 2 of the 2 selected target(s)".to_string(),
+        ),
+        // The watched port's own item is no evidence.
+        ("41@0/3".to_string(), format!("target 1 of 1 {one_zero}")),
+        ("41@2/0".to_string(), format!("target 1 of 1 {one_zero}")),
+        ("41@2".to_string(), format!("target 1 of 1 {not_a_target}")),
+        (
+            "41@2/x".to_string(),
+            format!("target 1 of 1 {not_a_target}"),
+        ),
+        (
+            "41@2/4294967296".to_string(),
+            format!("target 1 of 1 {not_a_target}"),
+        ),
+        (
+            "41@4294967296/1".to_string(),
+            format!("target 1 of 1 {not_a_target}"),
+        ),
+        (
+            "41@-1/1".to_string(),
+            format!("target 1 of 1 {not_a_target}"),
+        ),
+        // Items made to carry a marker: inside a path, the one shape of
+        // item the redaction reads from where the item starts (a marker on
+        // its own, or an address in the middle of a word, is no shape the
+        // rules are about).
+        (
+            "41@2/3, 42@C:\\ZQMARKERITEM\\leaf".to_string(),
+            format!("target 2 of 2 {not_a_target}"),
+        ),
+        (
+            "C:\\ZQMARKERITEM\\leaf@1/1, 41@2/3".to_string(),
+            format!("target 1 of 2 {not_a_target}"),
         ),
     ];
-    let secrets: [(&str, &str); 3] = [
+    let secrets: [(&str, &str); 4] = [
         ("a fingerprint", fingerprint.as_str()),
         ("a private directory", "Private Dir"),
         ("the task code", code),
+        ("a marker", "ZQMARKERITEM"),
     ];
     // The kinds of secret a text shows.
     let shown = |text: &str| -> Vec<&str> {
@@ -5373,14 +6592,14 @@ fn a_bad_selected_list_reports_its_shape_and_not_its_text() {
             .map(|(kind, _)| *kind)
             .collect()
     };
-    // The control: a text that holds all three is found to hold them.
+    // The control: a text that holds all of them is found to hold them all.
     let all = secrets
         .iter()
         .map(|(_, secret)| *secret)
         .collect::<Vec<_>>()
         .join(" ");
-    assert_eq!(shown(&all).len(), 3, "the scan's control");
-    for (index, (selected, named)) in cases.into_iter().enumerate() {
+    assert_eq!(shown(&all).len(), secrets.len(), "the scan's control");
+    for (index, (selected, named)) in cases.iter().enumerate() {
         let end_line = format!(
             "{END}{selected}]; 80 packet(s) sent (48 low-TTL), 10 tick(s), \
              stopped early: true, start delayed: false"
@@ -5411,12 +6630,15 @@ fn a_bad_selected_list_reports_its_shape_and_not_its_text() {
                 &chain,
             )
         });
-        let (summary, _) = text.split_once("\n--- ").unwrap_or((text.as_str(), ""));
+        let (summary, details) = text.split_once("\n--- ").unwrap_or((text.as_str(), ""));
         if !summary.contains("the evidence does not decide") {
             wrong.push(format!(
                 "case {index}: the summary does not say the evidence is undecided"
             ));
         }
+        // What it says is `selected target N of M …`, or `the port of N of
+        // the M selected target(s)`: the fragment names the category, the
+        // position and the count.
         if !summary.contains(named) {
             wrong.push(format!(
                 "case {index}: the summary does not name the category, the position and the count"
@@ -5424,6 +6646,17 @@ fn a_bad_selected_list_reports_its_shape_and_not_its_text() {
         }
         if summary.contains("selected [") || summary.contains('@') {
             wrong.push(format!("case {index}: the summary shows text of the list"));
+        }
+        // The details carry the end line itself — once, and without what
+        // an item was made to carry.
+        if details
+            .matches("[pair-diag] receiver punch loop ended: ")
+            .count()
+            != 1
+        {
+            wrong.push(format!(
+                "case {index}: the end line is not in the details once"
+            ));
         }
         let carries = shown(&text);
         if !carries.is_empty() {
